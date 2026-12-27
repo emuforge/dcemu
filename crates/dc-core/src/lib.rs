@@ -1060,7 +1060,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
             };
 
             let pr = cpu.pr;
-            let tlb_fault = {
+            let (tlb_fault, raise_gdrom_dma_irq) = {
                 let mut translate = |va: u32, is_write: bool| -> Result<u32, ()> {
                     match cpu.translate_va(va, is_write) {
                         Ok(phys) => Ok(phys),
@@ -1079,9 +1079,10 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     disc: self.gdrom.disc_mut(),
                     translate_va: Some(&mut translate),
                     tlb_fault: false,
+                    raise_gdrom_dma_irq: false,
                 };
                 self.bios.handle_syscall(syscall, &mut ctx);
-                ctx.tlb_fault
+                (ctx.tlb_fault, ctx.raise_gdrom_dma_irq)
             };
 
             if tlb_fault {
@@ -1089,6 +1090,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     cpu.raise_mmu_fault(fault, pc);
                 }
                 return true;
+            }
+
+            if raise_gdrom_dma_irq && syscall == BiosSyscall::GdromMisc && r7 == 6 {
+                self.holly.irq.raise_normal(istnrm::GDROM_DMA_DONE);
+                self.telemetry.g1_dmas += 1;
             }
 
             cpu.r = regs;

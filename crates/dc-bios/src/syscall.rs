@@ -113,6 +113,20 @@ pub struct GdcState {
     pub drive_state: u32,
     /// Current FAD head position.
     pub current_fad: u32,
+    /// Whether a streaming read (`DMAREAD_STREAM` / `PIOREAD_STREAM`) is open.
+    pub stream_active: bool,
+    /// Whether the active stream is DMA (`true`) or PIO (`false`).
+    pub stream_is_dma: bool,
+    /// Starting FAD of the active streaming read.
+    pub stream_start_fad: u32,
+    /// Sector byte size locked when the stream opened (`2048` or `2352`).
+    pub stream_sec_size: u32,
+    /// Total bytes scheduled for the active stream (`count * stream_sec_size`).
+    pub stream_total_bytes: u32,
+    /// Number of bytes already transferred from the active stream.
+    pub stream_offset: u32,
+    /// Byte count moved by the most recent `REQ_DMA_TRANS` / `REQ_PIO_TRANS`.
+    pub stream_last_chunk: u32,
 }
 
 impl Default for GdcState {
@@ -137,6 +151,13 @@ impl GdcState {
             pio_callback_param: 0,
             drive_state: 2, // Standby
             current_fad: 45_150,
+            stream_active: false,
+            stream_is_dma: false,
+            stream_start_fad: 0,
+            stream_sec_size: 2048,
+            stream_total_bytes: 0,
+            stream_offset: 0,
+            stream_last_chunk: 0,
         }
     }
 }
@@ -154,6 +175,13 @@ impl Stateful for GdcState {
         self.pio_callback_param.state(io);
         self.drive_state.state(io);
         self.current_fad.state(io);
+        self.stream_active.state(io);
+        self.stream_is_dma.state(io);
+        self.stream_start_fad.state(io);
+        self.stream_sec_size.state(io);
+        self.stream_total_bytes.state(io);
+        self.stream_offset.state(io);
+        self.stream_last_chunk.state(io);
     }
 }
 
@@ -199,6 +227,12 @@ fn copy_sysinfo_to_ram(ram: &mut [u8], flash: &[u8]) {
         // 0x8C00_0068: 8-byte console ID, 0x8C00_0070: 5-byte region/lang/broadcast string.
         ram[0x68..0x70].copy_from_slice(&flash[0x1A056..0x1A05E]);
         ram[0x70..0x75].copy_from_slice(&flash[0x1A000..0x1A005]);
+        // 0x8C00_0078..0x8C00_0080: 8-byte cached SYSCONFIG payload (block 0x0005
+        // payload bytes 0..8, including language at 0x8C00_007D and audio at 0x8C00_007E).
+        if flash.len() >= 0x1C080 && u16::from_le_bytes([flash[0x1C040], flash[0x1C041]]) == 0x0005
+        {
+            ram[0x78..0x80].copy_from_slice(&flash[0x1C042..0x1C04A]);
+        }
     }
 }
 
@@ -224,6 +258,11 @@ pub struct SyscallContext<'a> {
     /// Set to `true` when any guest access during [`dispatch_syscall`] hit a
     /// TLB miss via `translate_va`. No syscall state is committed when `true`.
     pub tlb_fault: bool,
+    /// Set to `true` when an HLE streaming GD-ROM DMA transfer (`REQ_DMA_TRANS`, `r7 = 6`)
+    /// completes so `dc-core` raises HOLLY `istnrm::GDROM_DMA_DONE` (bit 14).
+    /// Synchronous `DMAREAD` (`cmd = 17`) does not raise the IRQ because Katana
+    /// games poll `GET_CMD_STAT` rather than clearing `ISTNRM[14]` themselves.
+    pub raise_gdrom_dma_irq: bool,
 }
 
 #[inline]
@@ -328,6 +367,7 @@ impl SyscallContext<'_> {
 /// `bios.gdc`, `bios.syscalls_handled`, or `bios.boundary_events`.
 pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut SyscallContext<'_>) {
     ctx.tlb_fault = false;
+    ctx.raise_gdrom_dma_irq = false;
     let args = [ctx.r[4], ctx.r[5], ctx.r[6], ctx.r[7]];
     let saved_gdc = bios.gdc.clone();
     let result = match syscall {
@@ -352,6 +392,7 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
     };
     if ctx.tlb_fault {
         bios.gdc = saved_gdc;
+        ctx.raise_gdrom_dma_irq = false;
         return;
     }
     ctx.r[0] = result;
@@ -492,13 +533,12 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // so commands passing `params_ptr = 0` or stack pointers near a page
             // boundary never cause spurious TLB faults.
             let param_count: usize = match cmd {
-                gdc_cmd::PIOREAD
-                | gdc_cmd::DMAREAD
-                | gdc_cmd::READ
-                | gdc_cmd::PIOREAD_STREAM
+                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ | gdc_cmd::GETSCD => 3,
+                gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
-                | gdc_cmd::GETSCD => 3,
-                gdc_cmd::GETTOC | gdc_cmd::GETTOC2 | gdc_cmd::GETSES => 2,
+                | gdc_cmd::GETTOC
+                | gdc_cmd::GETTOC2
+                | gdc_cmd::GETSES => 2,
                 gdc_cmd::SEEK | gdc_cmd::GET_VERS | gdc_cmd::REQSTAT => 1,
                 _ => 0,
             };
@@ -517,19 +557,19 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             bios.gdc.next_cmd_id = bios.gdc.next_cmd_id.wrapping_add(1).max(1);
             bios.gdc.last_cmd_id = cmd_id;
             bios.gdc.last_bytes_transferred = 0;
+            bios.gdc.stream_active = false;
+            bios.gdc.stream_offset = 0;
+            bios.gdc.stream_total_bytes = 0;
+            bios.gdc.stream_last_chunk = 0;
 
             match cmd {
-                gdc_cmd::PIOREAD
-                | gdc_cmd::DMAREAD
-                | gdc_cmd::READ
-                | gdc_cmd::PIOREAD_STREAM
-                | gdc_cmd::DMAREAD_STREAM => {
+                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ => {
                     let fad = p0;
                     let count = p1;
                     let dst_va = p2;
                     let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
                     let total_bytes = (count as usize).saturating_mul(sec_size);
-                    let is_dma = matches!(cmd, gdc_cmd::DMAREAD | gdc_cmd::DMAREAD_STREAM);
+                    let is_dma = cmd == gdc_cmd::DMAREAD;
                     // G1 GD-DMA targets physical Main RAM directly (Katana gdFs passes
                     // physical `0x0Cxx_xxxx` even with MMUCR.AT=1, e.g. Ikaruga/Rez).
                     // Use direct physical addressing when `dst_va` is already in
@@ -601,6 +641,29 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                         }
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
+                }
+                gdc_cmd::PIOREAD_STREAM | gdc_cmd::DMAREAD_STREAM => {
+                    // Streaming read (`params = [fad, count, 0]`): opens a cursor
+                    // drained in chunks via `REQ_DMA_TRANS` (r7=6) / `REQ_PIO_TRANS` (r7=12).
+                    let fad = p0;
+                    let count = p1;
+                    let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352u32 } else { 2048u32 };
+                    let total_bytes = count.saturating_mul(sec_size);
+                    if ctx.disc.is_none() {
+                        bios.gdc.last_cmd_status = -1;
+                    } else if total_bytes == 0 {
+                        bios.gdc.last_cmd_status = 2;
+                    } else {
+                        bios.gdc.stream_active = true;
+                        bios.gdc.stream_is_dma = cmd == gdc_cmd::DMAREAD_STREAM;
+                        bios.gdc.stream_start_fad = fad;
+                        bios.gdc.stream_sec_size = sec_size;
+                        bios.gdc.stream_total_bytes = total_bytes;
+                        bios.gdc.stream_offset = 0;
+                        bios.gdc.stream_last_chunk = 0;
+                        bios.gdc.current_fad = fad;
+                        bios.gdc.last_cmd_status = 3; // CD_CMD_STREAMING
+                    }
                 }
                 gdc_cmd::GETTOC | gdc_cmd::GETTOC2 => {
                     let want_hd = p0 != 0;
@@ -737,12 +800,18 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             cmd_id
         }
         1 => {
-            // GDCCMD_GET_CMD_STAT(cmd_id=r4, status_buf=r5) -> 0 idle, 1 busy, 2 done, -1 err
+            // GDCCMD_GET_CMD_STAT(cmd_id=r4, status_buf=r5) -> 0 idle, 1 busy, 2 done, 3 streaming, -1 err
             if ctx.r[4] == bios.gdc.last_cmd_id && bios.gdc.last_cmd_status != 0 {
                 let st = ctx.r[5];
                 if st != 0 {
                     let mut buf = [0u8; 16];
                     buf[8..12].copy_from_slice(&bios.gdc.last_bytes_transferred.to_le_bytes());
+                    let rem = if bios.gdc.stream_active {
+                        bios.gdc.stream_total_bytes.saturating_sub(bios.gdc.stream_offset)
+                    } else {
+                        0
+                    };
+                    buf[12..16].copy_from_slice(&rem.to_le_bytes());
                     if ctx.write_guest_bytes(st, &buf).is_err() {
                         return 0;
                     }
@@ -750,6 +819,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 let res = bios.gdc.last_cmd_status as u32;
                 // Retire completed/errored command slots once reported so callers
                 // polling `while (check_cmd(id) > 0)` (e.g. Quake III) see 0 next.
+                // Streaming commands (`status == 3`) stay active until drained or aborted.
                 if bios.gdc.last_cmd_status == 2 || bios.gdc.last_cmd_status < 0 {
                     bios.gdc.last_cmd_status = 0;
                 }
@@ -784,9 +854,28 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             bios.gdc.dma_callback_param = ctx.r[5];
             0
         }
-        6 | 7 => 0, // REQ_DMA_TRANS / CHECK_DMA_TRANS
+        6 | 12 => {
+            // REQ_DMA_TRANS (r7=6) / REQ_PIO_TRANS (r7=12):
+            //   r4 = cmd_id, r5 = params_ptr -> [dst_addr, byte_len]
+            let is_dma = ctx.r[7] == 6;
+            handle_stream_transfer(bios, ctx, is_dma)
+        }
+        7 | 13 => {
+            // CHECK_DMA_TRANS (r7=7) / CHECK_PIO_TRANS (r7=13):
+            //   r4 = cmd_id, r5 = out_ptr (optional u32 remaining bytes for current chunk)
+            // Transfers complete synchronously inside REQ_*_TRANS, so remaining is 0.
+            let out_ptr = ctx.r[5];
+            if out_ptr != 0 {
+                let zero = 0u32.to_le_bytes();
+                if ctx.write_guest_bytes(out_ptr, &zero).is_err() {
+                    return 0;
+                }
+            }
+            0
+        }
         8 => {
             // READ_ABORT
+            bios.gdc.stream_active = false;
             bios.gdc.last_cmd_status = 0;
             0
         }
@@ -834,6 +923,135 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// Handles `REQ_DMA_TRANS` (`r7 = 6`) and `REQ_PIO_TRANS` (`r7 = 12`) for an
+/// open `DMAREAD_STREAM` / `PIOREAD_STREAM` command (`params = [dst_addr, byte_len]`).
+fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma: bool) -> u32 {
+    if ctx.r[4] != bios.gdc.last_cmd_id || !bios.gdc.stream_active {
+        return u32::MAX;
+    }
+    let p_ptr = ctx.r[5];
+    if p_ptr == 0 {
+        return u32::MAX;
+    }
+    let Ok(dst_opt) = ctx.read_guest_u32(p_ptr) else {
+        return 0;
+    };
+    let Ok(len_opt) = ctx.read_guest_u32(p_ptr.wrapping_add(4)) else {
+        return 0;
+    };
+    let dst_va = dst_opt.unwrap_or(0);
+    let req_len = len_opt.unwrap_or(0);
+
+    let remaining_in_stream = bios.gdc.stream_total_bytes.saturating_sub(bios.gdc.stream_offset);
+    let len = req_len.min(remaining_in_stream);
+    if len == 0 {
+        bios.gdc.stream_last_chunk = 0;
+        if bios.gdc.stream_offset >= bios.gdc.stream_total_bytes {
+            bios.gdc.stream_active = false;
+            bios.gdc.last_cmd_status = 2;
+        }
+        return 0;
+    }
+
+    let direct_phys_off =
+        if is_dma && (dst_va >= 0x8000_0000 || (0x0C00_0000..0x0D00_0000).contains(&dst_va)) {
+            phys_to_ram_off(dst_va)
+        } else {
+            None
+        };
+
+    if direct_phys_off.is_none() {
+        match ctx.probe_guest_pages(dst_va, len as usize, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                bios.gdc.stream_active = false;
+                bios.gdc.last_cmd_status = -1;
+                return u32::MAX;
+            }
+            Err(()) => return 0,
+        }
+    }
+
+    if ctx.disc.is_none() {
+        bios.gdc.stream_active = false;
+        bios.gdc.last_cmd_status = -1;
+        return u32::MAX;
+    }
+
+    let sec_size = if bios.gdc.stream_sec_size == 2352 { 2352usize } else { 2048usize };
+    let mut raw = [0u8; 2352];
+    let mut user = [0u8; 2048];
+    let mut moved = 0usize;
+    let total = len as usize;
+    let start_off = bios.gdc.stream_offset as usize;
+    let mut ok = true;
+
+    while moved < total {
+        let cur_off = start_off + moved;
+        let sec_idx = (cur_off / sec_size) as u32;
+        let in_sec = cur_off % sec_size;
+        let take = (sec_size - in_sec).min(total - moved);
+        let fad = bios.gdc.stream_start_fad.wrapping_add(sec_idx);
+
+        let read_res = if sec_size == 2352 {
+            ctx.disc.as_deref_mut().expect("disc checked").read_sector_raw(fad, &mut raw)
+        } else {
+            ctx.disc.as_deref_mut().expect("disc checked").read_sector_data(fad, &mut user)
+        };
+        if read_res.is_err() {
+            ok = false;
+            break;
+        }
+        let slice = if sec_size == 2352 {
+            &raw[in_sec..in_sec + take]
+        } else {
+            &user[in_sec..in_sec + take]
+        };
+
+        if let Some(base_off) = direct_phys_off {
+            let dst = base_off + moved;
+            if dst + take > ctx.ram.len() {
+                ok = false;
+                break;
+            }
+            ctx.ram[dst..dst + take].copy_from_slice(slice);
+        } else {
+            let cur_va = dst_va.wrapping_add(moved as u32);
+            match ctx.write_guest_bytes(cur_va, slice) {
+                Ok(true) => {}
+                Ok(false) => {
+                    ok = false;
+                    break;
+                }
+                Err(()) => return 0,
+            }
+        }
+        moved += take;
+    }
+
+    if !ok {
+        bios.gdc.stream_active = false;
+        bios.gdc.last_cmd_status = -1;
+        return u32::MAX;
+    }
+
+    bios.gdc.stream_offset = bios.gdc.stream_offset.saturating_add(len);
+    bios.gdc.stream_last_chunk = len;
+    bios.gdc.last_bytes_transferred = bios.gdc.stream_offset;
+    bios.gdc.current_fad =
+        bios.gdc.stream_start_fad.wrapping_add(bios.gdc.stream_offset / (sec_size as u32));
+    if bios.gdc.stream_offset >= bios.gdc.stream_total_bytes {
+        bios.gdc.stream_active = false;
+        bios.gdc.last_cmd_status = 2; // CD_CMD_COMPLETED
+    } else {
+        bios.gdc.last_cmd_status = 3; // CD_CMD_STREAMING
+    }
+    if is_dma {
+        ctx.raise_gdrom_dma_irq = true;
+    }
+    0
 }
 
 /// Builds a 408-byte Dreamcast GD-ROM TOC buffer (99 x 4B entries + Start + End + Lead-Out).

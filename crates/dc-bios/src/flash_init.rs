@@ -75,10 +75,10 @@ pub fn init_clean_flash(
 
     let p0 = 0x1A000usize;
     flash[p0..p0 + 5].copy_from_slice(&[b'0', b'0', region_ascii, lang_ascii, broadcast_ascii]);
-    // Clean deterministic 8-byte console ID at P0 + 0x56 (used by SYSINFO_INIT)
-    // and zeroed 2-byte suffix at P0 + 0x5E.
+    // Clean deterministic 8-byte console ID at P0 + 0x56 (used by SYSINFO_INIT).
+    // Leave P0 + 0x5E..0x60 erased (`0xFF, 0xFF`) like retail FlashROM: Katana
+    // `sySysInfoInit` treats non-`0xFFFF` bytes here as an override for `0x8C00_0070..0x72`.
     flash[p0 + 0x56..p0 + 0x5E].copy_from_slice(&[0x00, 0x00, 0x44, 0x43, 0x45, 0x4D, 0x55, 0x01]);
-    flash[p0 + 0x5E..p0 + 0x60].copy_from_slice(&[0x00, 0x00]);
     // Secondary factory copy at P0 + 0xA0.
     flash[p0 + 0xA0..p0 + 0xA5].copy_from_slice(&[
         b'0',
@@ -102,16 +102,19 @@ pub fn init_clean_flash(
 
     // Partition 2 (0x1C000, 16 KiB = 256 logical blocks of 64 bytes):
     // Write logical block 1 (offset 0x1C040): System Configuration (block_id = 0x0005).
+    // The 60-byte payload starts at blk[2..62]; its first 8 bytes (blk[2..10])
+    // are cached by the Boot ROM and Katana `syCfg` at `0x8C00_0078..0x8C00_0080`:
+    //   blk[2..6] (payload +0..4, 0x8C00_0078..7C): time offset (0)
+    //   blk[6]    (payload +4,    0x8C00_007C):    reserved / time flag (0)
+    //   blk[7]    (payload +5,    0x8C00_007D):    language (0=JP, 1=EN, 2=DE, 3=FR, 4=ES, 5=IT)
+    //   blk[8]    (payload +6,    0x8C00_007E):    audio mode (0=Stereo, 1=Mono)
+    //   blk[9]    (payload +7,    0x8C00_007F):    auto-start (0=On, 1=Off)
     let p2_blk1 = 0x1C000 + 64;
     let mut blk = [0u8; 64];
     blk[0..2].copy_from_slice(&0x0005u16.to_le_bytes()); // block_id = SYSCONFIG
-    // Bytes 2..6: time offset (0)
-    // Byte 6: language (0=JP, 1=EN, 2=DE, 3=FR, 4=ES, 5=IT)
-    blk[6] = language as u8;
-    // Byte 7: audio mode (0=Stereo, 1=Mono)
-    blk[7] = 0;
-    // Byte 8: auto-start (0=On)
-    blk[8] = 0;
+    blk[7] = language as u8;
+    blk[8] = 0; // Stereo
+    blk[9] = 0; // Auto-start On
     let crc = flash_crc16(&blk[0..62]);
     blk[62..64].copy_from_slice(&crc.to_le_bytes());
     flash[p2_blk1..p2_blk1 + 64].copy_from_slice(&blk);

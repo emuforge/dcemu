@@ -149,11 +149,26 @@ impl BiosInterface for Bios {
 
 impl Stateful for Bios {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"BIOS", 2, |io, v| {
+        io.section(*b"BIOS", 3, |io, v| {
             self.font_locked.state(io);
             self.syscalls_handled.state(io);
-            if v >= 2 {
+            if v >= 3 {
                 self.gdc.state(io);
+                self.menu_exit_requested.state(io);
+                self.reboot_requested.state(io);
+            } else if v == 2 {
+                // Backwards-compatible load for v2 savestates prior to GdcState streaming fields.
+                self.gdc.next_cmd_id.state(io);
+                self.gdc.last_cmd_id.state(io);
+                self.gdc.last_cmd_status.state(io);
+                self.gdc.last_bytes_transferred.state(io);
+                self.gdc.sector_mode.state(io);
+                self.gdc.dma_callback.state(io);
+                self.gdc.dma_callback_param.state(io);
+                self.gdc.pio_callback.state(io);
+                self.gdc.pio_callback_param.state(io);
+                self.gdc.drive_state.state(io);
+                self.gdc.current_fad.state(io);
                 self.menu_exit_requested.state(io);
                 self.reboot_requested.state(io);
             }
@@ -311,6 +326,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], BIOS_FONT_VIRTUAL_ADDR);
@@ -326,6 +342,7 @@ mod tests {
             disc: None,
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -345,6 +362,7 @@ mod tests {
             disc: None,
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::FlashRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -376,6 +394,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 1); // cmd id 1
@@ -478,6 +497,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -549,6 +569,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -568,6 +589,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 2);
@@ -585,6 +607,7 @@ mod tests {
             disc: Some(&mut disc),
             translate_va: None,
             tlb_fault: false,
+            raise_gdrom_dma_irq: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 0);
@@ -640,6 +663,7 @@ mod tests {
                 disc: Some(&mut disc),
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
+                raise_gdrom_dma_irq: false,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(ctx.tlb_fault);
@@ -668,6 +692,7 @@ mod tests {
                 disc: Some(&mut disc),
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
+                raise_gdrom_dma_irq: false,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -681,5 +706,302 @@ mod tests {
         // Lead-out entry at TOC + 404 (entry 101) -> VA 0x080E_0094 -> PA 0x0C09_0094!
         let lead_out = u32::from_le_bytes([ram[0x90094], ram[0x90095], ram[0x90096], ram[0x90097]]);
         assert_eq!(lead_out & 0x00FF_FFFF, GD_HD_START_FAD + 1000);
+    }
+
+    #[test]
+    fn flash_sysconfig_offsets_and_sysinfo_cache() {
+        let bios = Bios::new();
+        let mut flash = vec![0u8; FLASH_SIZE];
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+
+        // Default Region::Auto + Language::English + Broadcast::Auto -> USA / English / NTSC.
+        bios.init_flash(
+            &mut flash,
+            Region::Auto,
+            Broadcast::Auto,
+            CableType::Vga,
+            Language::English,
+        );
+        assert_eq!(&flash[0x1A000..0x1A005], b"00110");
+        assert_eq!(&flash[0x1A0A0..0x1A0A5], b"00110");
+        // P0 + 0x5E..0x60 must stay erased (0xFF, 0xFF) so Katana sySysInfoInit
+        // does not overwrite 0x8C00_0070..0x72.
+        assert_eq!(&flash[0x1A05E..0x1A060], &[0xFF, 0xFF]);
+
+        // Partition 2 block 1 (0x1C040) = block_id 0x0005 (SYSCONFIG):
+        //   blk[7] = language (1 = English), blk[8] = audio (0 = Stereo), blk[9] = autostart (0 = On).
+        let blk = &flash[0x1C040..0x1C080];
+        assert_eq!(u16::from_le_bytes([blk[0], blk[1]]), 0x0005);
+        assert_eq!(blk[7], Language::English as u8);
+        assert_eq!(blk[8], 0);
+        assert_eq!(blk[9], 0);
+        assert_eq!(u16::from_le_bytes([blk[62], blk[63]]), flash_crc16(&blk[0..62]));
+
+        // install_hle_ram_vectors caches SYSINFO + SYSCONFIG at 0x8C00_0068..0x80.
+        install_hle_ram_vectors(&mut ram, &flash);
+        assert_eq!(&ram[0x70..0x75], b"00110");
+        assert_eq!(ram[0x7D], Language::English as u8);
+        assert_eq!(ram[0x7E], 0);
+        assert_eq!(ram[0x7F], 0);
+
+        // Japan + Japanese -> "00000" and blk[7] == 0.
+        bios.init_flash(
+            &mut flash,
+            Region::Japan,
+            Broadcast::Auto,
+            CableType::Vga,
+            Language::Japanese,
+        );
+        assert_eq!(&flash[0x1A000..0x1A005], b"00000");
+        assert_eq!(flash[0x1C040 + 7], Language::Japanese as u8);
+        install_hle_ram_vectors(&mut ram, &flash);
+        assert_eq!(ram[0x7D], 0);
+
+        // Europe + French + Broadcast::Auto -> "00231" (PAL) and blk[7] == 3.
+        bios.init_flash(
+            &mut flash,
+            Region::Europe,
+            Broadcast::Auto,
+            CableType::Vga,
+            Language::French,
+        );
+        assert_eq!(&flash[0x1A000..0x1A005], b"00231");
+        assert_eq!(flash[0x1C040 + 7], Language::French as u8);
+        install_hle_ram_vectors(&mut ram, &flash);
+        assert_eq!(ram[0x7D], Language::French as u8);
+    }
+
+    #[test]
+    fn gdc_dmaread_stream_chunked_transfer_and_tlb_retry() {
+        let mut bios = Bios::new();
+        let mut flash = vec![0u8; FLASH_SIZE];
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+
+        // Synthetic disc with 3 distinct 2048-byte sectors at FAD 45150..45152.
+        let mut sectors = std::collections::BTreeMap::new();
+        for s in 0..3u32 {
+            let mut buf = [0u8; 2048];
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((s as usize * 67 + i) & 0xFF) as u8;
+            }
+            sectors.insert(GD_HD_START_FAD + s, buf);
+        }
+        let mut disc = SyntheticDisc {
+            kind: DiscKind::GdRom,
+            tracks: vec![TrackEntry {
+                number: 3,
+                start_fad: GD_HD_START_FAD,
+                end_fad: GD_HD_START_FAD + 100,
+                is_data: true,
+                high_density: true,
+            }],
+            sectors,
+        };
+
+        // Open DMAREAD_STREAM(fad=45150, count=3, dst=0) via virtual params VA 0x0204_F000.
+        ram[0x60000..0x60004].copy_from_slice(&GD_HD_START_FAD.to_le_bytes());
+        ram[0x60004..0x60008].copy_from_slice(&3u32.to_le_bytes());
+        ram[0x60008..0x6000C].copy_from_slice(&0u32.to_le_bytes()); // intentionally NULL!
+
+        let mut map_page_b = false;
+        let make_tr = |mapped: bool| {
+            move |va: u32, _is_write: bool| -> Result<u32, ()> {
+                match va & !0xFFF {
+                    0x0204_F000 => Ok(0x0C06_0000 | (va & 0xFFF)), // params & status
+                    0x0800_0000 => Ok(0x0C07_0000 | (va & 0xFFF)), // stream dst page 0
+                    0x0800_1000 if mapped => Ok(0x0C08_0000 | (va & 0xFFF)), // stream dst page 1
+                    _ => Err(()),
+                }
+            }
+        };
+
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::DMAREAD_STREAM;
+        r[5] = 0x0204_F000;
+        r[6] = 0;
+        r[7] = 0;
+        {
+            let mut tr = make_tr(false);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2DC2,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        let cmd_id = r[0];
+        assert_eq!(cmd_id, 1);
+        assert!(bios.gdc.stream_active);
+        assert_eq!(bios.gdc.last_cmd_status, 3); // CD_CMD_STREAMING
+
+        // GET_CMD_STAT reports 3 (streaming) and remaining = 6144 bytes.
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F100;
+        r[7] = 1;
+        {
+            let mut tr = make_tr(false);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2DD0,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 3);
+        assert_eq!(
+            u32::from_le_bytes([ram[0x6010C], ram[0x6010D], ram[0x6010E], ram[0x6010F]]),
+            6144
+        );
+
+        // Chunk 1: REQ_DMA_TRANS(cmd_id, [0x0800_0000, 5000]) crosses into unmapped 0x0800_1000
+        // -> atomic TLB fault, stream_offset stays 0!
+        ram[0x60200..0x60204].copy_from_slice(&0x0800_0000u32.to_le_bytes());
+        ram[0x60204..0x60208].copy_from_slice(&5000u32.to_le_bytes());
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F200;
+        r[7] = 6;
+        {
+            let mut tr = make_tr(map_page_b);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2DE0,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(ctx.tlb_fault);
+            assert!(!ctx.raise_gdrom_dma_irq);
+        }
+        assert_eq!(bios.gdc.stream_offset, 0);
+        assert!(bios.gdc.stream_active);
+
+        // Map page 0x0800_1000 and retry Chunk 1 (5000 bytes across 2.44 sectors + 2 pages).
+        map_page_b = true;
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F200;
+        r[7] = 6;
+        {
+            let mut tr = make_tr(map_page_b);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2DE0,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+            assert!(ctx.raise_gdrom_dma_irq);
+        }
+        assert_eq!(r[0], 0);
+        assert_eq!(bios.gdc.stream_offset, 5000);
+        assert_eq!(bios.gdc.last_cmd_status, 3);
+        // Verify byte 0 (sector 0 byte 0) and byte 4096 (sector 2 byte 0 in second physical page).
+        assert_eq!(ram[0x70000], 0);
+        assert_eq!(ram[0x80000], (2 * 67) as u8);
+
+        // CHECK_DMA_TRANS writes 0 remaining and returns 0.
+        ram[0x60300..0x60304].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F300;
+        r[7] = 7;
+        {
+            let mut tr = make_tr(map_page_b);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2DF0,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 0);
+        assert_eq!(&ram[0x60300..0x60304], &[0, 0, 0, 0]);
+
+        // Chunk 2: drain remaining 1144 bytes -> status becomes 2 (COMPLETED).
+        ram[0x60200..0x60204].copy_from_slice(&0x8C09_0000u32.to_le_bytes());
+        ram[0x60204..0x60208].copy_from_slice(&1144u32.to_le_bytes());
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F200;
+        r[7] = 6;
+        {
+            let mut tr = make_tr(map_page_b);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2E00,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 0);
+        assert!(!bios.gdc.stream_active);
+        assert_eq!(bios.gdc.last_cmd_status, 2);
+        // Byte 5000 is sector 2 byte (5000 - 4096) = 904.
+        assert_eq!(ram[0x90000], ((2 * 67 + 904) & 0xFF) as u8);
+
+        // Final GET_CMD_STAT returns 2 (completed) and retires to 0.
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x0204_F100;
+        r[7] = 1;
+        {
+            let mut tr = make_tr(map_page_b);
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_2E10,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 2);
+        assert_eq!(bios.gdc.last_cmd_status, 0);
     }
 }

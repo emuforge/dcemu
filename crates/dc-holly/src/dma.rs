@@ -209,61 +209,99 @@ pub struct SortDmaRegs {
     pub baaw: u32,
     /// Link entry width (`SB_SDWLT`, `0x005F_6818`: `0` = 16-bit, `1` = 32-bit).
     pub wlt: u32,
-    /// Link address shift (`SB_SDLAS`, `0x005F_681C`: `0` = `<<5`, `1` = `<<4`).
+    /// Link address shift (`SB_SDLAS`, `0x005F_681C`: `0` = byte offset `<<0`, `1` = 32B unit `<<5`).
     pub las: u32,
     /// Start/busy (`SB_SDST`, `0x005F_6820`).
     pub st: u32,
 }
 
 impl SortDmaRegs {
-    /// Walks the Sort-DMA linked list in `ram` and invokes `emit` for every
-    /// 32-byte TA packet referenced, returning total packets emitted.
+    /// Walks the HOLLY Sort-DMA link table and per-bucket packet chains in `ram`,
+    /// invoking `emit` for every 32-byte TA packet referenced and returning the
+    /// total packet count emitted.
     ///
-    /// Bounded to prevent infinite loops on corrupted guest link tables.
+    /// Hardware format (observed on Dreamcast Windows CE Direct3D Sort-DMA):
+    /// - `SB_SDSTAW` points to an array of single link entries (`u16` when
+    ///   `SB_SDWLT == 0`, `u32` when `SB_SDWLT == 1`).
+    /// - Entry value `2` terminates Sort-DMA; `1` (or `0`) skips an empty bucket.
+    /// - Otherwise, the bucket chain starts at `addr = (SDBAAW + (link << shift))`
+    ///   where `shift = 0` (`SDLAS == 0`) or `5` (`SDLAS == 1`).
+    /// - Each block header at `addr` stores its contiguous 32-byte TA packet count
+    ///   in `word[6]` (`+0x18`) and the next link offset in `word[7]` (`+0x1C`,
+    ///   with `1` ending the bucket chain and `2` terminating Sort-DMA).
     pub fn execute(&mut self, ram: &[u8], mut emit: impl FnMut(&[u8; 32])) -> usize {
-        const MAX_LINKS: usize = 65_536;
+        const MAX_TABLE_ENTRIES: usize = 65_536;
+        const MAX_CHAIN_NODES: usize = 65_536;
+        const MAX_BLOCK_PKTS: u32 = 4096;
+
+        if ram.len() < 32 {
+            self.st = 0;
+            return 0;
+        }
         let mask = MAIN_RAM_SIZE - 1;
         let mut table_addr = (self.staw as usize) & mask;
         let base_addr = (self.baaw as usize) & mask;
-        let shift = if (self.las & 1) == 0 { 5 } else { 4 };
+        let shift = if (self.las & 1) == 0 { 0usize } else { 5usize };
         let wide = (self.wlt & 1) != 0;
         let mut packets = 0usize;
 
-        for _ in 0..MAX_LINKS {
-            let (next_idx, count) = if wide {
-                if table_addr + 8 > ram.len() {
+        'outer: for _ in 0..MAX_TABLE_ENTRIES {
+            let link = if wide {
+                if table_addr + 4 > ram.len() {
                     break;
                 }
-                let n = u32::from_le_bytes([
+                let v = u32::from_le_bytes([
                     ram[table_addr],
                     ram[table_addr + 1],
                     ram[table_addr + 2],
                     ram[table_addr + 3],
                 ]);
-                let c = u32::from_le_bytes([
-                    ram[table_addr + 4],
-                    ram[table_addr + 5],
-                    ram[table_addr + 6],
-                    ram[table_addr + 7],
-                ]);
-                table_addr = (table_addr + 8) & mask;
-                (n, c)
+                table_addr = (table_addr + 4) & mask;
+                v
             } else {
-                if table_addr + 4 > ram.len() {
+                if table_addr + 2 > ram.len() {
                     break;
                 }
-                let n = u32::from(u16::from_le_bytes([ram[table_addr], ram[table_addr + 1]]));
-                let c = u32::from(u16::from_le_bytes([ram[table_addr + 2], ram[table_addr + 3]]));
-                table_addr = (table_addr + 4) & mask;
-                (n, c)
+                let v = u32::from(u16::from_le_bytes([ram[table_addr], ram[table_addr + 1]]));
+                table_addr = (table_addr + 2) & mask;
+                v
             };
 
-            if next_idx == 1 {
+            if link == 2 {
                 break;
             }
-            if next_idx >= 2 && count > 0 {
-                let mut pkt_addr = base_addr.wrapping_add((next_idx as usize) << shift) & mask;
-                for _ in 0..count.min(4096) {
+            if link <= 1 {
+                continue;
+            }
+
+            let mut cur = link;
+            for _ in 0..MAX_CHAIN_NODES {
+                if cur == 2 {
+                    break 'outer;
+                }
+                if cur <= 1 {
+                    break;
+                }
+                let addr = (base_addr.wrapping_add((cur as usize) << shift) & !0x1F) & mask;
+                if addr + 32 > ram.len() {
+                    break;
+                }
+                let count = u32::from_le_bytes([
+                    ram[addr + 0x18],
+                    ram[addr + 0x19],
+                    ram[addr + 0x1A],
+                    ram[addr + 0x1B],
+                ]);
+                let next = u32::from_le_bytes([
+                    ram[addr + 0x1C],
+                    ram[addr + 0x1D],
+                    ram[addr + 0x1E],
+                    ram[addr + 0x1F],
+                ]);
+
+                let n = count.min(MAX_BLOCK_PKTS);
+                let mut pkt_addr = addr;
+                for _ in 0..n {
                     if pkt_addr + 32 <= ram.len() {
                         let mut pkt = [0u8; 32];
                         pkt.copy_from_slice(&ram[pkt_addr..pkt_addr + 32]);
@@ -272,6 +310,8 @@ impl SortDmaRegs {
                     }
                     pkt_addr = (pkt_addr + 32) & mask;
                 }
+
+                cur = if wide { next } else { next & 0xFFFF };
             }
         }
         self.st = 0;

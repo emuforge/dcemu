@@ -735,27 +735,56 @@ mod tests {
         assert_eq!(holly.read_u32(0x005F_7814), 0);
         assert_eq!(holly.read_u32(0x005F_78C8), 0x400);
 
-        // Sort-DMA linked list walk (16-bit entries, 32-byte shift)
+        // Sort-DMA linked list walk (32-bit entries, byte-offset SDLAS=0, matching WinCE Direct3D)
         let mut ram = vec![0u8; 4096];
-        // Table at 0x0000: entry 0 = (idx=2, count=2), entry 1 = (idx=1 end, count=0)
-        ram[0..2].copy_from_slice(&2u16.to_le_bytes());
-        ram[2..4].copy_from_slice(&2u16.to_le_bytes());
-        ram[4..6].copy_from_slice(&1u16.to_le_bytes());
-        ram[6..8].copy_from_slice(&0u16.to_le_bytes());
-        // Base at 0x0100: packet at idx 2 -> 0x0100 + (2 << 5) = 0x0140
+        // Link table at 0x0000: [0x0140, 1 (skip), 0x0200, 2 (end)]
+        ram[0..4].copy_from_slice(&0x0040u32.to_le_bytes()); // base 0x0100 + 0x0040 = 0x0140
+        ram[4..8].copy_from_slice(&1u32.to_le_bytes()); // empty bucket
+        ram[8..12].copy_from_slice(&0x0100u32.to_le_bytes()); // base 0x0100 + 0x0100 = 0x0200
+        ram[12..16].copy_from_slice(&2u32.to_le_bytes()); // end of Sort-DMA
+
+        // Bucket 0 node 0 at 0x0140: 2 packets (0xAA, 0xBB), chained to offset 0x0080 (0x0180)
         ram[0x0140] = 0xAA;
+        ram[0x0140 + 0x18..0x0140 + 0x1C].copy_from_slice(&2u32.to_le_bytes());
+        ram[0x0140 + 0x1C..0x0140 + 0x20].copy_from_slice(&0x0080u32.to_le_bytes());
         ram[0x0160] = 0xBB;
-        holly.write_u32(0x005F_6810, 0x0000);
-        holly.write_u32(0x005F_6814, 0x0100);
-        holly.write_u32(0x005F_6818, 0);
-        holly.write_u32(0x005F_681C, 0);
+        // Bucket 0 node 1 at 0x0180: 1 packet (0xCC), next = 1 (end of bucket)
+        ram[0x0180] = 0xCC;
+        ram[0x0180 + 0x18..0x0180 + 0x1C].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x0180 + 0x1C..0x0180 + 0x20].copy_from_slice(&1u32.to_le_bytes());
+        // Bucket 2 node 0 at 0x0200: 1 packet (0xDD), next = 1
+        ram[0x0200] = 0xDD;
+        ram[0x0200 + 0x18..0x0200 + 0x1C].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x0200 + 0x1C..0x0200 + 0x20].copy_from_slice(&1u32.to_le_bytes());
+
+        holly.write_u32(0x005F_6810, 0x0000); // SB_SDSTAW
+        holly.write_u32(0x005F_6814, 0x0100); // SB_SDBAAW
+        holly.write_u32(0x005F_6818, 1); // SB_SDWLT = 32-bit
+        holly.write_u32(0x005F_681C, 0); // SB_SDLAS = byte offset (<< 0)
         holly.write_u32(0x005F_6820, 1);
 
         let mut seen = Vec::new();
         let count = holly.sort_dma.execute(&ram, |pkt| seen.push(pkt[0]));
-        assert_eq!(count, 2);
-        assert_eq!(seen, vec![0xAA, 0xBB]);
+        assert_eq!(count, 4);
+        assert_eq!(seen, vec![0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(holly.read_u32(0x005F_6820), 0);
+
+        // Also verify 16-bit entries with 32-byte shift (SB_SDWLT=0, SB_SDLAS=1)
+        let mut ram16 = vec![0u8; 4096];
+        ram16[0..2].copy_from_slice(&3u16.to_le_bytes()); // 0x0100 + (3 << 5) = 0x0160
+        ram16[2..4].copy_from_slice(&2u16.to_le_bytes()); // end
+        ram16[0x0160] = 0xEE;
+        ram16[0x0160 + 0x18..0x0160 + 0x1C].copy_from_slice(&1u32.to_le_bytes());
+        ram16[0x0160 + 0x1C..0x0160 + 0x20].copy_from_slice(&1u32.to_le_bytes());
+        holly.write_u32(0x005F_6810, 0x0000);
+        holly.write_u32(0x005F_6814, 0x0100);
+        holly.write_u32(0x005F_6818, 0);
+        holly.write_u32(0x005F_681C, 1);
+        holly.write_u32(0x005F_6820, 1);
+        seen.clear();
+        let count16 = holly.sort_dma.execute(&ram16, |pkt| seen.push(pkt[0]));
+        assert_eq!(count16, 1);
+        assert_eq!(seen, vec![0xEE]);
     }
 
     #[test]

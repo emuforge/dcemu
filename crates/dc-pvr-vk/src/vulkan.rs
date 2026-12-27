@@ -295,6 +295,11 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(out)
 }
 
+/// Total command buffer / fence slots in `VkContext`:
+/// - Slots `0..2`: 2-in-flight async 3D render frame submissions.
+/// - Slots `2..5`: 3-slot rotating auxiliary / async present submissions.
+pub(crate) const CMD_SLOT_COUNT: usize = 5;
+
 /// Owning Vulkan 1.1 device, queue, command pool, descriptor pool, and extensions.
 pub(crate) struct VkContext {
     _entry: ash::Entry,
@@ -302,8 +307,10 @@ pub(crate) struct VkContext {
     pub(crate) device: ash::Device,
     pub(crate) queue: vk::Queue,
     pub(crate) cmd_pool: vk::CommandPool,
-    pub(crate) cmd: vk::CommandBuffer,
-    pub(crate) fence: vk::Fence,
+    pub(crate) cmds: [vk::CommandBuffer; CMD_SLOT_COUNT],
+    pub(crate) fences: [vk::Fence; CMD_SLOT_COUNT],
+    pub(crate) in_flight: [bool; CMD_SLOT_COUNT],
+    pub(crate) active_slot: usize,
     pub(crate) desc_pool: vk::DescriptorPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub(crate) device_name: String,
@@ -483,15 +490,34 @@ impl VkContext {
         let alloc_cmd = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
+            .command_buffer_count(CMD_SLOT_COUNT as u32);
         // SAFETY: `cmd_pool` belongs to `device`.
-        let cmd = unsafe { device.allocate_command_buffers(&alloc_cmd) }
-            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?[0];
+        let cmd_vec = unsafe { device.allocate_command_buffers(&alloc_cmd) }
+            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?;
+        let cmds: [vk::CommandBuffer; CMD_SLOT_COUNT] =
+            cmd_vec.try_into().map_err(|_| "unexpected command buffer count".to_string())?;
 
         let fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: `device` is valid.
-        let fence = unsafe { device.create_fence(&fence_info, None) }
-            .map_err(|e| format!("vkCreateFence failed: {e}"))?;
+        let mut fences = [vk::Fence::null(); CMD_SLOT_COUNT];
+        for (idx, slot) in fences.iter_mut().enumerate() {
+            // SAFETY: `device` is valid.
+            match unsafe { device.create_fence(&fence_info, None) } {
+                Ok(f) => *slot = f,
+                Err(e) => {
+                    for &created in &fences[..idx] {
+                        // SAFETY: Cleaning up already-created fences on error.
+                        unsafe { device.destroy_fence(created, None) };
+                    }
+                    // SAFETY: Clean up pool, device, and instance on error.
+                    unsafe {
+                        device.destroy_command_pool(cmd_pool, None);
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
+                    return Err(format!("vkCreateFence failed: {e}"));
+                }
+            }
+        }
 
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
@@ -528,8 +554,10 @@ impl VkContext {
             device,
             queue,
             cmd_pool,
-            cmd,
-            fence,
+            cmds,
+            fences,
+            in_flight: [false; CMD_SLOT_COUNT],
+            active_slot: 0,
             desc_pool,
             mem_props,
             device_name,
@@ -560,6 +588,30 @@ impl VkContext {
     pub(crate) fn wait_idle(&self) {
         // SAFETY: `device` is valid and owned by `self`.
         let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    pub(crate) fn wait_idle_and_clear_slots(&mut self) {
+        self.wait_idle();
+        self.in_flight.fill(false);
+    }
+
+    pub(crate) fn wait_slot(&mut self, slot: usize, timeout_ns: u64) -> Result<(), String> {
+        if !self.in_flight[slot] {
+            return Ok(());
+        }
+        // SAFETY: `self.fences[slot]` is valid and currently in flight.
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.fences[slot]], true, timeout_ns)
+                .map_err(|e| format!("vkWaitForFences(slot {slot}) failed: {e}"))?;
+        }
+        self.in_flight[slot] = false;
+        Ok(())
+    }
+
+    #[inline]
+    fn active_cmd(&self) -> vk::CommandBuffer {
+        self.cmds[self.active_slot]
     }
 
     pub(crate) fn find_memory_type(
@@ -857,9 +909,39 @@ impl VkContext {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(std::slice::from_ref(&color_ref))
             .depth_stencil_attachment(&depth_ref);
+        let dependency = vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+            )
+            .dst_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            )
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
         let rp_info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)
-            .subpasses(std::slice::from_ref(&subpass));
+            .subpasses(std::slice::from_ref(&subpass))
+            .dependencies(std::slice::from_ref(&dependency));
         // SAFETY: All slices stay live across `create_render_pass`.
         unsafe { self.device.create_render_pass(&rp_info, None) }
             .map_err(|e| format!("vkCreateRenderPass failed: {e}"))
@@ -1433,72 +1515,90 @@ impl VkContext {
         Ok(pipelines[0])
     }
 
-    pub(crate) fn begin_cmd(&self) -> Result<(), String> {
-        // SAFETY: Command buffer is not in flight when `begin_cmd` is called.
+    pub(crate) fn begin_slot(&mut self, slot: usize, timeout_ns: u64) -> Result<(), String> {
+        self.wait_slot(slot, timeout_ns)?;
+        self.active_slot = slot;
+        let cmd = self.cmds[slot];
+        // SAFETY: `cmd` is not in flight after `wait_slot` succeeded.
         unsafe {
             self.device
-                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("vkResetCommandBuffer failed: {e}"))?;
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device
-                .begin_command_buffer(self.cmd, &begin)
+                .begin_command_buffer(cmd, &begin)
                 .map_err(|e| format!("vkBeginCommandBuffer failed: {e}"))?;
         }
         Ok(())
     }
 
-    pub(crate) fn submit_and_wait(&self) -> Result<(), String> {
-        // SAFETY: `self.cmd` was begun by `begin_cmd` and `self.fence` is valid.
+    pub(crate) fn submit_slot_async(&mut self, slot: usize) -> Result<(), String> {
+        let cmd = self.cmds[slot];
+        let fence = self.fences[slot];
+        // SAFETY: `cmd` was begun by `begin_slot(slot)` and `fence` is idle.
         unsafe {
             self.device
-                .end_command_buffer(self.cmd)
+                .end_command_buffer(cmd)
                 .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
+            self.device.reset_fences(&[fence]).map_err(|e| format!("vkResetFences failed: {e}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
             self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences failed: {e}"))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.cmd));
-            self.device
-                .queue_submit(self.queue, &[submit], self.fence)
+                .queue_submit(self.queue, &[submit], fence)
                 .map_err(|e| format!("vkQueueSubmit failed: {e}"))?;
-            self.device
-                .wait_for_fences(&[self.fence], true, 10_000_000_000)
-                .map_err(|e| format!("vkWaitForFences failed: {e}"))?;
         }
+        self.in_flight[slot] = true;
         Ok(())
     }
 
+    pub(crate) fn submit_slot_and_wait(&mut self, slot: usize) -> Result<(), String> {
+        self.submit_slot_async(slot)?;
+        self.wait_slot(slot, 10_000_000_000)
+    }
+
     #[cfg(unix)]
-    pub(crate) fn submit_with_semaphores(
-        &self,
+    pub(crate) fn submit_slot_with_semaphores_async(
+        &mut self,
+        slot: usize,
         wait_sem: Option<vk::Semaphore>,
         signal_sem: vk::Semaphore,
     ) -> Result<(), String> {
-        // SAFETY: `self.cmd` is recording, semaphores belong to `self.device`.
+        let cmd = self.cmds[slot];
+        let fence = self.fences[slot];
+        // SAFETY: `cmd` is recording, `fence` is idle, semaphores belong to `self.device`.
         unsafe {
             self.device
-                .end_command_buffer(self.cmd)
+                .end_command_buffer(cmd)
                 .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences failed: {e}"))?;
+            self.device.reset_fences(&[fence]).map_err(|e| format!("vkResetFences failed: {e}"))?;
             let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
+            let wait_arr;
             let mut submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&self.cmd))
+                .command_buffers(std::slice::from_ref(&cmd))
                 .signal_semaphores(std::slice::from_ref(&signal_sem));
-            let wait_arr = wait_sem.into_iter().collect::<Vec<_>>();
-            if !wait_arr.is_empty() {
+            if let Some(w) = wait_sem {
+                wait_arr = [w];
                 submit = submit.wait_semaphores(&wait_arr).wait_dst_stage_mask(&wait_stages);
             }
             self.device
-                .queue_submit(self.queue, &[submit], self.fence)
+                .queue_submit(self.queue, &[submit], fence)
                 .map_err(|e| format!("vkQueueSubmit(shared) failed: {e}"))?;
-            // Bounded 2s fence timeout so a stalled host release semaphore can never wedge a process.
-            self.device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|e| format!("vkWaitForFences(shared) failed: {e}"))?;
         }
+        self.in_flight[slot] = true;
         Ok(())
+    }
+
+    pub(crate) fn cmd_update_buffer<T: Copy>(&self, dst: &Buffer, data: &[T]) {
+        let byte_len = std::mem::size_of_val(data);
+        if byte_len == 0 || byte_len as u64 > dst.size || byte_len > 65536 {
+            return;
+        }
+        // SAFETY: `T: Copy` has valid initialized bytes; `self.active_cmd()` is recording outside a render pass.
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) };
+        // SAFETY: `dst` has `TRANSFER_DST` usage and `byte_len` is <= 65536 and a multiple of 4.
+        unsafe {
+            self.device.cmd_update_buffer(self.active_cmd(), dst.handle, 0, bytes);
+        }
     }
 
     pub(crate) fn cmd_transition_image(
@@ -1528,10 +1628,10 @@ impl VkContext {
             })
             .src_access_mask(src_access)
             .dst_access_mask(dst_access);
-        // SAFETY: `self.cmd` is recording and `img` belongs to `self.device`.
+        // SAFETY: `self.active_cmd()` is recording and `img` belongs to `self.device`.
         unsafe {
             self.device.cmd_pipeline_barrier(
-                self.cmd,
+                self.active_cmd(),
                 src_stage,
                 dst_stage,
                 vk::DependencyFlags::empty(),
@@ -1552,10 +1652,10 @@ impl VkContext {
     ) {
         let barrier =
             vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access);
-        // SAFETY: `self.cmd` is currently recording.
+        // SAFETY: `self.active_cmd()` is currently recording.
         unsafe {
             self.device.cmd_pipeline_barrier(
-                self.cmd,
+                self.active_cmd(),
                 src_stage,
                 dst_stage,
                 vk::DependencyFlags::empty(),
@@ -1605,7 +1705,7 @@ impl VkContext {
         // SAFETY: `staging` is large enough for `src_offset + dst.width * dst.height * 4` bytes.
         unsafe {
             self.device.cmd_copy_buffer_to_image(
-                self.cmd,
+                self.active_cmd(),
                 staging.handle,
                 dst.handle,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1655,7 +1755,7 @@ impl VkContext {
         // SAFETY: `src` and `dst` are transitioned to transfer layouts and valid.
         unsafe {
             self.device.cmd_blit_image(
-                self.cmd,
+                self.active_cmd(),
                 src.handle,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst.handle,
@@ -1686,7 +1786,7 @@ impl VkContext {
         // SAFETY: `dst` buffer has at least `src.width * src.height * 4` bytes.
         unsafe {
             self.device.cmd_copy_image_to_buffer(
-                self.cmd,
+                self.active_cmd(),
                 src.handle,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst.handle,
@@ -1706,7 +1806,7 @@ impl VkContext {
         // SAFETY: `layout` declares matching vertex + fragment push constant range.
         unsafe {
             self.device.cmd_push_constants(
-                self.cmd,
+                self.active_cmd(),
                 layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
@@ -1716,9 +1816,9 @@ impl VkContext {
     }
 
     pub(crate) fn cmd_fill_buffer(&self, buf: &Buffer, value: u32) {
-        // SAFETY: `self.cmd` is recording and `buf` belongs to `self.device`.
+        // SAFETY: `self.active_cmd()` is recording and `buf` belongs to `self.device`.
         unsafe {
-            self.device.cmd_fill_buffer(self.cmd, buf.handle, 0, vk::WHOLE_SIZE, value);
+            self.device.cmd_fill_buffer(self.active_cmd(), buf.handle, 0, vk::WHOLE_SIZE, value);
         }
     }
 
@@ -1747,14 +1847,18 @@ impl VkContext {
             .clear_values(&clears);
         // SAFETY: `render_pass` and `framebuffer` belong to `self.device` and `clears` outlives call.
         unsafe {
-            self.device.cmd_begin_render_pass(self.cmd, &info, vk::SubpassContents::INLINE);
+            self.device.cmd_begin_render_pass(
+                self.active_cmd(),
+                &info,
+                vk::SubpassContents::INLINE,
+            );
         }
     }
 
     pub(crate) fn cmd_end_render_pass(&self) {
-        // SAFETY: `self.cmd` has an active render pass.
+        // SAFETY: `self.active_cmd()` has an active render pass.
         unsafe {
-            self.device.cmd_end_render_pass(self.cmd);
+            self.device.cmd_end_render_pass(self.active_cmd());
         }
     }
 
@@ -1779,10 +1883,10 @@ impl VkContext {
             offset: vk::Offset2D { x: sc_x, y: sc_y },
             extent: vk::Extent2D { width: sc_w.max(1), height: sc_h.max(1) },
         };
-        // SAFETY: `self.cmd` is recording inside a render pass with dynamic viewport & scissor.
+        // SAFETY: `self.active_cmd()` is recording inside a render pass with dynamic viewport & scissor.
         unsafe {
-            self.device.cmd_set_viewport(self.cmd, 0, &[vp]);
-            self.device.cmd_set_scissor(self.cmd, 0, &[sc]);
+            self.device.cmd_set_viewport(self.active_cmd(), 0, &[vp]);
+            self.device.cmd_set_scissor(self.active_cmd(), 0, &[sc]);
         }
     }
 
@@ -1792,12 +1896,13 @@ impl VkContext {
         layout: vk::PipelineLayout,
         sets: &[vk::DescriptorSet],
     ) {
+        let cmd = self.active_cmd();
         // SAFETY: `pipeline`, `layout`, and `sets` belong to `self.device`.
         unsafe {
-            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             if !sets.is_empty() {
                 self.device.cmd_bind_descriptor_sets(
-                    self.cmd,
+                    cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     layout,
                     0,
@@ -1808,32 +1913,65 @@ impl VkContext {
         }
     }
 
+    pub(crate) fn cmd_bind_graphics_pipeline(&self, pipeline: vk::Pipeline) {
+        // SAFETY: `pipeline` belongs to `self.device` and `self.active_cmd()` is recording.
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                self.active_cmd(),
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline,
+            );
+        }
+    }
+
+    pub(crate) fn cmd_bind_graphics_sets(
+        &self,
+        layout: vk::PipelineLayout,
+        sets: &[vk::DescriptorSet],
+    ) {
+        if sets.is_empty() {
+            return;
+        }
+        // SAFETY: `layout` and `sets` belong to `self.device`.
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                self.active_cmd(),
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                sets,
+                &[],
+            );
+        }
+    }
+
     pub(crate) fn cmd_bind_vertex_index(&self, vtx: &Buffer, idx: &Buffer) {
+        let cmd = self.active_cmd();
         // SAFETY: `vtx` and `idx` belong to `self.device`.
         unsafe {
-            self.device.cmd_bind_vertex_buffers(self.cmd, 0, &[vtx.handle], &[0]);
-            self.device.cmd_bind_index_buffer(self.cmd, idx.handle, 0, vk::IndexType::UINT32);
+            self.device.cmd_bind_vertex_buffers(cmd, 0, &[vtx.handle], &[0]);
+            self.device.cmd_bind_index_buffer(cmd, idx.handle, 0, vk::IndexType::UINT32);
         }
     }
 
     pub(crate) fn cmd_bind_vertex_only(&self, vtx: &Buffer) {
         // SAFETY: `vtx` belongs to `self.device`.
         unsafe {
-            self.device.cmd_bind_vertex_buffers(self.cmd, 0, &[vtx.handle], &[0]);
+            self.device.cmd_bind_vertex_buffers(self.active_cmd(), 0, &[vtx.handle], &[0]);
         }
     }
 
     pub(crate) fn cmd_draw_indexed(&self, index_count: u32, first_index: u32) {
         // SAFETY: Bound vertex/index buffers and graphics pipeline are valid for this draw.
         unsafe {
-            self.device.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
+            self.device.cmd_draw_indexed(self.active_cmd(), index_count, 1, first_index, 0, 0);
         }
     }
 
     pub(crate) fn cmd_draw(&self, vertex_count: u32, first_vertex: u32) {
         // SAFETY: Bound graphics pipeline (and optional vertex buffer) is valid for this draw.
         unsafe {
-            self.device.cmd_draw(self.cmd, vertex_count, 1, first_vertex, 0);
+            self.device.cmd_draw(self.active_cmd(), vertex_count, 1, first_vertex, 0);
         }
     }
 
@@ -1852,11 +1990,12 @@ impl VkContext {
                 std::mem::size_of::<ComputeDimsPush>(),
             )
         };
-        // SAFETY: `pipe` and `set` belong to `self.device` and `self.cmd` is recording.
+        let cmd = self.active_cmd();
+        // SAFETY: `pipe` and `set` belong to `self.device` and `cmd` is recording.
         unsafe {
-            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             self.device.cmd_bind_descriptor_sets(
-                self.cmd,
+                cmd,
                 vk::PipelineBindPoint::COMPUTE,
                 pipe.layout,
                 0,
@@ -1864,13 +2003,13 @@ impl VkContext {
                 &[],
             );
             self.device.cmd_push_constants(
-                self.cmd,
+                cmd,
                 pipe.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 bytes,
             );
-            self.device.cmd_dispatch(self.cmd, gx, gy, 1);
+            self.device.cmd_dispatch(cmd, gx, gy, 1);
         }
     }
 
@@ -2126,7 +2265,9 @@ impl Drop for VkContext {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_descriptor_pool(self.desc_pool, None);
-            self.device.destroy_fence(self.fence, None);
+            for fence in self.fences {
+                self.device.destroy_fence(fence, None);
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

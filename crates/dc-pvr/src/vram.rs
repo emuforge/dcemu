@@ -298,15 +298,25 @@ impl VramDirtyTracker {
     }
 
     /// Marks a canonical 32-bit VRAM byte range `[offset .. offset + len)` dirty.
+    #[inline]
     pub fn mark_dirty_32(&mut self, offset: u32, len: u32) {
         if len == 0 {
             return;
         }
         self.global_gen = self.global_gen.wrapping_add(1).max(1);
         let cur_gen = self.global_gen;
-        let len_clamped = len.min(VRAM_SIZE as u32);
         let start = offset & VRAM_MASK;
         let first_page = (start >> VRAM_PAGE_SHIFT) as usize;
+        if len <= VRAM_PAGE_SIZE as u32 {
+            let end_byte = start.wrapping_add(len - 1);
+            let last_page = ((end_byte & VRAM_MASK) >> VRAM_PAGE_SHIFT) as usize;
+            self.pages[first_page] = cur_gen;
+            if last_page != first_page {
+                self.pages[last_page] = cur_gen;
+            }
+            return;
+        }
+        let len_clamped = len.min(VRAM_SIZE as u32);
         let end_byte = start.wrapping_add(len_clamped - 1);
         let page_span = ((end_byte >> VRAM_PAGE_SHIFT) - (start >> VRAM_PAGE_SHIFT)) as usize + 1;
         let count = page_span.min(VRAM_PAGE_COUNT);

@@ -35,7 +35,7 @@ use dc_pvr::{
     PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba,
 };
 
-use crate::renderer::VkPvrRenderer;
+use crate::renderer::{PendingVramWriteback, VkPvrRenderer};
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
@@ -50,9 +50,20 @@ pub struct VulkanPvrBackend {
     dirty: VramDirtyTracker,
     last_palette_sub_hashes: [u64; 64],
     palette_hashes_init: bool,
+    /// Set by `notify_palette_write` / `PAL_RAM_CTRL` change; avoids hashing all 1024 entries on steady frames.
+    palette_dirty: bool,
     renderer: VkPvrRenderer,
+    /// Deferred 1x GPU->VRAM framebuffer writeback flushed lazily on RTT, CPU VRAM read, or savestate.
+    pending_writeback: Option<PendingVramWriteback>,
+    /// Ring of recently observed display scanout addresses (`FB_R_SOF1`/`FB_R_SOF2`) to identify display double-buffers.
+    known_display_sofs: [u32; 4],
+    known_display_cursor: usize,
+    /// Total lazy GPU->VRAM writeback flushes executed (0 on steady display-only frames).
+    vram_writeback_flushes: u64,
     /// True after a 3D `STARTRENDER` until overwritten by a direct CPU write into `FB_R_SOF`.
     has_3d_frame: bool,
+    /// Precomputed `(fb_r_sof1, fb_r_bytes)` when `FB_R_CTRL.enable` is true (avoids decoding 3 regs per VRAM burst).
+    fb_r_active_range: (u32, u32),
     /// True after `upload_2d_vram_display` uploads a direct 2D CPU framebuffer.
     has_2d_frame: bool,
     /// Scratch buffer for direct 2D CPU VRAM scanout uploads.
@@ -79,8 +90,14 @@ impl VulkanPvrBackend {
             dirty: VramDirtyTracker::new(),
             last_palette_sub_hashes: [0; 64],
             palette_hashes_init: false,
+            palette_dirty: true,
             renderer,
+            pending_writeback: None,
+            known_display_sofs: [0; 4],
+            known_display_cursor: 0,
+            vram_writeback_flushes: 0,
             has_3d_frame: false,
+            fb_r_active_range: (0, 0),
             has_2d_frame: false,
             scanout_2d_scratch: PvrFrame::default(),
             ta_packets: 0,
@@ -110,19 +127,114 @@ impl VulkanPvrBackend {
         self.renderer.output_dimensions()
     }
 
+    /// Returns `true` when a deferred 1x GPU-to-VRAM framebuffer writeback is pending.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_vram_writeback(&self) -> bool {
+        self.pending_writeback.is_some()
+    }
+
+    /// Returns the total number of lazy GPU-to-VRAM writeback flushes executed.
+    #[inline]
+    #[must_use]
+    pub const fn vram_writeback_flushes(&self) -> u64 {
+        self.vram_writeback_flushes
+    }
+
+    /// Fast O(1) check returning `true` when canonical 32-bit VRAM range
+    /// `[offset32 .. offset32 + len)` overlaps an unflushed GPU `STARTRENDER`
+    /// framebuffer (`FB_W_SOF1`/`FB_W_SOF2`).
+    ///
+    /// Callers (such as `dc-core` on SH-4 CPU VRAM reads or PVR DMA readback)
+    /// should call [`Self::flush_vram_writeback`] only when this returns `true`.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_pending_writeback(&self, offset32: u32, len: u32) -> bool {
+        self.pending_writeback.as_ref().is_some_and(|p| p.overlaps_32(offset32, len))
+    }
+
+    /// Fast O(1) check returning `true` when 64-bit interleaved VRAM range
+    /// `[addr64 .. addr64 + len)` overlaps an unflushed GPU `STARTRENDER`
+    /// framebuffer in either 4 MiB SDRAM bank.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_pending_writeback_64(&self, addr64: u32, len: u32) -> bool {
+        self.pending_writeback.as_ref().is_some_and(|p| p.overlaps_64(addr64, len))
+    }
+
+    /// Flushes any deferred 1x GPU-to-VRAM framebuffer writeback into 32-bit
+    /// `vram` (`FB_W_SOF1`/`FB_W_SOF2`) and marks the written VRAM pages dirty
+    /// for subsequent texture decodes. No-op when no writeback is pending.
+    pub fn flush_vram_writeback(&mut self, vram: &mut [u8]) {
+        let Some(pending) = self.pending_writeback.take() else {
+            return;
+        };
+        if self.renderer.execute_vram_writeback(&pending, vram, &mut self.dirty).is_ok() {
+            self.vram_writeback_flushes = self.vram_writeback_flushes.wrapping_add(1);
+        }
+    }
+
     /// Synchronizes PowerVR2 core registers and the 128-entry Fog Table from [`dc_pvr::Pvr`].
     pub fn sync_regs(&mut self, regs: &PvrRegs) {
         if self.regs.palette_format() != regs.palette_format() {
             self.dirty.mark_palette_dirty();
+            self.palette_dirty = true;
         }
         self.regs = regs.clone();
+        let fb_ctrl = self.regs.fb_r_ctrl();
+        self.fb_r_active_range = if fb_ctrl.enable {
+            let sof = self.regs.fb_r_sof1();
+            let (ww, h, modulus) = self.regs.fb_r_size();
+            let fb_bytes =
+                ww.saturating_add(modulus.saturating_sub(1)).saturating_mul(4).saturating_mul(h);
+            (sof, fb_bytes)
+        } else {
+            (0, 0)
+        };
+        self.record_display_sof(self.regs.fb_r_sof1());
+        self.record_display_sof(self.regs.fb_r_sof2());
+    }
+
+    fn record_display_sof(&mut self, sof: u32) {
+        if sof == 0 || self.known_display_sofs.contains(&sof) {
+            return;
+        }
+        self.known_display_sofs[self.known_display_cursor] = sof;
+        self.known_display_cursor = (self.known_display_cursor + 1) % self.known_display_sofs.len();
+    }
+
+    fn is_likely_display_target(&self, pending: &PendingVramWriteback) -> bool {
+        let sof1 = pending.fb_w_sof1;
+        if sof1 == self.regs.fb_r_sof1()
+            || (sof1 != 0 && sof1 == self.regs.fb_r_sof2())
+            || (sof1 != 0 && self.known_display_sofs.contains(&sof1))
+        {
+            return true;
+        }
+        if self.regs.get(dc_pvr::reg_offset::FB_R_SIZE) != 0 {
+            let fb_ctrl = self.regs.fb_r_ctrl();
+            let bpp = fb_ctrl.depth.bytes_per_pixel() as u32;
+            let (words_per_row, fb_r_h, _) = self.regs.fb_r_size();
+            let fb_r_w = (words_per_row * 4).checked_div(bpp).unwrap_or(0);
+            if fb_r_w > 0
+                && fb_r_h > 0
+                && pending.base_w == fb_r_w
+                && (pending.base_h == fb_r_h || pending.base_h == fb_r_h * 2)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Marks Palette RAM dirty for texture cache invalidation.
     ///
-    /// Per-16-entry sub-palette hashing in [`Self::check_palette_hash`] isolates
-    /// dirty invalidations to only the sub-palettes that actually changed.
-    pub fn notify_palette_write(&mut self) {}
+    /// Sets the fast dirty flag so [`Self::check_palette_hash`] only scans and
+    /// hashes Palette RAM on frames where palette entries were actually written,
+    /// isolating invalidations to changed 16-entry sub-palettes.
+    pub fn notify_palette_write(&mut self) {
+        self.palette_dirty = true;
+    }
 
     /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
     pub fn list_init(&mut self) {
@@ -140,6 +252,8 @@ impl VulkanPvrBackend {
         self.tex_cache.clear();
         self.last_palette_sub_hashes.fill(0);
         self.palette_hashes_init = false;
+        self.palette_dirty = true;
+        self.pending_writeback = None;
         self.has_3d_frame = false;
         self.has_2d_frame = false;
     }
@@ -152,7 +266,8 @@ impl VulkanPvrBackend {
     }
 
     /// Directly renders a pre-built [`PvrScene`] on the Vulkan GPU without
-    /// duplicating TA packet parsing, writing 1x results back into 32-bit `vram`.
+    /// duplicating TA packet parsing. 1x GPU-to-VRAM writeback is deferred lazily
+    /// until needed (render-to-texture or [`Self::flush_vram_writeback`]).
     ///
     /// # Errors
     /// Returns an error if a Vulkan command submission or allocation fails.
@@ -167,8 +282,9 @@ impl VulkanPvrBackend {
     }
 
     /// Directly renders a pre-built [`PvrScene`] on the Vulkan GPU with optional
-    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`),
-    /// writing 1x results back into 32-bit `vram`.
+    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`).
+    /// 1x GPU-to-VRAM writeback is deferred lazily until render-to-texture or
+    /// [`Self::flush_vram_writeback`].
     ///
     /// # Errors
     /// Returns an error if a Vulkan command submission or allocation fails.
@@ -180,18 +296,35 @@ impl VulkanPvrBackend {
         extras: &mut RenderExtras<'_>,
     ) -> Result<(), String> {
         self.check_palette_hash(palette);
-        self.renderer.render_scene_with_extras(
+        self.palette_dirty = false;
+        self.flush_if_needed_before_scene(scene, vram);
+        let pending = self.renderer.render_scene_with_extras(
             scene,
             self.config,
             vram,
             palette,
             &mut self.tex_cache,
-            &mut self.dirty,
+            &self.dirty,
             extras,
         )?;
+        self.pending_writeback = Some(pending);
         self.has_3d_frame = true;
         self.renders = self.renders.wrapping_add(1);
         Ok(())
+    }
+
+    fn flush_if_needed_before_scene(&mut self, next_scene: &PvrScene, vram: &mut [u8]) {
+        let Some(pending) = self.pending_writeback else {
+            return;
+        };
+        let needs_flush = pending.scene_samples_overlap(next_scene)
+            || (pending.fb_w_sof1 != next_scene.fb_w_sof1
+                && !self.is_likely_display_target(&pending));
+        if needs_flush {
+            self.flush_vram_writeback(vram);
+        } else {
+            self.pending_writeback = None;
+        }
     }
 
     /// Uploads the current 2D CPU display framebuffer (`FB_R_SOF1/2`) from
@@ -201,6 +334,7 @@ impl VulkanPvrBackend {
     /// # Errors
     /// Returns an error if the Vulkan upload submission fails.
     pub fn upload_2d_vram_display(&mut self, vram: &[u8]) -> Result<(), String> {
+        self.pending_writeback = None;
         scanout_display_rgba(&self.regs, self.config, vram, &mut self.scanout_2d_scratch);
         self.renderer.upload_2d_frame(
             &self.scanout_2d_scratch.rgba,
@@ -306,14 +440,15 @@ impl PvrBackend for VulkanPvrBackend {
 
     fn on_vram_write(&mut self, offset: u32, len: u32) {
         self.dirty.mark_dirty_32(offset, len);
+        // If CPU/DMA overwrites the pending GPU render target, cancel the deferred
+        // writeback so stale GPU pixels can never clobber fresh CPU/DMA VRAM writes.
+        if self.overlaps_pending_writeback(offset, len) {
+            self.pending_writeback = None;
+        }
         // If CPU writes directly into the active display framebuffer after STARTRENDER,
         // switch display scanout back to direct 2D VRAM readout.
-        let fb_ctrl = self.regs.fb_r_ctrl();
-        if fb_ctrl.enable && self.has_3d_frame {
-            let sof = self.regs.fb_r_sof1();
-            let (ww, h, modulus) = self.regs.fb_r_size();
-            let fb_bytes =
-                ww.saturating_add(modulus.saturating_sub(1)).saturating_mul(4).saturating_mul(h);
+        if self.has_3d_frame {
+            let (sof, fb_bytes) = self.fb_r_active_range;
             if fb_bytes > 0
                 && offset < sof.saturating_add(fb_bytes)
                 && offset.saturating_add(len) > sof
@@ -339,22 +474,32 @@ impl PvrBackend for VulkanPvrBackend {
         palette: &[u32; 1024],
         extras: &mut ExtraHooks,
     ) {
-        self.check_palette_hash(palette);
+        if self.palette_dirty || !self.palette_hashes_init {
+            self.check_palette_hash(palette);
+            self.palette_dirty = false;
+        }
         self.scene.populate_render_state(&self.regs, vram);
+        if let Some(pending) = self.pending_writeback {
+            let needs_flush = pending.scene_samples_overlap(&self.scene)
+                || (pending.fb_w_sof1 != self.scene.fb_w_sof1
+                    && !self.is_likely_display_target(&pending));
+            if needs_flush {
+                self.flush_vram_writeback(vram);
+            } else {
+                self.pending_writeback = None;
+            }
+        }
         let mut render_extras = RenderExtras::from_hooks(extras);
-        if self
-            .renderer
-            .render_scene_with_extras(
-                &self.scene,
-                self.config,
-                vram,
-                palette,
-                &mut self.tex_cache,
-                &mut self.dirty,
-                &mut render_extras,
-            )
-            .is_ok()
-        {
+        if let Ok(pending) = self.renderer.render_scene_with_extras(
+            &self.scene,
+            self.config,
+            vram,
+            palette,
+            &mut self.tex_cache,
+            &self.dirty,
+            &mut render_extras,
+        ) {
+            self.pending_writeback = Some(pending);
             self.has_3d_frame = true;
             self.renders = self.renders.wrapping_add(1);
         }
@@ -378,6 +523,22 @@ impl PvrBackend for VulkanPvrBackend {
 
     fn invalidate_caches(&mut self) {
         VulkanPvrBackend::invalidate_caches(self);
+    }
+
+    fn flush_vram_writeback(&mut self, vram: &mut [u8]) {
+        VulkanPvrBackend::flush_vram_writeback(self, vram);
+    }
+
+    fn flush_vram_writeback_if_overlapping(&mut self, offset32: u32, len: u32, vram: &mut [u8]) {
+        if self.overlaps_pending_writeback(offset32, len) {
+            VulkanPvrBackend::flush_vram_writeback(self, vram);
+        }
+    }
+
+    fn flush_vram_writeback_if_overlapping_64(&mut self, addr64: u32, len: u32, vram: &mut [u8]) {
+        if self.overlaps_pending_writeback_64(addr64, len) {
+            VulkanPvrBackend::flush_vram_writeback(self, vram);
+        }
     }
 
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame) {
@@ -614,7 +775,17 @@ mod tests {
         let green = px(112, 84);
         assert!(green[0] < 20 && green[1] > 230 && green[2] < 20, "expected green, got {green:?}");
 
-        // Verify 1x VRAM writeback also populated 32-bit VRAM at fb_addr!
+        // Verify lazy VRAM writeback: no synchronous writeback occurred yet,
+        // `overlaps_pending_writeback` reports true for `fb_addr`, and explicit
+        // `flush_vram_writeback` populates 32-bit VRAM accurately!
+        assert!(backend.has_pending_vram_writeback());
+        assert_eq!(backend.vram_writeback_flushes(), 0);
+        assert!(backend.overlaps_pending_writeback(fb_addr, 64));
+        assert!(!backend.overlaps_pending_writeback(0x0040_0000, 64));
+        backend.flush_vram_writeback(&mut vram);
+        assert!(!backend.has_pending_vram_writeback());
+        assert_eq!(backend.vram_writeback_flushes(), 1);
+
         let mut vram_frame = PvrFrame::default();
         scanout_display_rgba(&regs, cfg, &vram, &mut vram_frame);
         assert_eq!((vram_frame.width, vram_frame.height), (64, 64));
@@ -1086,5 +1257,126 @@ mod tests {
                 .expect("reused released dmabuf slot");
             assert_eq!(d5.id, d1.id);
         }
+    }
+
+    #[test]
+    fn vulkan_lazy_vram_writeback_zero_flushes_steady_and_auto_flushes_rtt() {
+        let cfg = PvrRenderConfig { render_scale: 1, fxaa: false, ..PvrRenderConfig::default() };
+        let Ok(mut backend) = VulkanPvrBackend::try_new(cfg) else {
+            return;
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+
+        // 1. Steady double-buffered display frames (64x64 at 0x0010_0000 and 0x0012_0000):
+        // must execute ZERO synchronous GPU->VRAM flushes across 6 consecutive async frames!
+        let fb_a = 0x0010_0000u32;
+        let fb_b = 0x0012_0000u32;
+        let (regs_a, mut scene_a) = make_test_scene(&mut vram, fb_a);
+        let (mut regs_b, mut scene_b) = make_test_scene(&mut vram, fb_b);
+        regs_b.set(reg_offset::FB_R_SOF1, fb_a);
+        scene_a.populate_render_state(&regs_a, &vram);
+        scene_b.populate_render_state(&regs_b, &vram);
+        for frame_idx in 0..6 {
+            if frame_idx % 2 == 0 {
+                backend.sync_regs(&regs_a);
+                backend.render_scene(&scene_a, &mut vram, &palette).expect("steady A");
+            } else {
+                backend.sync_regs(&regs_b);
+                backend.render_scene(&scene_b, &mut vram, &palette).expect("steady B");
+            }
+        }
+        assert_eq!(
+            backend.vram_writeback_flushes(),
+            0,
+            "steady display frames must never trigger synchronous VRAM writeback"
+        );
+        assert!(backend.overlaps_pending_writeback(fb_b, 128));
+        assert!(!backend.overlaps_pending_writeback(fb_a, 128));
+
+        // 2. Render-To-Texture (RTT): Render solid cyan to 32-bit VRAM at `rtt_32 = 0x0020_0000`
+        // (which aliases 64-bit `rtt_64 = 0x0040_0000` in Bank 0), then immediately render a second
+        // scene sampling a non-twiddled RGB565 texture at `rtt_64` WITHOUT manual flush!
+        let rtt_32 = 0x0020_0000u32;
+        let rtt_64 = 0x0040_0000u32;
+        let mut rtt_regs = PvrRegs::default();
+        rtt_regs.set(reg_offset::FB_X_CLIP, 15 << 16);
+        rtt_regs.set(reg_offset::FB_Y_CLIP, 15 << 16);
+        rtt_regs.set(reg_offset::FB_W_SOF1, rtt_32);
+        rtt_regs.set(reg_offset::FB_W_CTRL, 1); // RGB565
+        rtt_regs.set(reg_offset::FB_W_LINESTRIDE, (16 * 2) / 8);
+        rtt_regs.set(reg_offset::VO_BORDER_COL, 0x0000_FFFF); // Solid cyan clear!
+        rtt_regs.set(reg_offset::FB_R_SOF1, fb_a);
+        rtt_regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        rtt_regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+
+        let mut rtt_scene = PvrScene::new();
+        rtt_scene.populate_render_state(&rtt_regs, &vram);
+        backend.sync_regs(&rtt_regs);
+        backend.render_scene(&rtt_scene, &mut vram, &palette).expect("rtt pass 1");
+        assert!(backend.overlaps_pending_writeback(rtt_32, 32));
+        assert!(backend.overlaps_pending_writeback_64(rtt_64, 512));
+
+        // Pass 2: sample `rtt_64` as a 16x16 non-twiddled RGB565 texture onto a full-screen quad!
+        let mut disp_regs = regs_a.clone();
+        disp_regs.set(reg_offset::VO_BORDER_COL, 0);
+        let mut disp_scene = PvrScene::new();
+        disp_scene.populate_render_state(&disp_regs, &vram);
+        for &(x, y, u, v) in &[
+            (0.0, 0.0, 0.0, 0.0),
+            (64.0, 0.0, 1.0, 0.0),
+            (64.0, 64.0, 1.0, 1.0),
+            (0.0, 64.0, 0.0, 1.0),
+        ] {
+            disp_scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                u,
+                v,
+                base_color: [1.0; 4],
+                ..Default::default()
+            });
+        }
+        disp_scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        disp_scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw(((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 25)),
+                // 16x16 (tex_u=1, tex_v=1), Decal shading, Fog disabled
+                tsp: TspWord::from_raw(
+                    ((FogMode::Disabled as u32) << 22)
+                        | ((ShadingMode::Decal as u32) << 6)
+                        | (1 << 3)
+                        | 1,
+                ),
+                // RGB565 (1<<27), Non-twiddled (1<<26), tex_addr_64 = rtt_64
+                tcw: TcwWord::from_raw((1 << 27) | (1 << 26) | (rtt_64 >> 3)),
+                ..Default::default()
+            },
+            index_start: 0,
+            index_count: 6,
+        });
+        backend.sync_regs(&disp_regs);
+        backend.render_scene(&disp_scene, &mut vram, &palette).expect("rtt pass 2");
+
+        // Automatic RTT flush MUST have fired exactly once before Pass 2!
+        assert_eq!(backend.vram_writeback_flushes(), 1);
+        assert_eq!(dc_pvr::vram_read_u16_32(&vram, rtt_32), 0x07FF);
+        let mut frame = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut frame);
+        // `rtt_32` wrote RGB565 cyan (`0x07FF`) linearly to Bank 0 (`0x0020_0000`),
+        // so texel (0, 0) sampled via 64-bit `rtt_64` at screen (2, 2) reads exact cyan (0, 255, 255)!
+        let px = &frame.rgba[(2 * 64 + 2) * 4..(2 * 64 + 2) * 4 + 4];
+        assert!(
+            px[0] < 20 && px[1] > 230 && px[2] > 230,
+            "expected cyan RTT texel after automatic lazy flush, got {px:?}"
+        );
+
+        // 3. CPU write overlapping pending writeback cancels deferred flush so fresh CPU data wins.
+        assert!(backend.overlaps_pending_writeback(fb_a, 16));
+        backend.on_vram_write(fb_a, 16);
+        assert!(!backend.has_pending_vram_writeback());
     }
 }

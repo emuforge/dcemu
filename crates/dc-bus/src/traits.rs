@@ -73,6 +73,24 @@ pub trait PvrBackend: Send {
     /// Invalidates cached textures and transient render targets (reset / savestate load).
     fn invalidate_caches(&mut self) {}
 
+    /// Flushes any deferred GPU-to-VRAM framebuffer writeback into 32-bit `vram`.
+    fn flush_vram_writeback(&mut self, _vram: &mut [u8]) {}
+
+    /// Flushes any deferred GPU-to-VRAM writeback only if it overlaps 32-bit VRAM
+    /// `[offset32 .. offset32 + len)`.
+    fn flush_vram_writeback_if_overlapping(&mut self, _offset32: u32, _len: u32, _vram: &mut [u8]) {
+    }
+
+    /// Flushes any deferred GPU-to-VRAM writeback only if it overlaps 64-bit VRAM
+    /// `[addr64 .. addr64 + len)`.
+    fn flush_vram_writeback_if_overlapping_64(
+        &mut self,
+        _addr64: u32,
+        _len: u32,
+        _vram: &mut [u8],
+    ) {
+    }
+
     /// Reads out the latest display frame as tightly packed RGBA8888 pixels.
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame);
 

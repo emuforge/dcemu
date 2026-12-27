@@ -80,6 +80,7 @@ pub struct SoftwarePvrBackend {
     tex_cache: TextureCache,
     dirty: VramDirtyTracker,
     last_palette_hash: u64,
+    palette_dirty: bool,
     ta_packets: u64,
     renders: u64,
 }
@@ -103,6 +104,7 @@ impl SoftwarePvrBackend {
             tex_cache: TextureCache::new(),
             dirty: VramDirtyTracker::new(),
             last_palette_hash: 0,
+            palette_dirty: true,
             ta_packets: 0,
             renders: 0,
         }
@@ -112,6 +114,7 @@ impl SoftwarePvrBackend {
     pub fn sync_regs(&mut self, regs: &PvrRegs) {
         if self.regs.palette_format() != regs.palette_format() {
             self.dirty.mark_palette_dirty();
+            self.palette_dirty = true;
         }
         self.regs = regs.clone();
     }
@@ -119,6 +122,7 @@ impl SoftwarePvrBackend {
     /// Marks Palette RAM dirty for texture cache invalidation.
     pub fn notify_palette_write(&mut self) {
         self.dirty.mark_palette_dirty();
+        self.palette_dirty = true;
     }
 
     /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
@@ -136,6 +140,7 @@ impl SoftwarePvrBackend {
         self.dirty.invalidate_all();
         self.tex_cache.clear();
         self.last_palette_hash = 0;
+        self.palette_dirty = true;
     }
 
     /// Returns a read-only view of the currently binned [`PvrScene`].
@@ -235,7 +240,10 @@ impl PvrBackend for SoftwarePvrBackend {
         extras: &mut ExtraHooks,
     ) {
         self.renders = self.renders.wrapping_add(1);
-        self.check_palette_hash(palette);
+        if self.palette_dirty {
+            self.check_palette_hash(palette);
+            self.palette_dirty = false;
+        }
         self.scene.populate_render_state(&self.regs, vram);
         let mut render_extras = RenderExtras::from_hooks(extras);
         self.rasterizer.render_scene_with_extras(
@@ -307,12 +315,17 @@ pub struct Pvr {
     pub line_start_cycle: Cycle,
     /// Active pluggable rendering backend (Software or Vulkan).
     pub backend: Box<dyn PvrBackend>,
+    /// True when core registers or fog table changed since last `backend.sync_regs`.
+    backend_regs_dirty: bool,
+    /// Cached check for [`SoftwarePvrBackend`] to skip duplicate TA packet parsing.
+    is_software_backend: bool,
 }
 
 impl Pvr {
     /// Creates a new PowerVR2 core with the provided [`PvrBackend`].
     #[must_use]
-    pub fn new(backend: Box<dyn PvrBackend>) -> Self {
+    pub fn new(mut backend: Box<dyn PvrBackend>) -> Self {
+        let is_software_backend = backend.as_any_mut().is::<SoftwarePvrBackend>();
         let mut pvr = Self {
             vram: vec![0; VRAM_SIZE],
             palette: [0; 1024],
@@ -327,6 +340,8 @@ impl Pvr {
             field_num: false,
             line_start_cycle: 0,
             backend,
+            backend_regs_dirty: true,
+            is_software_backend,
         };
         pvr.reset();
         pvr
@@ -348,6 +363,7 @@ impl Pvr {
         self.field_num = false;
         self.line_start_cycle = 0;
         self.backend.sync_regs(&self.regs, &self.fog_table);
+        self.backend_regs_dirty = false;
         self.backend.list_init();
         self.backend.invalidate_caches();
     }
@@ -404,8 +420,10 @@ impl Pvr {
     ) {
         if (reg_offset::FOG_TABLE_START..=reg_offset::FOG_TABLE_END).contains(&offset) {
             let idx = ((offset - reg_offset::FOG_TABLE_START) >> 2) as usize;
-            self.fog_table[idx & 0x7F] = val;
-            self.sync_backend_regs();
+            if self.fog_table[idx & 0x7F] != val {
+                self.fog_table[idx & 0x7F] = val;
+                self.backend_regs_dirty = true;
+            }
             return;
         }
         if (0x1000..=0x1FFF).contains(&offset) {
@@ -427,8 +445,11 @@ impl Pvr {
         }
 
         let idx = (offset as usize) >> 2;
-        if let Some(slot) = self.regs.get_mut(idx) {
+        if let Some(slot) = self.regs.get_mut(idx)
+            && *slot != val
+        {
             *slot = val;
+            self.backend_regs_dirty = true;
         }
 
         match offset {
@@ -455,12 +476,22 @@ impl Pvr {
             reg_offset::PAL_RAM_CTRL => {
                 self.dirty.mark_palette_dirty();
                 self.backend.notify_palette_write();
+                self.sync_backend_regs_if_dirty();
+            }
+            reg_offset::FB_R_CTRL
+            | reg_offset::FB_R_SOF1
+            | reg_offset::FB_R_SOF2
+            | reg_offset::FB_R_SIZE
+            | reg_offset::VO_CONTROL => {
+                self.sync_backend_regs_if_dirty();
             }
             reg_offset::TA_OL_BASE => {
                 self.regs[(reg_offset::TA_NEXT_OPB as usize) >> 2] = val & 0x007F_FFE0;
+                self.backend_regs_dirty = true;
             }
             reg_offset::TA_ISP_BASE => {
                 self.regs[(reg_offset::TA_ITP_CURRENT as usize) >> 2] = val & 0x007F_FFFC;
+                self.backend_regs_dirty = true;
             }
             reg_offset::TA_LIST_INIT => {
                 if (val & 0x8000_0000) != 0 {
@@ -468,6 +499,7 @@ impl Pvr {
                         self.regs[(reg_offset::TA_OL_BASE as usize) >> 2] & 0x007F_FFE0;
                     self.regs[(reg_offset::TA_ITP_CURRENT as usize) >> 2] =
                         self.regs[(reg_offset::TA_ISP_BASE as usize) >> 2] & 0x007F_FFFC;
+                    self.backend_regs_dirty = true;
                     self.ta.list_init(&mut self.scene);
                     self.backend.list_init();
                 }
@@ -476,6 +508,7 @@ impl Pvr {
                 if (val & 0x8000_0000) != 0 {
                     let next_init = self.regs[(reg_offset::TA_NEXT_OPB_INIT as usize) >> 2];
                     self.regs[(reg_offset::TA_NEXT_OPB as usize) >> 2] = next_init & 0x007F_FFE0;
+                    self.backend_regs_dirty = true;
                     self.ta.list_continue();
                     self.backend.list_continue();
                 }
@@ -489,17 +522,27 @@ impl Pvr {
                 self.yuv.set_ctrl(YuvTexCtrl::from_raw(val));
             }
             reg_offset::STARTRENDER => {
-                let regs_snap = self.pvr_regs();
-                self.scene.populate_render_state(&regs_snap, &self.vram);
-                self.sync_backend_regs();
-                self.backend.start_render_with_extras(&mut self.vram, &self.palette, extras);
+                self.sync_backend_regs_if_dirty();
+                if self.is_software_backend {
+                    let regs_snap = self.pvr_regs();
+                    self.scene.populate_render_state(&regs_snap, &self.vram);
+                    let mut render_extras = RenderExtras::from_hooks(extras);
+                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
+                    {
+                        sw.render_scene_with_extras(
+                            &self.scene,
+                            &mut self.vram,
+                            &self.palette,
+                            &mut render_extras,
+                        );
+                    }
+                } else {
+                    self.backend.start_render_with_extras(&mut self.vram, &self.palette, extras);
+                }
                 irqs.raise_normal(PVR_RENDER_DONE_ALL);
-                return;
             }
             _ => {}
         }
-
-        self.sync_backend_regs();
     }
 
     /// Writes a 32-bit entry into Palette RAM (`0x005F_9000..=0x005F_9FFF`) and
@@ -541,7 +584,9 @@ impl Pvr {
     /// raising the exact list-complete `ISTNRM` IRQ on End-of-List packets.
     pub fn submit_ta_packet(&mut self, packet: &[u8; 32], irqs: &mut dyn IrqController) {
         let event = self.ta.submit_packet(packet, &mut self.scene);
-        self.backend.submit_ta_packet(packet, &self.vram);
+        if !self.is_software_backend {
+            self.backend.submit_ta_packet(packet, &self.vram);
+        }
         match event {
             TaPacketEvent::None => {}
             TaPacketEvent::EndOfList(list_type) => {
@@ -582,8 +627,9 @@ impl Pvr {
     /// Computes the live `SPG_STATUS` (`0x005F_810C`) register value.
     #[must_use]
     pub fn spg_status(&self) -> u32 {
-        let regs = self.pvr_regs();
-        let (vstart, vbend) = regs.spg_vblank_range();
+        let vblank_raw = self.regs[(reg_offset::SPG_VBLANK as usize) >> 2];
+        let vstart = vblank_raw & 0x3FF;
+        let vbend = (vblank_raw >> 16) & 0x3FF;
         let in_vblank = if vstart == 0 && vbend == 0 {
             self.scanline >= 480
         } else if vstart <= vbend {
@@ -600,11 +646,12 @@ impl Pvr {
     /// Returns the active display framebuffer scanout address (`FB_C_SOF`, `0x005F_8114`).
     #[must_use]
     pub fn current_fb_sof(&self) -> u32 {
-        let regs = self.pvr_regs();
-        if regs.spg_interlace() && self.field_num && regs.fb_r_sof2() != 0 {
-            regs.fb_r_sof2()
+        let interlace = (self.regs[(reg_offset::SPG_CONTROL as usize) >> 2] & (1 << 4)) != 0;
+        let sof2 = self.regs[(reg_offset::FB_R_SOF2 as usize) >> 2] & 0x007F_FFFC;
+        if interlace && self.field_num && sof2 != 0 {
+            sof2
         } else {
-            regs.fb_r_sof1()
+            self.regs[(reg_offset::FB_R_SOF1 as usize) >> 2] & 0x007F_FFFC
         }
     }
 
@@ -613,15 +660,28 @@ impl Pvr {
     ///
     /// Returns `true` when a vertical blank-in boundary was crossed.
     pub fn step_to(&mut self, now: Cycle, irqs: &mut dyn IrqController) -> bool {
-        let regs = self.pvr_regs();
-        let frame_cycles =
-            if regs.spg_pal() { SH4_CYCLES_PER_PAL_FRAME } else { SH4_CYCLES_PER_NTSC_FRAME };
+        let spg_ctrl = self.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
+        let frame_cycles = if (spg_ctrl & (1 << 7)) != 0 {
+            SH4_CYCLES_PER_PAL_FRAME
+        } else {
+            SH4_CYCLES_PER_NTSC_FRAME
+        };
         let total_lines = self.total_lines.max(1);
         let cycles_per_line = (frame_cycles / u64::from(total_lines)).max(1);
-        let (vblank_in_line, vblank_out_line) = regs.spg_vblank_int_lines();
-        let (hblank_comp, hblank_mode) = regs.spg_hblank_int();
-        let hblank_configured = self.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2] != 0;
-        let interlace = regs.spg_interlace();
+        if now.saturating_sub(self.line_start_cycle) < cycles_per_line {
+            return false;
+        }
+        let vblank_raw = self.regs[(reg_offset::SPG_VBLANK_INT as usize) >> 2];
+        let (vblank_in_line, vblank_out_line) = if vblank_raw == 0 {
+            (480, 0)
+        } else {
+            (vblank_raw & 0x3FF, (vblank_raw >> 16) & 0x3FF)
+        };
+        let hblank_raw = self.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
+        let hblank_configured = hblank_raw != 0;
+        let hblank_comp = hblank_raw & 0x3FF;
+        let hblank_mode = (hblank_raw >> 12) & 3;
+        let interlace = (spg_ctrl & (1 << 4)) != 0;
 
         let mut vblank_crossed = false;
         while now.saturating_sub(self.line_start_cycle) >= cycles_per_line {
@@ -660,7 +720,7 @@ impl Pvr {
 
     /// Reads out the display picture into `out`.
     pub fn read_display_rgba(&mut self, out: &mut PvrFrame) {
-        self.sync_backend_regs();
+        self.sync_backend_regs_if_dirty();
         self.backend.read_display_rgba(&self.vram, out);
     }
 
@@ -672,6 +732,7 @@ impl Pvr {
         irqs: &mut dyn IrqController,
         extras: &mut RenderExtras<'_>,
     ) {
+        self.sync_backend_regs_if_dirty();
         let regs_snap = self.pvr_regs();
         self.scene.populate_render_state(&regs_snap, &self.vram);
         if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
@@ -683,8 +744,12 @@ impl Pvr {
         irqs.raise_normal(PVR_RENDER_DONE_ALL);
     }
 
-    fn sync_backend_regs(&mut self) {
-        self.backend.sync_regs(&self.regs, &self.fog_table);
+    #[inline]
+    fn sync_backend_regs_if_dirty(&mut self) {
+        if self.backend_regs_dirty {
+            self.backend.sync_regs(&self.regs, &self.fog_table);
+            self.backend_regs_dirty = false;
+        }
     }
 }
 
@@ -714,6 +779,7 @@ impl Stateful for Pvr {
             self.dirty.invalidate_all();
             self.scene.clear();
             self.backend.sync_regs(&self.regs, &self.fog_table);
+            self.backend_regs_dirty = false;
             self.backend.invalidate_caches();
         }
     }

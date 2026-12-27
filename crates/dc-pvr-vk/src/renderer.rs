@@ -9,12 +9,13 @@ use std::collections::HashMap;
 
 use ash::vk;
 use dc_bus::config::{PvrRenderConfig, TextureFilter};
+use dc_bus::map::VRAM_SIZE;
 use dc_bus::traits::PvrFrame;
 use dc_pvr::{
     CullingMode, DepthMode, FbWriteCtrl, FbWriteFormat, FilterMode, ModifierVolumeMode,
     PolygonParams, PvrScene, RenderExtras, SceneDrawGroup, TcwWord, TextureCache, TextureCacheKey,
-    TspWord, VramDirtyTracker, apply_widescreen_x, resolve_render_bounds, vram_write_u8_32,
-    vram_write_u16_32, vram_write_u32_32,
+    TspWord, VRAM_MASK, VramDirtyTracker, apply_widescreen_x, resolve_render_bounds,
+    texture_byte_size, vram_write_u8_32, vram_write_u16_32, vram_write_u32_32,
 };
 
 use crate::shaders;
@@ -25,6 +26,14 @@ use crate::vulkan::{
     PvrPushConstants, VkContext,
 };
 
+/// Number of in-flight 3D render frame slots allowing CPU/GPU overlap without stalls.
+const FRAMES_IN_FLIGHT: usize = 2;
+
+/// First command buffer slot reserved for rotating auxiliary / present submissions (`2..5`).
+const AUX_SLOT_BASE: usize = FRAMES_IN_FLIGHT;
+/// Number of rotating auxiliary / present command buffer slots (matches `SharedRing` depth).
+const AUX_SLOT_COUNT: usize = 3;
+
 /// Maximum cached GPU texture images before least-recently-used eviction.
 const MAX_GPU_TEXTURES: usize = 1024;
 
@@ -34,12 +43,234 @@ const OIT_AVG_LAYERS: u32 = 8;
 /// Cap on OIT node pool size (~64 MiB max at 16 bytes/node).
 const OIT_MAX_NODES_CAP: u32 = 4 * 1024 * 1024;
 
+/// Deferred 1x GPU-to-VRAM framebuffer writeback recorded on `STARTRENDER` and
+/// flushed lazily only when VRAM is actually read back (render-to-texture,
+/// SH-4 CPU VRAM read, savestate save, or explicit flush).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingVramWriteback {
+    pub(crate) fb_w_sof1: u32,
+    pub(crate) fb_w_sof2: u32,
+    pub(crate) fb_w_ctrl: FbWriteCtrl,
+    pub(crate) fb_w_linestride_bytes: usize,
+    pub(crate) scaler_interlace: bool,
+    pub(crate) base_w: u32,
+    pub(crate) base_h: u32,
+    pub(crate) min_x: u32,
+    pub(crate) max_x: u32,
+    pub(crate) min_y: u32,
+    pub(crate) max_y: u32,
+    /// Precomputed 32-bit VRAM range for field 1 (`[start, start + len)` mod 8 MiB).
+    range1_start: u32,
+    range1_len: u32,
+    /// Precomputed 32-bit VRAM range for interlaced field 2 (`0` len when non-interlaced).
+    range2_start: u32,
+    range2_len: u32,
+}
+
+impl PendingVramWriteback {
+    pub(crate) fn from_scene(
+        scene: &PvrScene,
+        min_x: u32,
+        max_x: u32,
+        min_y: u32,
+        max_y: u32,
+        base_w: u32,
+        base_h: u32,
+    ) -> Self {
+        let bpp = scene.fb_w_ctrl.pack_mode.bytes_per_pixel();
+        let clip_w = (max_x - min_x + 1) as usize;
+        let clip_h = (max_y - min_y + 1) as usize;
+        let row_bytes = clip_w * bpp;
+        let stride = if scene.fb_w_linestride_bytes > 0 {
+            scene.fb_w_linestride_bytes
+        } else {
+            (base_w as usize) * bpp
+        };
+        let interlace =
+            scene.scaler_interlace && scene.fb_w_sof2 != 0 && scene.fb_w_sof2 != scene.fb_w_sof1;
+        let (range1_start, range1_len, range2_start, range2_len) = if interlace {
+            let field_rows = clip_h.div_ceil(2);
+            let span = (field_rows.saturating_sub(1) * stride + row_bytes) as u32;
+            (scene.fb_w_sof1 & VRAM_MASK, span, scene.fb_w_sof2 & VRAM_MASK, span)
+        } else {
+            let span = (clip_h.saturating_sub(1) * stride + row_bytes) as u32;
+            (scene.fb_w_sof1 & VRAM_MASK, span, 0, 0)
+        };
+        Self {
+            fb_w_sof1: scene.fb_w_sof1,
+            fb_w_sof2: scene.fb_w_sof2,
+            fb_w_ctrl: scene.fb_w_ctrl,
+            fb_w_linestride_bytes: scene.fb_w_linestride_bytes,
+            scaler_interlace: scene.scaler_interlace,
+            base_w,
+            base_h,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            range1_start,
+            range1_len,
+            range2_start,
+            range2_len,
+        }
+    }
+
+    /// Fast O(1) check for whether canonical 32-bit VRAM range `[offset32 .. offset32 + len)`
+    /// overlaps this pending framebuffer writeback (handling 8 MiB VRAM wraparound).
+    #[inline]
+    pub(crate) fn overlaps_32(&self, offset32: u32, len: u32) -> bool {
+        if len == 0 {
+            return false;
+        }
+        vram_ranges_overlap(self.range1_start, self.range1_len, offset32 & VRAM_MASK, len)
+            || (self.range2_len > 0
+                && vram_ranges_overlap(
+                    self.range2_start,
+                    self.range2_len,
+                    offset32 & VRAM_MASK,
+                    len,
+                ))
+    }
+
+    /// Checks whether a 64-bit interleaved VRAM range `[addr64 .. addr64 + byte_len)`
+    /// overlaps this pending 32-bit VRAM framebuffer writeback in either SDRAM bank.
+    #[inline]
+    pub(crate) fn overlaps_64(&self, addr64: u32, byte_len: u32) -> bool {
+        if byte_len == 0 {
+            return false;
+        }
+        if byte_len >= VRAM_SIZE as u32 {
+            return true;
+        }
+        let start = addr64 & VRAM_MASK;
+        let half_len = (byte_len >> 1).saturating_add(4);
+        let low_start = (start >> 1) & 0x003F_FFFC;
+        self.overlaps_32(low_start, half_len) || self.overlaps_32(0x0040_0000 | low_start, half_len)
+    }
+
+    /// Returns `true` if any texture sampled in `scene` overlaps this pending
+    /// framebuffer writeback (indicating a Render-To-Texture pass).
+    pub(crate) fn scene_samples_overlap(&self, scene: &PvrScene) -> bool {
+        let stride = scene.text_stride_pixels;
+        let check_tex = |tcw: TcwWord, tsp: TspWord| -> bool {
+            let len =
+                texture_byte_size(tcw, u32::from(tsp.tex_width), u32::from(tsp.tex_height), stride);
+            self.overlaps_64(tcw.tex_addr_64, len)
+        };
+        if scene.background.present
+            && scene.background.isp.texture
+            && check_tex(scene.background.tcw, scene.background.tsp)
+        {
+            return true;
+        }
+        for g in &scene.opaque {
+            if g.params.isp.texture {
+                if check_tex(g.params.tcw, g.params.tsp) {
+                    return true;
+                }
+                if g.params.two_volume && check_tex(g.params.tcw1, g.params.tsp1) {
+                    return true;
+                }
+            }
+        }
+        for g in &scene.punch_through {
+            if g.params.isp.texture && check_tex(g.params.tcw, g.params.tsp) {
+                return true;
+            }
+        }
+        for g in &scene.translucent {
+            if g.params.isp.texture && check_tex(g.params.tcw, g.params.tsp) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn vram_ranges_overlap(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let vram_sz = VRAM_SIZE as u32;
+    if a_len >= vram_sz || b_len >= vram_sz {
+        return true;
+    }
+    let a_end = a_start + a_len;
+    let b_end = b_start + b_len;
+    let a_wraps = a_end > vram_sz;
+    let b_wraps = b_end > vram_sz;
+    if !a_wraps && !b_wraps {
+        return a_start < b_end && b_start < a_end;
+    }
+    let a0 = (a_start, a_end.min(vram_sz));
+    let a1 = if a_wraps { (0, a_end - vram_sz) } else { (0, 0) };
+    let b0 = (b_start, b_end.min(vram_sz));
+    let b1 = if b_wraps { (0, b_end - vram_sz) } else { (0, 0) };
+    let seg_overlap =
+        |x: (u32, u32), y: (u32, u32)| x.0 < x.1 && y.0 < y.1 && x.0 < y.1 && y.0 < x.1;
+    seg_overlap(a0, b0) || seg_overlap(a0, b1) || seg_overlap(a1, b0) || seg_overlap(a1, b1)
+}
+
 struct CachedGpuTex {
     image: Image2D,
     content_hash: u64,
     desc_set: vk::DescriptorSet,
     sampler_key: (bool, u8),
     last_used: u64,
+}
+
+/// Per-in-flight-frame host-visible staging/geometry buffers and deferred retirements.
+struct RenderSlot {
+    upload_staging: Buffer,
+    vtx_buf: Buffer,
+    idx_buf: Buffer,
+    mod_vtx_buf: Buffer,
+    retired_textures: Vec<(vk::DescriptorSet, Image2D)>,
+}
+
+/// Reusable per-frame CPU scratch vectors preventing heap allocations during steady 60 Hz rendering.
+#[derive(Default)]
+struct FrameScratch {
+    sprite_verts: Vec<bool>,
+    gpu_verts: Vec<GpuVertex>,
+    gpu_indices: Vec<u32>,
+    opaque_ranges: Vec<(u32, u32)>,
+    pt_ranges: Vec<(u32, u32)>,
+    trans_ranges: Vec<(u32, u32)>,
+    mod_verts: Vec<[f32; 3]>,
+    pending_uploads: Vec<(TextureCacheKey, u64)>,
+    opaque_tex_sets: Vec<vk::DescriptorSet>,
+    opaque_tex1_sets: Vec<vk::DescriptorSet>,
+    pt_tex_sets: Vec<vk::DescriptorSet>,
+    trans_tex_sets: Vec<vk::DescriptorSet>,
+    opaque_pipes: Vec<vk::Pipeline>,
+    two_vol_pipes: Vec<(usize, vk::Pipeline)>,
+    pt_pipes: Vec<vk::Pipeline>,
+    mod_parity_pipes: Vec<vk::Pipeline>,
+    trans_pipes: Vec<vk::Pipeline>,
+}
+
+impl FrameScratch {
+    fn clear(&mut self) {
+        self.sprite_verts.clear();
+        self.gpu_verts.clear();
+        self.gpu_indices.clear();
+        self.opaque_ranges.clear();
+        self.pt_ranges.clear();
+        self.trans_ranges.clear();
+        self.mod_verts.clear();
+        self.pending_uploads.clear();
+        self.opaque_tex_sets.clear();
+        self.opaque_tex1_sets.clear();
+        self.pt_tex_sets.clear();
+        self.trans_tex_sets.clear();
+        self.opaque_pipes.clear();
+        self.two_vol_pipes.clear();
+        self.pt_pipes.clear();
+        self.mod_parity_pipes.clear();
+        self.trans_pipes.clear();
+    }
 }
 
 /// Complete Vulkan 1.1 PowerVR2 hardware rendering engine.
@@ -63,15 +294,18 @@ pub(crate) struct VkPvrRenderer {
     present_pipe: ComputePipeline,
     samplers: HashMap<(bool, u8), vk::Sampler>,
     fog_ubo: Buffer,
+    last_fog_table: [u32; 128],
+    fog_ubo_init: bool,
     dummy_tex: Image2D,
     dummy_desc_set: vk::DescriptorSet,
     gpu_textures: HashMap<TextureCacheKey, CachedGpuTex>,
     tex_clock: u64,
+    prev_frame_start_clock: u64,
     tex_staging_scratch: Vec<u8>,
-    upload_staging: Buffer,
-    vtx_buf: Buffer,
-    idx_buf: Buffer,
-    mod_vtx_buf: Buffer,
+    render_slots: [RenderSlot; FRAMES_IN_FLIGHT],
+    render_slot_idx: usize,
+    aux_slot_idx: usize,
+    scratch: FrameScratch,
     // Render targets at current `(scaled_w, scaled_h)` and 1x `(base_w, base_h)`
     base_w: u32,
     base_h: u32,
@@ -103,7 +337,7 @@ pub(crate) struct VkPvrRenderer {
 
 impl VkPvrRenderer {
     pub(crate) fn new() -> Result<Self, String> {
-        let vk = VkContext::new()?;
+        let mut vk = VkContext::new()?;
 
         let render_pass = vk.create_render_pass()?;
 
@@ -219,15 +453,39 @@ impl VkPvrRenderer {
         let default_sampler = vk.create_sampler(false, 1)?;
         samplers.insert((false, 1), default_sampler);
 
-        let fog_ubo =
-            vk.create_buffer(512, vk::BufferUsageFlags::UNIFORM_BUFFER, BufferMem::HostUpload)?;
-        let mut upload_staging = vk.create_buffer(
-            4 * 1024 * 1024,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            BufferMem::HostUpload,
+        let fog_ubo = vk.create_buffer(
+            512,
+            vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::DeviceLocal,
         )?;
+        let make_render_slot = |vk: &VkContext| -> Result<RenderSlot, String> {
+            Ok(RenderSlot {
+                upload_staging: vk.create_buffer(
+                    4 * 1024 * 1024,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    BufferMem::HostUpload,
+                )?,
+                vtx_buf: vk.create_buffer(
+                    256 * 1024,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    BufferMem::HostUpload,
+                )?,
+                idx_buf: vk.create_buffer(
+                    64 * 1024,
+                    vk::BufferUsageFlags::INDEX_BUFFER,
+                    BufferMem::HostUpload,
+                )?,
+                mod_vtx_buf: vk.create_buffer(
+                    64 * 1024,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    BufferMem::HostUpload,
+                )?,
+                retired_textures: Vec::new(),
+            })
+        };
+        let mut render_slots = [make_render_slot(&vk)?, make_render_slot(&vk)?];
 
-        // Create & initialize 1x1 white fallback texture.
+        // Create & initialize 1x1 white fallback texture and zeroed Fog UBO.
         let mut dummy_tex = vk.create_image_2d(
             1,
             1,
@@ -235,9 +493,9 @@ impl VkPvrRenderer {
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::COLOR,
         )?;
-        upload_staging.copy_from_bytes(&[255, 255, 255, 255]);
-        vk.begin_cmd()?;
-        vk.cmd_upload_image_2d(&upload_staging, &mut dummy_tex);
+        render_slots[0].upload_staging.copy_from_bytes(&[255, 255, 255, 255]);
+        vk.begin_slot(0, 10_000_000_000)?;
+        vk.cmd_upload_image_2d(&render_slots[0].upload_staging, &mut dummy_tex);
         vk.cmd_transition_image(
             &mut dummy_tex,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -246,23 +504,17 @@ impl VkPvrRenderer {
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::SHADER_READ,
         );
-        vk.submit_and_wait()?;
+        vk.cmd_fill_buffer(&fog_ubo, 0);
+        vk.cmd_memory_barrier(
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::UNIFORM_READ,
+        );
+        vk.submit_slot_and_wait(0)?;
 
         let dummy_desc_set = vk.alloc_descriptor_set(tex_fog_set_layout)?;
         vk.update_tex_fog_set(dummy_desc_set, &dummy_tex, default_sampler, &fog_ubo);
-
-        let vtx_buf = vk.create_buffer(
-            256 * 1024,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            BufferMem::HostUpload,
-        )?;
-        let idx_buf =
-            vk.create_buffer(64 * 1024, vk::BufferUsageFlags::INDEX_BUFFER, BufferMem::HostUpload)?;
-        let mod_vtx_buf = vk.create_buffer(
-            64 * 1024,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            BufferMem::HostUpload,
-        )?;
 
         // Initial 640x480 render targets.
         let (base_w, base_h, scaled_w, scaled_h) = (640, 480, 640, 480);
@@ -332,15 +584,18 @@ impl VkPvrRenderer {
             present_pipe,
             samplers,
             fog_ubo,
+            last_fog_table: [0; 128],
+            fog_ubo_init: true,
             dummy_tex,
             dummy_desc_set,
             gpu_textures: HashMap::new(),
             tex_clock: 0,
+            prev_frame_start_clock: 0,
             tex_staging_scratch: Vec::new(),
-            upload_staging,
-            vtx_buf,
-            idx_buf,
-            mod_vtx_buf,
+            render_slots,
+            render_slot_idx: 0,
+            aux_slot_idx: 0,
+            scratch: FrameScratch::default(),
             base_w,
             base_h,
             scaled_w,
@@ -372,6 +627,27 @@ impl VkPvrRenderer {
         (self.scaled_w, self.scaled_h)
     }
 
+    #[inline]
+    fn next_aux_slot(&mut self) -> usize {
+        let slot = AUX_SLOT_BASE + self.aux_slot_idx;
+        self.aux_slot_idx = (self.aux_slot_idx + 1) % AUX_SLOT_COUNT;
+        slot
+    }
+
+    fn drain_retired_for_slot(&mut self, slot_idx: usize) {
+        for (desc_set, img) in self.render_slots[slot_idx].retired_textures.drain(..) {
+            self.vk.free_descriptor_set(desc_set);
+            self.vk.destroy_image(img);
+        }
+    }
+
+    pub(crate) fn wait_all_idle(&mut self) {
+        self.vk.wait_idle_and_clear_slots();
+        for i in 0..FRAMES_IN_FLIGHT {
+            self.drain_retired_for_slot(i);
+        }
+    }
+
     fn ensure_targets(
         &mut self,
         base_w: u32,
@@ -392,7 +668,7 @@ impl VkPvrRenderer {
             return Ok(());
         }
 
-        self.vk.wait_idle();
+        self.wait_all_idle();
         let old_fb = self.framebuffer;
         let old_color = std::mem::replace(
             &mut self.color_img,
@@ -561,6 +837,7 @@ impl VkPvrRenderer {
         dirty: &VramDirtyTracker,
         extras: &mut RenderExtras<'_>,
         frame_start_clock: u64,
+        prev_slot: usize,
         pending_uploads: &mut Vec<(TextureCacheKey, u64)>,
     ) -> Result<vk::DescriptorSet, String> {
         let key = TextureCacheKey::new(tcw, tsp, scene.text_stride_pixels, scene.palette_format);
@@ -587,6 +864,18 @@ impl VkPvrRenderer {
         let h = decoded.height;
         self.tex_clock = self.tex_clock.wrapping_add(1);
         let now = self.tex_clock;
+
+        if let Some(entry) = self.gpu_textures.get(&key) {
+            let need_wait_for_sampler = entry.image.width == w
+                && entry.image.height == h
+                && entry.sampler_key != sampler_key
+                && entry.last_used > self.prev_frame_start_clock
+                && self.vk.in_flight[prev_slot];
+            if need_wait_for_sampler {
+                self.vk.wait_slot(prev_slot, 10_000_000_000)?;
+                self.drain_retired_for_slot(prev_slot);
+            }
+        }
 
         if let Some(entry) = self.gpu_textures.get_mut(&key) {
             if entry.content_hash == hash && entry.image.width == w && entry.image.height == h {
@@ -624,7 +913,8 @@ impl VkPvrRenderer {
             }
         }
 
-        // Evict LRU GPU texture from a previous frame if cache is full (previous frame fence already done).
+        // Evict LRU GPU texture from an earlier frame if cache is full, deferring
+        // destruction until `prev_slot` finishes if it may still reference the texture.
         if self.gpu_textures.len() >= MAX_GPU_TEXTURES
             && !self.gpu_textures.contains_key(&key)
             && let Some(&evict_key) = self
@@ -635,17 +925,28 @@ impl VkPvrRenderer {
                 .map(|(k, _)| k)
             && let Some(evicted) = self.gpu_textures.remove(&evict_key)
         {
-            self.vk.free_descriptor_set(evicted.desc_set);
-            self.vk.destroy_image(evicted.image);
+            if self.vk.in_flight[prev_slot] && evicted.last_used > self.prev_frame_start_clock {
+                self.render_slots[prev_slot]
+                    .retired_textures
+                    .push((evicted.desc_set, evicted.image));
+            } else {
+                self.vk.free_descriptor_set(evicted.desc_set);
+                self.vk.destroy_image(evicted.image);
+            }
         }
 
-        // Replace stale entry if dimensions changed (only wait_idle if already bound in this frame).
+        // Replace stale entry if dimensions changed.
         if let Some(old) = self.gpu_textures.remove(&key) {
             if old.last_used > frame_start_clock {
-                self.vk.wait_idle();
+                self.wait_all_idle();
+                self.vk.free_descriptor_set(old.desc_set);
+                self.vk.destroy_image(old.image);
+            } else if self.vk.in_flight[prev_slot] && old.last_used > self.prev_frame_start_clock {
+                self.render_slots[prev_slot].retired_textures.push((old.desc_set, old.image));
+            } else {
+                self.vk.free_descriptor_set(old.desc_set);
+                self.vk.destroy_image(old.image);
             }
-            self.vk.free_descriptor_set(old.desc_set);
-            self.vk.destroy_image(old.image);
         }
 
         let align_pad = (4 - (self.tex_staging_scratch.len() & 3)) & 3;
@@ -670,21 +971,48 @@ impl VkPvrRenderer {
         Ok(desc_set)
     }
 
-    /// Renders a complete [`PvrScene`] on the Vulkan GPU with optional zero-cost
-    /// extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`), writes 1x
-    /// pixels back to 32-bit VRAM at `FB_W_SOF1`, and leaves the high-res output
-    /// ready for `read_frame_rgba`, `present_shared`, or `present_dmabuf`.
+    /// Renders a complete [`PvrScene`] asynchronously on the Vulkan GPU with
+    /// 2-in-flight command/buffer pipelining, returning a [`PendingVramWriteback`]
+    /// handle so 1x GPU->VRAM readback is deferred until actually needed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_scene_with_extras(
         &mut self,
         scene: &PvrScene,
         config: PvrRenderConfig,
-        vram: &mut [u8],
+        vram: &[u8],
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
-        dirty: &mut VramDirtyTracker,
+        dirty: &VramDirtyTracker,
         extras: &mut RenderExtras<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<PendingVramWriteback, String> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let res = self.render_scene_inner(
+            scene,
+            config,
+            vram,
+            palette,
+            tex_cache,
+            dirty,
+            extras,
+            &mut scratch,
+        );
+        self.scratch = scratch;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_scene_inner(
+        &mut self,
+        scene: &PvrScene,
+        config: PvrRenderConfig,
+        vram: &[u8],
+        palette: &[u32; 1024],
+        tex_cache: &mut TextureCache,
+        dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+        scratch: &mut FrameScratch,
+    ) -> Result<PendingVramWriteback, String> {
         let ws_scale = extras.widescreen_scale();
         let (min_x, max_x, min_y, max_y, base_w, base_h) = resolve_render_bounds(scene, ws_scale);
         let scale = u32::from(config.render_scale.clamp(1, 8));
@@ -694,12 +1022,26 @@ impl VkPvrRenderer {
 
         self.ensure_targets(base_w, base_h, scaled_w, scaled_h)?;
 
-        // Upload 128-entry Fog Table UBO.
-        self.fog_ubo.copy_from_slice(&scene.fog_table);
+        // If FXAA output target switches between `color_img` and `post_img`, wait
+        // idle before updating presentation descriptor sets to keep validation spotless.
+        if self.final_in_post != config.fxaa {
+            self.wait_all_idle();
+            self.final_in_post = config.fxaa;
+            self.rebind_present_descriptors();
+        }
+
+        // Acquire the next in-flight render slot (`0` or `1`), waiting ONLY if the
+        // submission from 2 frames ago has not finished yet.
+        let cur_slot = self.render_slot_idx;
+        let prev_slot = 1 - cur_slot;
+        self.render_slot_idx = prev_slot;
+        self.vk.wait_slot(cur_slot, 10_000_000_000)?;
+        self.drain_retired_for_slot(cur_slot);
 
         // Identify sprite vertices only when widescreen is active (zero cost when disabled).
-        let sprite_verts = if ws_scale.is_some() {
-            let mut flags = vec![false; scene.vertices.len()];
+        let has_ws = ws_scale.is_some();
+        if has_ws {
+            scratch.sprite_verts.resize(scene.vertices.len(), false);
             for g in scene
                 .opaque
                 .iter()
@@ -710,27 +1052,24 @@ impl VkPvrRenderer {
                     let s = g.index_start as usize;
                     let e = (s + g.index_count as usize).min(scene.indices.len());
                     for &vi in &scene.indices[s..e] {
-                        if let Some(slot) = flags.get_mut(vi as usize) {
+                        if let Some(slot) = scratch.sprite_verts.get_mut(vi as usize) {
                             *slot = true;
                         }
                     }
                 }
             }
-            Some(flags)
-        } else {
-            None
-        };
+        }
 
-        // Build GPU vertex & index arrays (including optional textured/gradient background quad).
+        // Build GPU vertex & index arrays into persistent scratch buffers (zero heap allocs).
         let vp_w = base_w as f32;
-        let mut gpu_verts: Vec<GpuVertex> = Vec::with_capacity(scene.vertices.len() + 4);
+        scratch.gpu_verts.reserve(scene.vertices.len() + 4);
         for (vi, v) in scene.vertices.iter().enumerate() {
-            let x = if let Some(ref sp) = sprite_verts {
-                apply_widescreen_x(v.x, v.inv_w, vp_w, sp[vi], ws_scale)
+            let x = if has_ws {
+                apply_widescreen_x(v.x, v.inv_w, vp_w, scratch.sprite_verts[vi], ws_scale)
             } else {
                 v.x
             };
-            gpu_verts.push(GpuVertex {
+            scratch.gpu_verts.push(GpuVertex {
                 pos_z: [x, v.y, v.inv_w, 0.0],
                 uv: [v.u, v.v, v.u1, v.v1],
                 base0: v.base_color,
@@ -740,11 +1079,7 @@ impl VkPvrRenderer {
             });
         }
 
-        let mut gpu_indices: Vec<u32> = Vec::with_capacity(scene.indices.len() + 6);
-        let mut opaque_ranges = Vec::with_capacity(scene.opaque.len());
-        let mut pt_ranges = Vec::with_capacity(scene.punch_through.len());
-        let mut trans_ranges = Vec::with_capacity(scene.translucent.len());
-
+        scratch.gpu_indices.reserve(scene.indices.len() + 6);
         let append_group = |g: &SceneDrawGroup, dst: &mut Vec<u32>| -> (u32, u32) {
             let first = dst.len() as u32;
             let s = g.index_start as usize;
@@ -762,13 +1097,13 @@ impl VkPvrRenderer {
         };
 
         for g in &scene.opaque {
-            opaque_ranges.push(append_group(g, &mut gpu_indices));
+            scratch.opaque_ranges.push(append_group(g, &mut scratch.gpu_indices));
         }
         for g in &scene.punch_through {
-            pt_ranges.push(append_group(g, &mut gpu_indices));
+            scratch.pt_ranges.push(append_group(g, &mut scratch.gpu_indices));
         }
         for g in &scene.translucent {
-            trans_ranges.push(append_group(g, &mut gpu_indices));
+            scratch.trans_ranges.push(append_group(g, &mut scratch.gpu_indices));
         }
 
         // Determine clear color & whether background plane needs a drawn full-screen quad.
@@ -784,41 +1119,41 @@ impl VkPvrRenderer {
                 }
                 (c, None)
             } else {
-                let b_idx = gpu_verts.len() as u32;
+                let b_idx = scratch.gpu_verts.len() as u32;
                 let z = bg.depth.max(0.0);
                 let c0 = bg.vertices[0].base_color;
                 let c1 = bg.vertices[1].base_color;
                 let c2 = bg.vertices[2].base_color;
-                gpu_verts.push(GpuVertex {
+                scratch.gpu_verts.push(GpuVertex {
                     pos_z: [0.0, 0.0, z, 0.0],
                     uv: [bg.vertices[0].u, bg.vertices[0].v, 0.0, 0.0],
                     base0: c0,
                     off0: bg.vertices[0].offset_color,
                     ..Default::default()
                 });
-                gpu_verts.push(GpuVertex {
+                scratch.gpu_verts.push(GpuVertex {
                     pos_z: [base_w as f32, 0.0, z, 0.0],
                     uv: [bg.vertices[1].u, bg.vertices[1].v, 0.0, 0.0],
                     base0: c1,
                     off0: bg.vertices[1].offset_color,
                     ..Default::default()
                 });
-                gpu_verts.push(GpuVertex {
+                scratch.gpu_verts.push(GpuVertex {
                     pos_z: [base_w as f32, base_h as f32, z, 0.0],
                     uv: [bg.vertices[2].u, bg.vertices[2].v, 0.0, 0.0],
                     base0: c2,
                     off0: bg.vertices[2].offset_color,
                     ..Default::default()
                 });
-                gpu_verts.push(GpuVertex {
+                scratch.gpu_verts.push(GpuVertex {
                     pos_z: [0.0, base_h as f32, z, 0.0],
                     uv: [bg.vertices[0].u, bg.vertices[2].v, 0.0, 0.0],
                     base0: c2,
                     off0: bg.vertices[2].offset_color,
                     ..Default::default()
                 });
-                let first = gpu_indices.len() as u32;
-                gpu_indices.extend_from_slice(&[
+                let first = scratch.gpu_indices.len() as u32;
+                scratch.gpu_indices.extend_from_slice(&[
                     b_idx,
                     b_idx + 1,
                     b_idx + 2,
@@ -832,54 +1167,52 @@ impl VkPvrRenderer {
             (scene.background.clear_color, None)
         };
 
-        // Upload vertex, index, and modifier volume buffers.
-        if !gpu_verts.is_empty() {
+        // Upload vertex, index, and modifier volume buffers into this slot's private host buffers.
+        if !scratch.gpu_verts.is_empty() {
             Self::ensure_host_buffer(
                 &self.vk,
-                &mut self.vtx_buf,
-                std::mem::size_of_val(gpu_verts.as_slice()) as u64,
+                &mut self.render_slots[cur_slot].vtx_buf,
+                std::mem::size_of_val(scratch.gpu_verts.as_slice()) as u64,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             )?;
-            self.vtx_buf.copy_from_slice(&gpu_verts);
+            self.render_slots[cur_slot].vtx_buf.copy_from_slice(&scratch.gpu_verts);
         }
-        if !gpu_indices.is_empty() {
+        if !scratch.gpu_indices.is_empty() {
             Self::ensure_host_buffer(
                 &self.vk,
-                &mut self.idx_buf,
-                std::mem::size_of_val(gpu_indices.as_slice()) as u64,
+                &mut self.render_slots[cur_slot].idx_buf,
+                std::mem::size_of_val(scratch.gpu_indices.as_slice()) as u64,
                 vk::BufferUsageFlags::INDEX_BUFFER,
             )?;
-            self.idx_buf.copy_from_slice(&gpu_indices);
+            self.render_slots[cur_slot].idx_buf.copy_from_slice(&scratch.gpu_indices);
         }
 
-        let mut mod_verts: Vec<[f32; 3]> = Vec::with_capacity(scene.opaque_mod_triangles.len() * 3);
         for t in &scene.opaque_mod_triangles {
-            if ws_scale.is_some() {
+            if has_ws {
                 for v in t.verts {
-                    mod_verts.push([
+                    scratch.mod_verts.push([
                         apply_widescreen_x(v[0], v[2], vp_w, false, ws_scale),
                         v[1],
                         v[2],
                     ]);
                 }
             } else {
-                mod_verts.extend_from_slice(&t.verts);
+                scratch.mod_verts.extend_from_slice(&t.verts);
             }
         }
-        if !mod_verts.is_empty() {
+        if !scratch.mod_verts.is_empty() {
             Self::ensure_host_buffer(
                 &self.vk,
-                &mut self.mod_vtx_buf,
-                std::mem::size_of_val(mod_verts.as_slice()) as u64,
+                &mut self.render_slots[cur_slot].mod_vtx_buf,
+                std::mem::size_of_val(scratch.mod_verts.as_slice()) as u64,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             )?;
-            self.mod_vtx_buf.copy_from_slice(&mod_verts);
+            self.render_slots[cur_slot].mod_vtx_buf.copy_from_slice(&scratch.mod_verts);
         }
 
         // Stage all new/updated textures for batched upload inside the main frame command buffer.
         let frame_start_clock = self.tex_clock;
         self.tex_staging_scratch.clear();
-        let mut pending_uploads: Vec<(TextureCacheKey, u64)> = Vec::new();
         let bg_tex_set = if bg_quad_indices.is_some() && scene.background.isp.texture {
             self.prepare_texture(
                 scene.background.tcw,
@@ -892,14 +1225,13 @@ impl VkPvrRenderer {
                 dirty,
                 extras,
                 frame_start_clock,
-                &mut pending_uploads,
+                prev_slot,
+                &mut scratch.pending_uploads,
             )?
         } else {
             self.dummy_desc_set
         };
 
-        let mut opaque_tex_sets = Vec::with_capacity(scene.opaque.len());
-        let mut opaque_tex1_sets = Vec::with_capacity(scene.opaque.len());
         for g in &scene.opaque {
             let s0 = if g.params.isp.texture {
                 self.prepare_texture(
@@ -913,7 +1245,8 @@ impl VkPvrRenderer {
                     dirty,
                     extras,
                     frame_start_clock,
-                    &mut pending_uploads,
+                    prev_slot,
+                    &mut scratch.pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
@@ -930,16 +1263,16 @@ impl VkPvrRenderer {
                     dirty,
                     extras,
                     frame_start_clock,
-                    &mut pending_uploads,
+                    prev_slot,
+                    &mut scratch.pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
             };
-            opaque_tex_sets.push(s0);
-            opaque_tex1_sets.push(s1);
+            scratch.opaque_tex_sets.push(s0);
+            scratch.opaque_tex1_sets.push(s1);
         }
 
-        let mut pt_tex_sets = Vec::with_capacity(scene.punch_through.len());
         for g in &scene.punch_through {
             let s = if g.params.isp.texture {
                 self.prepare_texture(
@@ -953,15 +1286,15 @@ impl VkPvrRenderer {
                     dirty,
                     extras,
                     frame_start_clock,
-                    &mut pending_uploads,
+                    prev_slot,
+                    &mut scratch.pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
             };
-            pt_tex_sets.push(s);
+            scratch.pt_tex_sets.push(s);
         }
 
-        let mut trans_tex_sets = Vec::with_capacity(scene.translucent.len());
         for g in &scene.translucent {
             let s = if g.params.isp.texture {
                 self.prepare_texture(
@@ -975,25 +1308,28 @@ impl VkPvrRenderer {
                     dirty,
                     extras,
                     frame_start_clock,
-                    &mut pending_uploads,
+                    prev_slot,
+                    &mut scratch.pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
             };
-            trans_tex_sets.push(s);
+            scratch.trans_tex_sets.push(s);
         }
 
-        if !pending_uploads.is_empty() {
+        if !scratch.pending_uploads.is_empty() {
             Self::ensure_host_buffer(
                 &self.vk,
-                &mut self.upload_staging,
+                &mut self.render_slots[cur_slot].upload_staging,
                 self.tex_staging_scratch.len() as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
-            self.upload_staging.copy_from_bytes(&self.tex_staging_scratch);
+            self.render_slots[cur_slot].upload_staging.copy_from_bytes(&self.tex_staging_scratch);
         }
 
-        let use_oit = !scene.translucent.is_empty()
+        // Skip OIT clear/capture/resolve passes completely on frames with zero translucent triangles.
+        let has_translucent_tris = scratch.trans_ranges.iter().any(|&(_, c)| c > 0);
+        let use_oit = has_translucent_tris
             && scene.autosort
             && config.per_pixel_oit
             && self.vk.supports_fragment_atomics;
@@ -1012,12 +1348,10 @@ impl VkPvrRenderer {
             None
         };
 
-        let mut opaque_pipes = Vec::with_capacity(scene.opaque.len());
-        let mut two_vol_pipes = Vec::new();
         for (i, g) in scene.opaque.iter().enumerate() {
             let cull =
                 if g.params.is_sprite { CullingMode::None } else { g.params.isp.culling_mode };
-            opaque_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
+            scratch.opaque_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
                 depth_mode: g.params.isp.depth_mode,
                 depth_write: !g.params.isp.z_write_disable,
                 culling: cull,
@@ -1034,15 +1368,14 @@ impl VkPvrRenderer {
                     mark_shadow_affected: false,
                     two_volume_stencil_test: true,
                 })?;
-                two_vol_pipes.push((i, p));
+                scratch.two_vol_pipes.push((i, p));
             }
         }
 
-        let mut pt_pipes = Vec::with_capacity(scene.punch_through.len());
         for g in &scene.punch_through {
             let cull =
                 if g.params.is_sprite { CullingMode::None } else { g.params.isp.culling_mode };
-            pt_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
+            scratch.pt_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
                 depth_mode: g.params.isp.depth_mode,
                 depth_write: !g.params.isp.z_write_disable,
                 culling: cull,
@@ -1052,13 +1385,12 @@ impl VkPvrRenderer {
             })?);
         }
 
-        let mut mod_parity_pipes = Vec::with_capacity(scene.opaque_modifiers.len());
         let (mod_inc_pipe, mod_exc_pipe, cheap_shadow_pipe) = if !scene.opaque_modifiers.is_empty()
         {
             for d in &scene.opaque_modifiers {
-                mod_parity_pipes.push(self.get_pipeline(GraphicsPipelineKind::ModifierParity {
-                    culling: d.culling_mode,
-                })?);
+                scratch.mod_parity_pipes.push(self.get_pipeline(
+                    GraphicsPipelineKind::ModifierParity { culling: d.culling_mode },
+                )?);
             }
             (
                 Some(self.get_pipeline(GraphicsPipelineKind::ModifierResolve { inclusion: true })?),
@@ -1075,15 +1407,15 @@ impl VkPvrRenderer {
             (None, None, None)
         };
 
-        let mut trans_pipes = Vec::with_capacity(scene.translucent.len());
         for g in &scene.translucent {
             let cull =
                 if g.params.is_sprite { CullingMode::None } else { g.params.isp.culling_mode };
             if use_oit {
-                trans_pipes
+                scratch
+                    .trans_pipes
                     .push(self.get_pipeline(GraphicsPipelineKind::OitCapture { culling: cull })?);
             } else {
-                trans_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
+                scratch.trans_pipes.push(self.get_pipeline(GraphicsPipelineKind::Color {
                     depth_mode: g.params.isp.depth_mode,
                     depth_write: !g.params.isp.z_write_disable,
                     culling: cull,
@@ -1094,12 +1426,35 @@ impl VkPvrRenderer {
             }
         }
 
-        // Record single GPU submission for the entire frame (including all batched texture uploads).
-        self.vk.begin_cmd()?;
+        // Record single async GPU submission for the entire frame.
+        self.vk.begin_slot(cur_slot, 10_000_000_000)?;
 
-        for (key, offset) in pending_uploads {
+        // Update device-local 512-byte Fog Table UBO inline only when changed.
+        if !self.fog_ubo_init || self.last_fog_table != scene.fog_table {
+            self.vk.cmd_memory_barrier(
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::UNIFORM_READ,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            self.vk.cmd_update_buffer(&self.fog_ubo, &scene.fog_table);
+            self.vk.cmd_memory_barrier(
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::UNIFORM_READ,
+            );
+            self.last_fog_table = scene.fog_table;
+            self.fog_ubo_init = true;
+        }
+
+        for &(key, offset) in &scratch.pending_uploads {
             if let Some(entry) = self.gpu_textures.get_mut(&key) {
-                self.vk.cmd_upload_image_2d_offset(&self.upload_staging, offset, &mut entry.image);
+                self.vk.cmd_upload_image_2d_offset(
+                    &self.render_slots[cur_slot].upload_staging,
+                    offset,
+                    &mut entry.image,
+                );
                 self.vk.cmd_transition_image(
                     &mut entry.image,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1112,6 +1467,12 @@ impl VkPvrRenderer {
         }
 
         if use_oit {
+            self.vk.cmd_memory_barrier(
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
             self.vk.cmd_fill_buffer(&self.oit_counter, 0);
             self.vk.cmd_fill_buffer(&self.oit_heads, 0xFFFF_FFFF);
             self.vk.cmd_memory_barrier(
@@ -1141,9 +1502,17 @@ impl VkPvrRenderer {
         let sc_h = ((max_y - min_y + 1) * scale).min(scaled_h.saturating_sub(sc_y as u32));
         self.vk.cmd_set_viewport_scissor(scaled_w as f32, scaled_h as f32, sc_x, sc_y, sc_w, sc_h);
 
-        if !gpu_verts.is_empty() && !gpu_indices.is_empty() {
-            self.vk.cmd_bind_vertex_index(&self.vtx_buf, &self.idx_buf);
+        let has_geom = !scratch.gpu_verts.is_empty() && !scratch.gpu_indices.is_empty();
+        if has_geom {
+            self.vk.cmd_bind_vertex_index(
+                &self.render_slots[cur_slot].vtx_buf,
+                &self.render_slots[cur_slot].idx_buf,
+            );
         }
+
+        let mut last_pipe = vk::Pipeline::null();
+        let mut last_set0 = vk::DescriptorSet::null();
+        let mut last_layout = vk::PipelineLayout::null();
 
         // 1. Optional non-solid background plane quad.
         if let (Some(pipe), Some((first, count))) = (bg_pipe, bg_quad_indices) {
@@ -1165,13 +1534,16 @@ impl VkPvrRenderer {
                 self.oit_max_nodes,
             );
             self.vk.cmd_bind_graphics(pipe, self.gfx_layout, &[bg_tex_set]);
+            last_pipe = pipe;
+            last_set0 = bg_tex_set;
+            last_layout = self.gfx_layout;
             self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
             self.vk.cmd_draw_indexed(count, first);
         }
 
         // 2. Opaque pass.
         for (i, g) in scene.opaque.iter().enumerate() {
-            let (first, count) = opaque_ranges[i];
+            let (first, count) = scratch.opaque_ranges[i];
             if count == 0 {
                 continue;
             }
@@ -1186,14 +1558,24 @@ impl VkPvrRenderer {
                 0,
                 self.oit_max_nodes,
             );
-            self.vk.cmd_bind_graphics(opaque_pipes[i], self.gfx_layout, &[opaque_tex_sets[i]]);
+            let pipe = scratch.opaque_pipes[i];
+            let set0 = scratch.opaque_tex_sets[i];
+            if pipe != last_pipe {
+                self.vk.cmd_bind_graphics_pipeline(pipe);
+                last_pipe = pipe;
+            }
+            if set0 != last_set0 || last_layout != self.gfx_layout {
+                self.vk.cmd_bind_graphics_sets(self.gfx_layout, &[set0]);
+                last_set0 = set0;
+                last_layout = self.gfx_layout;
+            }
             self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
             self.vk.cmd_draw_indexed(count, first);
         }
 
         // 3. Punch-Through pass.
         for (i, g) in scene.punch_through.iter().enumerate() {
-            let (first, count) = pt_ranges[i];
+            let (first, count) = scratch.pt_ranges[i];
             if count == 0 {
                 continue;
             }
@@ -1208,13 +1590,23 @@ impl VkPvrRenderer {
                 0,
                 self.oit_max_nodes,
             );
-            self.vk.cmd_bind_graphics(pt_pipes[i], self.gfx_layout, &[pt_tex_sets[i]]);
+            let pipe = scratch.pt_pipes[i];
+            let set0 = scratch.pt_tex_sets[i];
+            if pipe != last_pipe {
+                self.vk.cmd_bind_graphics_pipeline(pipe);
+                last_pipe = pipe;
+            }
+            if set0 != last_set0 || last_layout != self.gfx_layout {
+                self.vk.cmd_bind_graphics_sets(self.gfx_layout, &[set0]);
+                last_set0 = set0;
+                last_layout = self.gfx_layout;
+            }
             self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
             self.vk.cmd_draw_indexed(count, first);
         }
 
         // 4. Opaque Modifier Volume pass (stencil parity -> inclusion/exclusion -> shadow/2-vol).
-        if !scene.opaque_modifiers.is_empty() && !mod_verts.is_empty() {
+        if !scene.opaque_modifiers.is_empty() && !scratch.mod_verts.is_empty() {
             let base_pc = PvrPushConstants {
                 vp_fog: [base_w as f32, base_h as f32, scene.fog_density, 0.0],
                 fog_ram: [
@@ -1234,10 +1626,16 @@ impl VkPvrRenderer {
                 flags: [0, 0, 0, self.oit_max_nodes],
             };
 
-            self.vk.cmd_bind_vertex_only(&self.mod_vtx_buf);
+            self.vk.cmd_bind_vertex_only(&self.render_slots[cur_slot].mod_vtx_buf);
+            last_pipe = vk::Pipeline::null();
+            last_set0 = vk::DescriptorSet::null();
             for (i, d) in scene.opaque_modifiers.iter().enumerate() {
                 if d.tri_count > 0 {
-                    self.vk.cmd_bind_graphics(mod_parity_pipes[i], self.gfx_layout, &[]);
+                    let p = scratch.mod_parity_pipes[i];
+                    if p != last_pipe {
+                        self.vk.cmd_bind_graphics_pipeline(p);
+                        last_pipe = p;
+                    }
                     self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
                     self.vk.cmd_draw(d.tri_count * 3, d.first_tri * 3);
                 }
@@ -1245,14 +1643,20 @@ impl VkPvrRenderer {
                     ModifierVolumeMode::Normal => {}
                     ModifierVolumeMode::InclusionLast => {
                         if let Some(p) = mod_inc_pipe {
-                            self.vk.cmd_bind_graphics(p, self.gfx_layout, &[]);
+                            if p != last_pipe {
+                                self.vk.cmd_bind_graphics_pipeline(p);
+                                last_pipe = p;
+                            }
                             self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
                             self.vk.cmd_draw(3, 0);
                         }
                     }
                     ModifierVolumeMode::ExclusionLast => {
                         if let Some(p) = mod_exc_pipe {
-                            self.vk.cmd_bind_graphics(p, self.gfx_layout, &[]);
+                            if p != last_pipe {
+                                self.vk.cmd_bind_graphics_pipeline(p);
+                                last_pipe = p;
+                            }
                             self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
                             self.vk.cmd_draw(3, 0);
                         }
@@ -1261,14 +1665,18 @@ impl VkPvrRenderer {
             }
 
             if let Some(shadow_p) = cheap_shadow_pipe {
-                self.vk.cmd_bind_graphics(shadow_p, self.gfx_layout, &[]);
+                self.vk.cmd_bind_graphics_pipeline(shadow_p);
+                last_pipe = shadow_p;
                 self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
                 self.vk.cmd_draw(3, 0);
-            } else if !two_vol_pipes.is_empty() {
-                self.vk.cmd_bind_vertex_index(&self.vtx_buf, &self.idx_buf);
-                for (orig_idx, pipe) in two_vol_pipes {
+            } else if !scratch.two_vol_pipes.is_empty() {
+                self.vk.cmd_bind_vertex_index(
+                    &self.render_slots[cur_slot].vtx_buf,
+                    &self.render_slots[cur_slot].idx_buf,
+                );
+                for &(orig_idx, pipe) in &scratch.two_vol_pipes {
                     let g = &scene.opaque[orig_idx];
-                    let (first, count) = opaque_ranges[orig_idx];
+                    let (first, count) = scratch.opaque_ranges[orig_idx];
                     if count == 0 {
                         continue;
                     }
@@ -1283,18 +1691,33 @@ impl VkPvrRenderer {
                         0,
                         self.oit_max_nodes,
                     );
-                    self.vk.cmd_bind_graphics(pipe, self.gfx_layout, &[opaque_tex1_sets[orig_idx]]);
+                    let set1 = scratch.opaque_tex1_sets[orig_idx];
+                    if pipe != last_pipe {
+                        self.vk.cmd_bind_graphics_pipeline(pipe);
+                        last_pipe = pipe;
+                    }
+                    if set1 != last_set0 || last_layout != self.gfx_layout {
+                        self.vk.cmd_bind_graphics_sets(self.gfx_layout, &[set1]);
+                        last_set0 = set1;
+                        last_layout = self.gfx_layout;
+                    }
                     self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
                     self.vk.cmd_draw_indexed(count, first);
                 }
             }
+            if has_geom && has_translucent_tris {
+                self.vk.cmd_bind_vertex_index(
+                    &self.render_slots[cur_slot].vtx_buf,
+                    &self.render_slots[cur_slot].idx_buf,
+                );
+            }
         }
 
         // 5. Translucent pass (per-pixel OIT capture OR hardware blended fallback).
-        if !scene.translucent.is_empty() && !gpu_verts.is_empty() && !gpu_indices.is_empty() {
-            self.vk.cmd_bind_vertex_index(&self.vtx_buf, &self.idx_buf);
+        if has_translucent_tris && has_geom {
+            let mut oit_set_bound = false;
             for (i, g) in scene.translucent.iter().enumerate() {
-                let (first, count) = trans_ranges[i];
+                let (first, count) = scratch.trans_ranges[i];
                 if count == 0 {
                     continue;
                 }
@@ -1309,19 +1732,29 @@ impl VkPvrRenderer {
                     i as u32,
                     self.oit_max_nodes,
                 );
+                let pipe = scratch.trans_pipes[i];
+                let set0 = scratch.trans_tex_sets[i];
+                if pipe != last_pipe {
+                    self.vk.cmd_bind_graphics_pipeline(pipe);
+                    last_pipe = pipe;
+                }
                 if use_oit {
-                    self.vk.cmd_bind_graphics(
-                        trans_pipes[i],
-                        self.oit_gfx_layout,
-                        &[trans_tex_sets[i], self.oit_capture_set],
-                    );
+                    if !oit_set_bound || set0 != last_set0 || last_layout != self.oit_gfx_layout {
+                        self.vk.cmd_bind_graphics_sets(
+                            self.oit_gfx_layout,
+                            &[set0, self.oit_capture_set],
+                        );
+                        last_set0 = set0;
+                        last_layout = self.oit_gfx_layout;
+                        oit_set_bound = true;
+                    }
                     self.vk.cmd_push_pvr_constants(self.oit_gfx_layout, &pc);
                 } else {
-                    self.vk.cmd_bind_graphics(
-                        trans_pipes[i],
-                        self.gfx_layout,
-                        &[trans_tex_sets[i]],
-                    );
+                    if set0 != last_set0 || last_layout != self.gfx_layout {
+                        self.vk.cmd_bind_graphics_sets(self.gfx_layout, &[set0]);
+                        last_set0 = set0;
+                        last_layout = self.gfx_layout;
+                    }
                     self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
                 }
                 self.vk.cmd_draw_indexed(count, first);
@@ -1333,7 +1766,7 @@ impl VkPvrRenderer {
         let gx = scaled_w.div_ceil(16);
         let gy = scaled_h.div_ceil(16);
 
-        // 6. Per-pixel OIT compute resolve pass (back-to-front sort + 8x8 blend).
+        // 6. Per-pixel OIT compute resolve pass (skipped completely when no translucent triangles).
         if use_oit {
             self.vk.cmd_transition_image(
                 &mut self.color_img,
@@ -1365,34 +1798,81 @@ impl VkPvrRenderer {
             );
         }
 
-        let prev_final_in_post = self.final_in_post;
         // 7. Optional FXAA compute post-process pass.
         if config.fxaa {
+            if !use_oit {
+                self.vk.cmd_transition_image(
+                    &mut self.color_img,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
+            if self.post_img.layout != vk::ImageLayout::GENERAL {
+                self.vk.cmd_transition_image(
+                    &mut self.post_img,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_WRITE,
+                );
+            } else {
+                // Ensure any previous frame's present/readback finished reading `post_img`.
+                self.vk.cmd_memory_barrier(
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::SHADER_WRITE,
+                );
+            }
+            let push = ComputeDimsPush { dims: [scaled_w, scaled_h, 0, 0] };
+            self.vk.cmd_dispatch_compute(&self.fxaa_pipe, self.fxaa_set, &push, gx, gy);
+            self.vk.cmd_memory_barrier(
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            );
+        } else if !use_oit {
+            // Transition `color_img` directly to GENERAL for downstream present / lazy readback.
             self.vk.cmd_transition_image(
                 &mut self.color_img,
                 vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
             );
-            self.vk.cmd_transition_image(
-                &mut self.post_img,
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::SHADER_WRITE,
-            );
-            let push = ComputeDimsPush { dims: [scaled_w, scaled_h, 0, 0] };
-            self.vk.cmd_dispatch_compute(&self.fxaa_pipe, self.fxaa_set, &push, gx, gy);
-            self.final_in_post = true;
-        } else {
-            self.final_in_post = false;
         }
 
-        // 8. Copy (at 1x) or blit+copy (at >1x) render target for 32-bit VRAM framebuffer writeback.
-        if scaled_w == base_w && scaled_h == base_h {
+        // Submit asynchronously without blocking CPU or performing synchronous VRAM readback!
+        self.vk.submit_slot_async(cur_slot)?;
+        self.prev_frame_start_clock = frame_start_clock;
+
+        Ok(PendingVramWriteback::from_scene(scene, min_x, max_x, min_y, max_y, base_w, base_h))
+    }
+
+    /// Executes a deferred 1x GPU->VRAM framebuffer writeback synchronously on demand
+    /// (only invoked for Render-To-Texture, SH-4 CPU VRAM reads overlapping `FB_W_SOF`,
+    /// savestate capture, or explicit [`crate::VulkanPvrBackend::flush_vram_writeback`]).
+    pub(crate) fn execute_vram_writeback(
+        &mut self,
+        pending: &PendingVramWriteback,
+        vram: &mut [u8],
+        dirty: &mut VramDirtyTracker,
+    ) -> Result<(), String> {
+        let base_w = self.base_w;
+        let base_h = self.base_h;
+        if base_w != pending.base_w || base_h != pending.base_h {
+            return Ok(());
+        }
+        let slot = self.next_aux_slot();
+        self.vk.begin_slot(slot, 10_000_000_000)?;
+
+        if self.scaled_w == base_w && self.scaled_h == base_h {
             let final_img =
                 if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
             self.vk.cmd_copy_image_to_buffer(final_img, &self.readback_1x_buf);
@@ -1411,8 +1891,6 @@ impl VkPvrRenderer {
                 self.vk.cmd_blit_image_2d(&mut self.color_img, &mut self.readback_1x_img);
             }
             self.vk.cmd_copy_image_to_buffer(&mut self.readback_1x_img, &self.readback_1x_buf);
-
-            // Leave final image in GENERAL layout for present compute dispatches.
             let final_img =
                 if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
             self.vk.cmd_transition_image(
@@ -1425,24 +1903,16 @@ impl VkPvrRenderer {
             );
         }
 
-        self.vk.submit_and_wait()?;
-        if prev_final_in_post != self.final_in_post {
-            self.rebind_present_descriptors();
-        }
+        self.vk.cmd_memory_barrier(
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::HOST_READ,
+        );
+        self.vk.submit_slot_and_wait(slot)?;
 
-        // Pack 1x rendered image back into 32-bit VRAM (`FB_W_SOF1`, `FB_W_CTRL`).
         if let Some(rgba_1x) = self.readback_1x_buf.as_slice() {
-            pack_rgba_to_vram(
-                rgba_1x,
-                base_w as usize,
-                min_x as usize,
-                max_x as usize,
-                min_y as usize,
-                max_y as usize,
-                scene,
-                vram,
-                dirty,
-            );
+            pack_rgba_to_vram(rgba_1x, pending, vram, dirty);
         }
         Ok(())
     }
@@ -1463,16 +1933,27 @@ impl VkPvrRenderer {
             return Ok(());
         }
         self.ensure_targets(w, h, w, h)?;
+        if self.final_in_post {
+            self.wait_all_idle();
+            self.final_in_post = false;
+            self.rebind_present_descriptors();
+        }
+        let cur_slot = self.render_slot_idx;
+        self.render_slot_idx = 1 - cur_slot;
+        self.vk.wait_slot(cur_slot, 10_000_000_000)?;
+        self.drain_retired_for_slot(cur_slot);
+
         Self::ensure_host_buffer(
             &self.vk,
-            &mut self.upload_staging,
+            &mut self.render_slots[cur_slot].upload_staging,
             expected as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
-        self.upload_staging.copy_from_bytes(&rgba[..expected]);
+        self.render_slots[cur_slot].upload_staging.copy_from_bytes(&rgba[..expected]);
 
-        self.vk.begin_cmd()?;
-        self.vk.cmd_upload_image_2d(&self.upload_staging, &mut self.color_img);
+        self.vk.begin_slot(cur_slot, 10_000_000_000)?;
+        self.vk
+            .cmd_upload_image_2d(&self.render_slots[cur_slot].upload_staging, &mut self.color_img);
         self.vk.cmd_transition_image(
             &mut self.color_img,
             vk::ImageLayout::GENERAL,
@@ -1481,9 +1962,7 @@ impl VkPvrRenderer {
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::SHADER_READ,
         );
-        self.vk.submit_and_wait()?;
-        self.final_in_post = false;
-        self.rebind_present_descriptors();
+        self.vk.submit_slot_async(cur_slot)?;
         Ok(())
     }
 
@@ -1494,7 +1973,8 @@ impl VkPvrRenderer {
         let gx = w.div_ceil(16);
         let gy = h.div_ceil(16);
 
-        self.vk.begin_cmd()?;
+        let slot = self.next_aux_slot();
+        self.vk.begin_slot(slot, 10_000_000_000)?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
         self.vk.cmd_transition_image(
             src,
@@ -1506,7 +1986,13 @@ impl VkPvrRenderer {
         );
         let push = ComputeDimsPush { dims: [w, h, w, 0] };
         self.vk.cmd_dispatch_compute(&self.present_pipe, self.present_readback_set, &push, gx, gy);
-        self.vk.submit_and_wait()?;
+        self.vk.cmd_memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::HOST_READ,
+        );
+        self.vk.submit_slot_and_wait(slot)?;
 
         out.width = w;
         out.height = h;
@@ -1542,11 +2028,17 @@ impl VkPvrRenderer {
         let src_ref = if self.final_in_post { &self.post_img } else { &self.color_img };
         let new_buffers =
             self.shared_ring.ensure_capacity(&self.vk, needed, &self.present_pipe, src_ref)?;
+        if !new_buffers.is_empty() {
+            self.vk.in_flight.fill(false);
+        }
 
         let Some((id, set, wait_sem, signal_sem)) = self.shared_ring.try_next_slot() else {
             return Ok(None);
         };
-        self.vk.begin_cmd()?;
+        let slot = self.next_aux_slot();
+        // Bounded 2s wait on the recycled present command buffer from 3 frames ago so a
+        // stalled host release semaphore can never wedge a process.
+        self.vk.begin_slot(slot, 2_000_000_000)?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
         self.vk.cmd_transition_image(
             src,
@@ -1564,7 +2056,7 @@ impl VkPvrRenderer {
             w.div_ceil(16),
             h.div_ceil(16),
         );
-        self.vk.submit_with_semaphores(wait_sem, signal_sem)?;
+        self.vk.submit_slot_with_semaphores_async(slot, wait_sem, signal_sem)?;
 
         Ok(Some(SharedPresent {
             new_buffers,
@@ -1589,7 +2081,8 @@ impl VkPvrRenderer {
         let Some((id, fd, set)) = self.dmabuf_ring.try_next_slot()? else {
             return Ok(None);
         };
-        self.vk.begin_cmd()?;
+        let slot = self.next_aux_slot();
+        self.vk.begin_slot(slot, 10_000_000_000)?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
         self.vk.cmd_transition_image(
             src,
@@ -1607,7 +2100,7 @@ impl VkPvrRenderer {
             w.div_ceil(16),
             h.div_ceil(16),
         );
-        self.vk.submit_and_wait()?;
+        self.vk.submit_slot_and_wait(slot)?;
 
         Ok(Some(DmabufFrame { id, fd, size: (w, h), offset: 0, stride }))
     }
@@ -1615,7 +2108,7 @@ impl VkPvrRenderer {
 
 impl Drop for VkPvrRenderer {
     fn drop(&mut self) {
-        self.vk.wait_idle();
+        self.wait_all_idle();
         #[cfg(unix)]
         {
             self.shared_ring.destroy_all(&self.vk);
@@ -1705,10 +2198,12 @@ impl Drop for VkPvrRenderer {
         // Take ownership of buffers via helper swap onto temporary null buffers.
         let _ = dummy_buf;
         destroy_buf_in_place(&self.vk, &mut self.fog_ubo);
-        destroy_buf_in_place(&self.vk, &mut self.upload_staging);
-        destroy_buf_in_place(&self.vk, &mut self.vtx_buf);
-        destroy_buf_in_place(&self.vk, &mut self.idx_buf);
-        destroy_buf_in_place(&self.vk, &mut self.mod_vtx_buf);
+        for slot in &mut self.render_slots {
+            destroy_buf_in_place(&self.vk, &mut slot.upload_staging);
+            destroy_buf_in_place(&self.vk, &mut slot.vtx_buf);
+            destroy_buf_in_place(&self.vk, &mut slot.idx_buf);
+            destroy_buf_in_place(&self.vk, &mut slot.mod_vtx_buf);
+        }
         destroy_buf_in_place(&self.vk, &mut self.readback_1x_buf);
         destroy_buf_in_place(&self.vk, &mut self.readback_full_buf);
         destroy_buf_in_place(&self.vk, &mut self.oit_counter);
@@ -1854,28 +2349,27 @@ fn colors_equal(a: [f32; 4], b: [f32; 4]) -> bool {
         && (a[3] - b[3]).abs() < 1e-6
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pack_rgba_to_vram(
     rgba_1x: &[u8],
-    fb_w: usize,
-    min_x: usize,
-    max_x: usize,
-    min_y: usize,
-    max_y: usize,
-    scene: &PvrScene,
+    pending: &PendingVramWriteback,
     vram: &mut [u8],
     dirty: &mut VramDirtyTracker,
 ) {
-    let ctrl: FbWriteCtrl = scene.fb_w_ctrl;
+    let fb_w = pending.base_w as usize;
+    let min_x = pending.min_x as usize;
+    let max_x = pending.max_x as usize;
+    let min_y = pending.min_y as usize;
+    let max_y = pending.max_y as usize;
+    let ctrl: FbWriteCtrl = pending.fb_w_ctrl;
     let bpp = ctrl.pack_mode.bytes_per_pixel();
     let clip_w = max_x - min_x + 1;
     let clip_h = max_y - min_y + 1;
     let row_bytes = clip_w * bpp;
     let stride =
-        if scene.fb_w_linestride_bytes > 0 { scene.fb_w_linestride_bytes } else { fb_w * bpp };
-    let sof1 = scene.fb_w_sof1;
-    let sof2 = scene.fb_w_sof2;
-    let interlace = scene.scaler_interlace && sof2 != 0 && sof2 != sof1;
+        if pending.fb_w_linestride_bytes > 0 { pending.fb_w_linestride_bytes } else { fb_w * bpp };
+    let sof1 = pending.fb_w_sof1;
+    let sof2 = pending.fb_w_sof2;
+    let interlace = pending.scaler_interlace && sof2 != 0 && sof2 != sof1;
     let vram_mask = vram.len().saturating_sub(1);
 
     for y in min_y..=max_y {

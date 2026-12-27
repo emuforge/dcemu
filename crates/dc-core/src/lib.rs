@@ -504,10 +504,23 @@ impl Machine {
                         }
                         DmaDirection::DeviceToRam => {
                             let src_p = req.src & PHYS_MASK;
+                            let is_64 = (VRAM_64_BASE..=VRAM_64_END).contains(&src_p)
+                                || (0x0600_0000..=0x06FF_FFFF).contains(&src_p);
+                            if is_64 {
+                                self.pvr.backend.flush_vram_writeback_if_overlapping_64(
+                                    src_p,
+                                    req.len,
+                                    &mut self.pvr.vram,
+                                );
+                            } else {
+                                self.pvr.backend.flush_vram_writeback_if_overlapping(
+                                    src_p & 0x007F_FFFF,
+                                    req.len,
+                                    &mut self.pvr.vram,
+                                );
+                            }
                             for i in 0..len {
-                                let byte = if (VRAM_64_BASE..=VRAM_64_END).contains(&src_p)
-                                    || (0x0600_0000..=0x06FF_FFFF).contains(&src_p)
-                                {
+                                let byte = if is_64 {
                                     vram_read_u8_64(&self.pvr.vram, src_p.wrapping_add(i as u32))
                                 } else {
                                     vram_read_u8_32(&self.pvr.vram, src_p.wrapping_add(i as u32))
@@ -741,6 +754,9 @@ impl Machine {
 
 impl Stateful for Machine {
     fn state(&mut self, io: &mut StateIo) {
+        if !io.loading() {
+            self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
+        }
         io.section(*b"DCEM", 1, |io, _v| {
             self.cpu.state(io);
             self.ram.state(io);
@@ -792,6 +808,7 @@ impl SystemBus<'_> {
             };
         }
         if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
+            self.pvr.backend.flush_vram_writeback_if_overlapping_64(p, size, &mut self.pvr.vram);
             return match size {
                 1 => u32::from(vram_read_u8_64(&self.pvr.vram, p)),
                 2 => u32::from(vram_read_u16_64(&self.pvr.vram, p)),
@@ -799,6 +816,11 @@ impl SystemBus<'_> {
             };
         }
         if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
+            self.pvr.backend.flush_vram_writeback_if_overlapping(
+                p & 0x007F_FFFF,
+                size,
+                &mut self.pvr.vram,
+            );
             return match size {
                 1 => u32::from(vram_read_u8_32(&self.pvr.vram, p)),
                 2 => u32::from(vram_read_u16_32(&self.pvr.vram, p)),

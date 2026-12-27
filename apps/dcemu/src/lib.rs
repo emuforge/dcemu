@@ -5,7 +5,7 @@
 //! [`identify_for_c`] so the standalone binary (`src/main.rs`), the `forge-c`
 //! shared library (`apps/dcemu-core`), the libretro dual-export library
 //! (`apps/dcemu-libretro`), and multi-core front ends share one implementation.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
 
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -341,6 +341,14 @@ pub fn identify_for_c(path: &Path) -> Result<forge_c::Identity, String> {
         version: (!info.version.is_empty()).then_some(info.version),
         header_skip: 0,
     })
+}
+
+/// Android NativeActivity entry point.
+#[cfg(all(target_os = "android", feature = "activity"))]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub fn android_main(app: forge_app::standalone::AndroidApp) {
+    forge_app::standalone::android_main_with_paths(&EMULATOR, load_path, app);
 }
 
 fn power_on_from_start(start: &Start) -> PowerOn {

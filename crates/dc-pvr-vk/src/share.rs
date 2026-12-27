@@ -69,10 +69,14 @@ pub struct DmabufFrame {
     pub stride: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotState {
-    Fresh,
-    Shown,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotState {
+    /// Never presented to the host yet (no release semaphore wait needed).
+    FreeFresh,
+    /// Host returned this slot ID via `released_ids` (wait on `released_sem` before reusing).
+    FreeReleased,
+    /// Currently owned or queued for display by the host (must NEVER be reused until released).
+    InUseByHost,
 }
 
 struct SharedSlot {
@@ -146,7 +150,7 @@ impl SharedRing {
                 ready_sem: handles.ready_sem,
                 released_sem: handles.released_sem,
                 present_set,
-                state: SlotState::Fresh,
+                state: SlotState::FreeFresh,
             });
         }
         self.capacity_bytes = aligned;
@@ -160,15 +164,39 @@ impl SharedRing {
         }
     }
 
-    pub(crate) fn next_slot(
+    /// Marks every slot ID returned by the host as released and eligible for reuse.
+    pub(crate) fn mark_released(&mut self, released_ids: &[u32]) {
+        for &id in released_ids {
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id)
+                && slot.state == SlotState::InUseByHost
+            {
+                slot.state = SlotState::FreeReleased;
+            }
+        }
+    }
+
+    /// Picks the next free slot without blocking; returns `None` if all slots are
+    /// still owned by the host (preventing GPU semaphore AB-BA deadlocks).
+    pub(crate) fn try_next_slot(
         &mut self,
-    ) -> (u32, vk::DescriptorSet, Option<vk::Semaphore>, vk::Semaphore) {
-        let idx = self.cursor;
-        self.cursor = (self.cursor + 1) % self.slots.len();
-        let slot = &mut self.slots[idx];
-        let wait_sem = if slot.state == SlotState::Shown { Some(slot.released_sem) } else { None };
-        slot.state = SlotState::Shown;
-        (slot.id, slot.present_set, wait_sem, slot.ready_sem)
+    ) -> Option<(u32, vk::DescriptorSet, Option<vk::Semaphore>, vk::Semaphore)> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        for offset in 0..len {
+            let idx = (self.cursor + offset) % len;
+            let state = self.slots[idx].state;
+            if state != SlotState::InUseByHost {
+                self.cursor = (idx + 1) % len;
+                let slot = &mut self.slots[idx];
+                let wait_sem =
+                    if state == SlotState::FreeReleased { Some(slot.released_sem) } else { None };
+                slot.state = SlotState::InUseByHost;
+                return Some((slot.id, slot.present_set, wait_sem, slot.ready_sem));
+            }
+        }
+        None
     }
 }
 
@@ -177,6 +205,7 @@ struct DmabufSlot {
     buffer: Buffer,
     fd: OwnedFd,
     present_set: vk::DescriptorSet,
+    state: SlotState,
 }
 
 pub(crate) struct DmabufRing {
@@ -222,7 +251,13 @@ impl DmabufRing {
             let (buffer, fd) = vk.create_dmabuf_buffer(aligned)?;
             let present_set =
                 vk.alloc_present_descriptor_set(present_pipe.desc_layout, src_image, &buffer)?;
-            self.slots.push(DmabufSlot { id, buffer, fd, present_set });
+            self.slots.push(DmabufSlot {
+                id,
+                buffer,
+                fd,
+                present_set,
+                state: SlotState::FreeFresh,
+            });
         }
         self.capacity_bytes = aligned;
         self.cursor = 0;
@@ -235,11 +270,37 @@ impl DmabufRing {
         }
     }
 
-    pub(crate) fn next_slot(&mut self) -> Result<(u32, OwnedFd, vk::DescriptorSet), String> {
-        let idx = self.cursor;
-        self.cursor = (self.cursor + 1) % self.slots.len();
-        let slot = &self.slots[idx];
-        let dup = slot.fd.try_clone().map_err(|e| format!("failed to dup DMA-BUF fd: {e}"))?;
-        Ok((slot.id, dup, slot.present_set))
+    /// Marks every DMA-BUF slot ID returned by the host as free for reuse.
+    pub(crate) fn mark_released(&mut self, released_ids: &[u32]) {
+        for &id in released_ids {
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id)
+                && slot.state == SlotState::InUseByHost
+            {
+                slot.state = SlotState::FreeReleased;
+            }
+        }
+    }
+
+    /// Picks the next free DMA-BUF slot without blocking; returns `Ok(None)` if
+    /// all slots are currently owned by the host.
+    pub(crate) fn try_next_slot(
+        &mut self,
+    ) -> Result<Option<(u32, OwnedFd, vk::DescriptorSet)>, String> {
+        let len = self.slots.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        for offset in 0..len {
+            let idx = (self.cursor + offset) % len;
+            if self.slots[idx].state != SlotState::InUseByHost {
+                self.cursor = (idx + 1) % len;
+                let slot = &mut self.slots[idx];
+                let dup =
+                    slot.fd.try_clone().map_err(|e| format!("failed to dup DMA-BUF fd: {e}"))?;
+                slot.state = SlotState::InUseByHost;
+                return Ok(Some((slot.id, dup, slot.present_set)));
+            }
+        }
+        Ok(None)
     }
 }

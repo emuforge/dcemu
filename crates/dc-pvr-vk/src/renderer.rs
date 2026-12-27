@@ -26,7 +26,7 @@ use crate::vulkan::{
 };
 
 /// Maximum cached GPU texture images before least-recently-used eviction.
-const MAX_GPU_TEXTURES: usize = 384;
+const MAX_GPU_TEXTURES: usize = 1024;
 
 /// Average translucent OIT layers provisioned per pixel in the linked-list arena.
 const OIT_AVG_LAYERS: u32 = 8;
@@ -67,6 +67,7 @@ pub(crate) struct VkPvrRenderer {
     dummy_desc_set: vk::DescriptorSet,
     gpu_textures: HashMap<TextureCacheKey, CachedGpuTex>,
     tex_clock: u64,
+    tex_staging_scratch: Vec<u8>,
     upload_staging: Buffer,
     vtx_buf: Buffer,
     idx_buf: Buffer,
@@ -335,6 +336,7 @@ impl VkPvrRenderer {
             dummy_desc_set,
             gpu_textures: HashMap::new(),
             tex_clock: 0,
+            tex_staging_scratch: Vec::new(),
             upload_staging,
             vtx_buf,
             idx_buf,
@@ -558,6 +560,8 @@ impl VkPvrRenderer {
         tex_cache: &mut TextureCache,
         dirty: &VramDirtyTracker,
         extras: &mut RenderExtras<'_>,
+        frame_start_clock: u64,
+        pending_uploads: &mut Vec<(TextureCacheKey, u64)>,
     ) -> Result<vk::DescriptorSet, String> {
         let key = TextureCacheKey::new(tcw, tsp, scene.text_stride_pixels, scene.palette_format);
         let bilinear = match config.texture_filter {
@@ -584,72 +588,85 @@ impl VkPvrRenderer {
         self.tex_clock = self.tex_clock.wrapping_add(1);
         let now = self.tex_clock;
 
-        if let Some(entry) = self.gpu_textures.get_mut(&key)
-            && entry.content_hash == hash
-            && entry.image.width == w
-            && entry.image.height == h
-        {
-            entry.last_used = now;
-            if entry.sampler_key != sampler_key {
-                self.vk.update_tex_fog_set(entry.desc_set, &entry.image, sampler, &self.fog_ubo);
-                entry.sampler_key = sampler_key;
+        if let Some(entry) = self.gpu_textures.get_mut(&key) {
+            if entry.content_hash == hash && entry.image.width == w && entry.image.height == h {
+                entry.last_used = now;
+                if entry.sampler_key != sampler_key {
+                    self.vk.update_tex_fog_set(
+                        entry.desc_set,
+                        &entry.image,
+                        sampler,
+                        &self.fog_ubo,
+                    );
+                    entry.sampler_key = sampler_key;
+                }
+                return Ok(entry.desc_set);
             }
-            return Ok(entry.desc_set);
+            if entry.image.width == w && entry.image.height == h {
+                // In-place update: reuse existing VkImage & DescriptorSet without vkDeviceWaitIdle!
+                let align_pad = (4 - (self.tex_staging_scratch.len() & 3)) & 3;
+                self.tex_staging_scratch.resize(self.tex_staging_scratch.len() + align_pad, 0);
+                let offset = self.tex_staging_scratch.len() as u64;
+                self.tex_staging_scratch.extend_from_slice(&decoded.rgba);
+                entry.content_hash = hash;
+                entry.last_used = now;
+                if entry.sampler_key != sampler_key {
+                    self.vk.update_tex_fog_set(
+                        entry.desc_set,
+                        &entry.image,
+                        sampler,
+                        &self.fog_ubo,
+                    );
+                    entry.sampler_key = sampler_key;
+                }
+                pending_uploads.push((key, offset));
+                return Ok(entry.desc_set);
+            }
         }
 
-        // Evict LRU GPU texture if cache is full.
+        // Evict LRU GPU texture from a previous frame if cache is full (previous frame fence already done).
         if self.gpu_textures.len() >= MAX_GPU_TEXTURES
             && !self.gpu_textures.contains_key(&key)
-            && let Some(&evict_key) =
-                self.gpu_textures.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k)
+            && let Some(&evict_key) = self
+                .gpu_textures
+                .iter()
+                .filter(|(_, e)| e.last_used <= frame_start_clock)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k)
             && let Some(evicted) = self.gpu_textures.remove(&evict_key)
         {
-            self.vk.wait_idle();
             self.vk.free_descriptor_set(evicted.desc_set);
             self.vk.destroy_image(evicted.image);
         }
 
-        // Replace stale entry if present.
+        // Replace stale entry if dimensions changed (only wait_idle if already bound in this frame).
         if let Some(old) = self.gpu_textures.remove(&key) {
-            self.vk.wait_idle();
+            if old.last_used > frame_start_clock {
+                self.vk.wait_idle();
+            }
             self.vk.free_descriptor_set(old.desc_set);
             self.vk.destroy_image(old.image);
         }
 
-        let byte_len = decoded.rgba.len() as u64;
-        Self::ensure_host_buffer(
-            &self.vk,
-            &mut self.upload_staging,
-            byte_len,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-        )?;
-        self.upload_staging.copy_from_bytes(&decoded.rgba);
+        let align_pad = (4 - (self.tex_staging_scratch.len() & 3)) & 3;
+        self.tex_staging_scratch.resize(self.tex_staging_scratch.len() + align_pad, 0);
+        let offset = self.tex_staging_scratch.len() as u64;
+        self.tex_staging_scratch.extend_from_slice(&decoded.rgba);
 
-        let mut image = self.vk.create_image_2d(
+        let image = self.vk.create_image_2d(
             w,
             h,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::COLOR,
         )?;
-        self.vk.begin_cmd()?;
-        self.vk.cmd_upload_image_2d(&self.upload_staging, &mut image);
-        self.vk.cmd_transition_image(
-            &mut image,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::SHADER_READ,
-        );
-        self.vk.submit_and_wait()?;
-
         let desc_set = self.vk.alloc_descriptor_set(self.tex_fog_set_layout)?;
         self.vk.update_tex_fog_set(desc_set, &image, sampler, &self.fog_ubo);
         self.gpu_textures.insert(
             key,
             CachedGpuTex { image, content_hash: hash, desc_set, sampler_key, last_used: now },
         );
+        pending_uploads.push((key, offset));
         Ok(desc_set)
     }
 
@@ -859,7 +876,10 @@ impl VkPvrRenderer {
             self.mod_vtx_buf.copy_from_slice(&mod_verts);
         }
 
-        // Pre-upload all textures referenced by this frame before beginning the main command buffer.
+        // Stage all new/updated textures for batched upload inside the main frame command buffer.
+        let frame_start_clock = self.tex_clock;
+        self.tex_staging_scratch.clear();
+        let mut pending_uploads: Vec<(TextureCacheKey, u64)> = Vec::new();
         let bg_tex_set = if bg_quad_indices.is_some() && scene.background.isp.texture {
             self.prepare_texture(
                 scene.background.tcw,
@@ -871,6 +891,8 @@ impl VkPvrRenderer {
                 tex_cache,
                 dirty,
                 extras,
+                frame_start_clock,
+                &mut pending_uploads,
             )?
         } else {
             self.dummy_desc_set
@@ -890,6 +912,8 @@ impl VkPvrRenderer {
                     tex_cache,
                     dirty,
                     extras,
+                    frame_start_clock,
+                    &mut pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
@@ -905,6 +929,8 @@ impl VkPvrRenderer {
                     tex_cache,
                     dirty,
                     extras,
+                    frame_start_clock,
+                    &mut pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
@@ -926,6 +952,8 @@ impl VkPvrRenderer {
                     tex_cache,
                     dirty,
                     extras,
+                    frame_start_clock,
+                    &mut pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
@@ -946,11 +974,23 @@ impl VkPvrRenderer {
                     tex_cache,
                     dirty,
                     extras,
+                    frame_start_clock,
+                    &mut pending_uploads,
                 )?
             } else {
                 self.dummy_desc_set
             };
             trans_tex_sets.push(s);
+        }
+
+        if !pending_uploads.is_empty() {
+            Self::ensure_host_buffer(
+                &self.vk,
+                &mut self.upload_staging,
+                self.tex_staging_scratch.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+            self.upload_staging.copy_from_bytes(&self.tex_staging_scratch);
         }
 
         let use_oit = !scene.translucent.is_empty()
@@ -1054,8 +1094,22 @@ impl VkPvrRenderer {
             }
         }
 
-        // Record single GPU submission for the entire frame.
+        // Record single GPU submission for the entire frame (including all batched texture uploads).
         self.vk.begin_cmd()?;
+
+        for (key, offset) in pending_uploads {
+            if let Some(entry) = self.gpu_textures.get_mut(&key) {
+                self.vk.cmd_upload_image_2d_offset(&self.upload_staging, offset, &mut entry.image);
+                self.vk.cmd_transition_image(
+                    &mut entry.image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
+        }
 
         if use_oit {
             self.vk.cmd_fill_buffer(&self.oit_counter, 0);
@@ -1311,6 +1365,7 @@ impl VkPvrRenderer {
             );
         }
 
+        let prev_final_in_post = self.final_in_post;
         // 7. Optional FXAA compute post-process pass.
         if config.fxaa {
             self.vk.cmd_transition_image(
@@ -1336,27 +1391,44 @@ impl VkPvrRenderer {
             self.final_in_post = false;
         }
 
-        // 8. Blit / copy 1x render target for 32-bit VRAM framebuffer writeback.
-        if self.final_in_post {
-            self.vk.cmd_blit_image_2d(&mut self.post_img, &mut self.readback_1x_img);
+        // 8. Copy (at 1x) or blit+copy (at >1x) render target for 32-bit VRAM framebuffer writeback.
+        if scaled_w == base_w && scaled_h == base_h {
+            let final_img =
+                if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
+            self.vk.cmd_copy_image_to_buffer(final_img, &self.readback_1x_buf);
+            self.vk.cmd_transition_image(
+                final_img,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::SHADER_READ,
+            );
         } else {
-            self.vk.cmd_blit_image_2d(&mut self.color_img, &mut self.readback_1x_img);
-        }
-        self.vk.cmd_copy_image_to_buffer(&mut self.readback_1x_img, &self.readback_1x_buf);
+            if self.final_in_post {
+                self.vk.cmd_blit_image_2d(&mut self.post_img, &mut self.readback_1x_img);
+            } else {
+                self.vk.cmd_blit_image_2d(&mut self.color_img, &mut self.readback_1x_img);
+            }
+            self.vk.cmd_copy_image_to_buffer(&mut self.readback_1x_img, &self.readback_1x_buf);
 
-        // Leave final image in GENERAL layout for present compute dispatches.
-        let final_img = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
-        self.vk.cmd_transition_image(
-            final_img,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::AccessFlags::TRANSFER_READ,
-            vk::AccessFlags::SHADER_READ,
-        );
+            // Leave final image in GENERAL layout for present compute dispatches.
+            let final_img =
+                if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
+            self.vk.cmd_transition_image(
+                final_img,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::SHADER_READ,
+            );
+        }
 
         self.vk.submit_and_wait()?;
-        self.rebind_present_descriptors();
+        if prev_final_in_post != self.final_in_post {
+            self.rebind_present_descriptors();
+        }
 
         // Pack 1x rendered image back into 32-bit VRAM (`FB_W_SOF1`, `FB_W_CTRL`).
         if let Some(rgba_1x) = self.readback_1x_buf.as_slice() {
@@ -1449,6 +1521,16 @@ impl VkPvrRenderer {
     }
 
     #[cfg(unix)]
+    pub(crate) fn mark_shared_released(&mut self, released_ids: &[u32]) {
+        self.shared_ring.mark_released(released_ids);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mark_dmabuf_released(&mut self, released_ids: &[u32]) {
+        self.dmabuf_ring.mark_released(released_ids);
+    }
+
+    #[cfg(unix)]
     pub(crate) fn present_shared(&mut self) -> Result<Option<SharedPresent>, String> {
         if !self.vk.can_export_shared {
             return Ok(None);
@@ -1461,7 +1543,9 @@ impl VkPvrRenderer {
         let new_buffers =
             self.shared_ring.ensure_capacity(&self.vk, needed, &self.present_pipe, src_ref)?;
 
-        let (id, set, wait_sem, signal_sem) = self.shared_ring.next_slot();
+        let Some((id, set, wait_sem, signal_sem)) = self.shared_ring.try_next_slot() else {
+            return Ok(None);
+        };
         self.vk.begin_cmd()?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
         self.vk.cmd_transition_image(
@@ -1502,7 +1586,9 @@ impl VkPvrRenderer {
         let src_ref = if self.final_in_post { &self.post_img } else { &self.color_img };
         self.dmabuf_ring.ensure_capacity(&self.vk, needed, &self.present_pipe, src_ref)?;
 
-        let (id, fd, set) = self.dmabuf_ring.next_slot()?;
+        let Some((id, fd, set)) = self.dmabuf_ring.try_next_slot()? else {
+            return Ok(None);
+        };
         self.vk.begin_cmd()?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
         self.vk.cmd_transition_image(
@@ -1783,11 +1869,14 @@ fn pack_rgba_to_vram(
     let ctrl: FbWriteCtrl = scene.fb_w_ctrl;
     let bpp = ctrl.pack_mode.bytes_per_pixel();
     let clip_w = max_x - min_x + 1;
+    let clip_h = max_y - min_y + 1;
+    let row_bytes = clip_w * bpp;
     let stride =
         if scene.fb_w_linestride_bytes > 0 { scene.fb_w_linestride_bytes } else { fb_w * bpp };
     let sof1 = scene.fb_w_sof1;
     let sof2 = scene.fb_w_sof2;
     let interlace = scene.scaler_interlace && sof2 != 0 && sof2 != sof1;
+    let vram_mask = vram.len().saturating_sub(1);
 
     for y in min_y..=max_y {
         let row_addr = if interlace {
@@ -1797,6 +1886,93 @@ fn pack_rgba_to_vram(
         } else {
             sof1.wrapping_add(((y - min_y) * stride) as u32)
         };
+        let src_start = (y * fb_w + min_x) * 4;
+        let src_end = src_start + clip_w * 4;
+        let dst_off = (row_addr as usize) & vram_mask;
+        if src_end <= rgba_1x.len() && dst_off + row_bytes <= vram.len() {
+            let src_row = &rgba_1x[src_start..src_end];
+            let dst_row = &mut vram[dst_off..dst_off + row_bytes];
+            match ctrl.pack_mode {
+                FbWriteFormat::Krgb0555 => {
+                    let k = u16::from(ctrl.k_val & 0x80) << 8;
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                    {
+                        let px = k
+                            | (u16::from(px_in[0] >> 3) << 10)
+                            | (u16::from(px_in[1] >> 3) << 5)
+                            | u16::from(px_in[2] >> 3);
+                        *px_out = px.to_le_bytes();
+                    }
+                }
+                FbWriteFormat::Rgb565 => {
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                    {
+                        let px = (u16::from(px_in[0] >> 3) << 11)
+                            | (u16::from(px_in[1] >> 2) << 5)
+                            | u16::from(px_in[2] >> 3);
+                        *px_out = px.to_le_bytes();
+                    }
+                }
+                FbWriteFormat::Argb4444 => {
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                    {
+                        let px = (u16::from(px_in[3] >> 4) << 12)
+                            | (u16::from(px_in[0] >> 4) << 8)
+                            | (u16::from(px_in[1] >> 4) << 4)
+                            | u16::from(px_in[2] >> 4);
+                        *px_out = px.to_le_bytes();
+                    }
+                }
+                FbWriteFormat::Argb1555 => {
+                    let thresh = ctrl.alpha_threshold;
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                    {
+                        let a1 = if px_in[3] >= thresh { 0x8000u16 } else { 0 };
+                        let px = a1
+                            | (u16::from(px_in[0] >> 3) << 10)
+                            | (u16::from(px_in[1] >> 3) << 5)
+                            | u16::from(px_in[2] >> 3);
+                        *px_out = px.to_le_bytes();
+                    }
+                }
+                FbWriteFormat::Rgb888 => {
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<3>().0)
+                    {
+                        px_out[0] = px_in[2];
+                        px_out[1] = px_in[1];
+                        px_out[2] = px_in[0];
+                    }
+                }
+                FbWriteFormat::Krgb0888 => {
+                    let k = ctrl.k_val;
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0)
+                    {
+                        px_out[0] = px_in[2];
+                        px_out[1] = px_in[1];
+                        px_out[2] = px_in[0];
+                        px_out[3] = k;
+                    }
+                }
+                FbWriteFormat::Argb8888 => {
+                    for (px_in, px_out) in
+                        src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0)
+                    {
+                        px_out[0] = px_in[2];
+                        px_out[1] = px_in[1];
+                        px_out[2] = px_in[0];
+                        px_out[3] = px_in[3];
+                    }
+                }
+            }
+            continue;
+        }
+        // Wrapping fallback when a row straddles the 8 MiB VRAM boundary.
         for x in min_x..=max_x {
             let src = (y * fb_w + x) * 4;
             if src + 4 > rgba_1x.len() {
@@ -1857,6 +2033,15 @@ fn pack_rgba_to_vram(
                 }
             }
         }
-        dirty.mark_dirty_32(row_addr, (clip_w * bpp) as u32);
+    }
+
+    if interlace {
+        let field_rows = clip_h.div_ceil(2);
+        let span = field_rows.saturating_sub(1) * stride + row_bytes;
+        dirty.mark_dirty_32(sof1, span as u32);
+        dirty.mark_dirty_32(sof2, span as u32);
+    } else {
+        let span = clip_h.saturating_sub(1) * stride + row_bytes;
+        dirty.mark_dirty_32(sof1, span as u32);
     }
 }

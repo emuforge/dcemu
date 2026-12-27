@@ -48,7 +48,8 @@ pub struct VulkanPvrBackend {
     scene: PvrScene,
     tex_cache: TextureCache,
     dirty: VramDirtyTracker,
-    last_palette_hash: u64,
+    last_palette_sub_hashes: [u64; 64],
+    palette_hashes_init: bool,
     renderer: VkPvrRenderer,
     /// True after a 3D `STARTRENDER` until overwritten by a direct CPU write into `FB_R_SOF`.
     has_3d_frame: bool,
@@ -76,7 +77,8 @@ impl VulkanPvrBackend {
             scene: PvrScene::new(),
             tex_cache: TextureCache::new(),
             dirty: VramDirtyTracker::new(),
-            last_palette_hash: 0,
+            last_palette_sub_hashes: [0; 64],
+            palette_hashes_init: false,
             renderer,
             has_3d_frame: false,
             has_2d_frame: false,
@@ -117,9 +119,10 @@ impl VulkanPvrBackend {
     }
 
     /// Marks Palette RAM dirty for texture cache invalidation.
-    pub fn notify_palette_write(&mut self) {
-        self.dirty.mark_palette_dirty();
-    }
+    ///
+    /// Per-16-entry sub-palette hashing in [`Self::check_palette_hash`] isolates
+    /// dirty invalidations to only the sub-palettes that actually changed.
+    pub fn notify_palette_write(&mut self) {}
 
     /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
     pub fn list_init(&mut self) {
@@ -135,7 +138,8 @@ impl VulkanPvrBackend {
     pub fn invalidate_caches(&mut self) {
         self.dirty.invalidate_all();
         self.tex_cache.clear();
-        self.last_palette_hash = 0;
+        self.last_palette_sub_hashes.fill(0);
+        self.palette_hashes_init = false;
         self.has_3d_frame = false;
         self.has_2d_frame = false;
     }
@@ -223,8 +227,9 @@ impl VulkanPvrBackend {
     #[cfg(unix)]
     pub fn present_dmabuf(
         &mut self,
-        _released_ids: Vec<u32>,
+        released_ids: Vec<u32>,
     ) -> Result<Option<DmabufFrame>, String> {
+        self.renderer.mark_dmabuf_released(&released_ids);
         if !self.has_3d_frame && !self.has_2d_frame && self.renders == 0 {
             return Ok(None);
         }
@@ -249,8 +254,9 @@ impl VulkanPvrBackend {
     #[cfg(unix)]
     pub fn present_shared(
         &mut self,
-        _released_ids: Vec<u32>,
+        released_ids: Vec<u32>,
     ) -> Result<Option<SharedPresent>, String> {
+        self.renderer.mark_shared_released(&released_ids);
         if !self.has_3d_frame && !self.has_2d_frame && self.renders == 0 {
             return Ok(None);
         }
@@ -270,15 +276,18 @@ impl VulkanPvrBackend {
     }
 
     fn check_palette_hash(&mut self, palette: &[u32; 1024]) {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &entry in palette {
-            h ^= u64::from(entry);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        for (sub, chunk) in palette.as_chunks::<16>().0.iter().enumerate() {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &entry in chunk {
+                h ^= u64::from(entry);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            if !self.palette_hashes_init || h != self.last_palette_sub_hashes[sub] {
+                self.last_palette_sub_hashes[sub] = h;
+                self.dirty.mark_palette_sub_dirty(sub);
+            }
         }
-        if h != self.last_palette_hash {
-            self.last_palette_hash = h;
-            self.dirty.mark_palette_dirty();
-        }
+        self.palette_hashes_init = true;
     }
 }
 
@@ -1036,5 +1045,46 @@ mod tests {
             "expected cyan upscaled tex on Vulkan, got {:?}",
             &frame.rgba[o..o + 4]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_shared_and_dmabuf_rings_never_block_when_all_slots_held_by_host() {
+        let Ok(mut backend) = VulkanPvrBackend::try_new(PvrRenderConfig::default()) else {
+            return;
+        };
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+        let (regs, scene) = make_test_scene(&mut vram, 0x0010_0000);
+        backend.sync_regs(&regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("render");
+
+        if backend.sharing_ids().is_some() {
+            let p1 = backend.present_shared(Vec::new()).expect("s1").expect("slot 1");
+            let p2 = backend.present_shared(Vec::new()).expect("s2").expect("slot 2");
+            let p3 = backend.present_shared(Vec::new()).expect("s3").expect("slot 3");
+            assert_ne!(p1.frame.id, p2.frame.id);
+            assert_ne!(p2.frame.id, p3.frame.id);
+            // All 3 slots are InUseByHost: 4th call MUST return Ok(None) immediately without waiting!
+            assert!(
+                backend.present_shared(Vec::new()).expect("s4").is_none(),
+                "SharedRing must return None when all slots are held by host"
+            );
+        }
+
+        if let Some(d1) = backend.present_dmabuf(Vec::new()).expect("d1") {
+            let d2 = backend.present_dmabuf(Vec::new()).expect("d2").expect("dmabuf 2");
+            let d3 = backend.present_dmabuf(Vec::new()).expect("d3").expect("dmabuf 3");
+            assert_ne!(d1.id, d2.id);
+            assert_ne!(d2.id, d3.id);
+            // All 3 slots held -> must return Ok(None).
+            assert!(backend.present_dmabuf(Vec::new()).expect("d4").is_none());
+            // Releasing d1 allows immediate reuse of d1.id!
+            let d5 = backend
+                .present_dmabuf(vec![d1.id])
+                .expect("d5")
+                .expect("reused released dmabuf slot");
+            assert_eq!(d5.id, d1.id);
+        }
     }
 }

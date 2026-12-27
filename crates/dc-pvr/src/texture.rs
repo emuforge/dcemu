@@ -22,7 +22,7 @@ use crate::yuv::yuv_to_rgb;
 pub const VQ_CODEBOOK_BYTES: u32 = 2048;
 
 /// Maximum cached decoded textures before oldest entries are evicted.
-const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 /// Smallest-first mipmap byte offsets for 16-bit twiddled formats (1x1..1024x1024).
 pub const MIP_OFFSET_16B: [u32; 11] = [
@@ -668,7 +668,11 @@ impl TextureCache {
         let now = self.use_clock;
         let key = TextureCacheKey::new(tcw, tsp, stride_pixels, pal_fmt);
         let is_pal = tcw.pixel_format.is_paletted();
-        let cur_pal_gen = dirty.palette_gen();
+        let cur_pal_gen = if is_pal {
+            dirty.palette_gen_for(tcw.pixel_format == PixelFormat::Pal8, tcw.palette_select)
+        } else {
+            0
+        };
         let extras_mode = extras.texture_mode_bits();
 
         let needs_decode = match self.entries.get(&key) {

@@ -508,7 +508,7 @@ impl Pvr {
         let idx = index & 0x3FF;
         if self.palette[idx] != val {
             self.palette[idx] = val;
-            self.dirty.mark_palette_dirty();
+            self.dirty.mark_palette_entry_dirty(idx);
             self.backend.notify_palette_write();
         }
     }
@@ -2194,6 +2194,11 @@ mod tests {
         pvr.read_display_rgba(&mut frame);
         assert_eq!((frame.width, frame.height), (640, 480));
 
+        // Animated top-down FB_Y_CLIP scissor wipe (0..=100) must keep target dimensions stable at 640x480!
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 100 << 16, &mut irqs);
+        pvr.scene.populate_render_state(&pvr.pvr_regs(), &pvr.vram);
+        assert_eq!(resolve_render_bounds(&pvr.scene, None), (0, 639, 0, 100, 640, 480));
+
         pvr.write_reg(reg_offset::FB_R_CTRL, 0x0080_0005, &mut irqs); // Rgb565 | enable
         pvr.write_reg(reg_offset::FB_R_SIZE, 0x0017_753F, &mut irqs); // 320 words * 2 = 640 x 478
         pvr.read_display_rgba(&mut frame);
@@ -2306,5 +2311,35 @@ mod tests {
         // Only the single valid triangle (v3, v4, v5) should be emitted (with odd parity swap: [v4, v3, v5]).
         assert_eq!(scene.triangle_count(ListType::Opaque), 1);
         assert_eq!(scene.indices, vec![4, 3, 5]);
+    }
+
+    #[test]
+    fn per_sub_palette_dirty_tracking_isolates_unrelated_pal4_textures() {
+        let vram = vec![0u8; VRAM_SIZE];
+        let mut palette = [0xFFFFu32; 1024];
+        let mut dirty = VramDirtyTracker::new();
+        let mut cache = TextureCache::new();
+
+        let tsp = TspWord::from_raw(0); // 8x8
+        let tcw_sub0 = TcwWord::from_raw((5 << 27) | (0x1000 >> 3)); // Pal4 sub-palette 0
+        let tcw_sub5 = TcwWord::from_raw((5 << 27) | (5 << 21) | (0x2000 >> 3)); // Pal4 sub-palette 5
+
+        let _ =
+            cache.get_or_decode(tcw_sub0, tsp, 0, PaletteFormat::Argb1555, &vram, &palette, &dirty);
+        let _ =
+            cache.get_or_decode(tcw_sub5, tsp, 0, PaletteFormat::Argb1555, &vram, &palette, &dirty);
+        assert_eq!(cache.stats(), (0, 2));
+
+        // Mutate an entry in sub-palette 5 only.
+        palette[5 * 16 + 3] = 0xFC00;
+        dirty.mark_palette_entry_dirty(5 * 16 + 3);
+
+        // Sub-palette 0 MUST remain a cache hit; only sub-palette 5 misses!
+        let _ =
+            cache.get_or_decode(tcw_sub0, tsp, 0, PaletteFormat::Argb1555, &vram, &palette, &dirty);
+        assert_eq!(cache.stats(), (1, 2));
+        let _ =
+            cache.get_or_decode(tcw_sub5, tsp, 0, PaletteFormat::Argb1555, &vram, &palette, &dirty);
+        assert_eq!(cache.stats(), (1, 3));
     }
 }

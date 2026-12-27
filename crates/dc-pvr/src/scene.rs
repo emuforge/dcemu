@@ -690,6 +690,9 @@ pub struct PvrScene {
     pub tile_clip: (u32, u32),
     /// Whether `TA_GLOB_TILE_CLIP` was explicitly programmed (non-zero).
     pub tile_clip_programmed: bool,
+    /// Display height in lines from `FB_R_SIZE` (0 if unprogrammed), used to keep
+    /// render-target height stable across animated `FB_Y_CLIP` scissor wipes.
+    pub fb_r_height: u32,
     /// Hardware translucent autosort enable.
     pub autosort: bool,
     /// Punch-through alpha test threshold (`PT_ALPHA_REF`).
@@ -755,6 +758,7 @@ impl PvrScene {
             clip_y: (0, 479),
             tile_clip: (20, 15),
             tile_clip_programmed: false,
+            fb_r_height: 0,
             autosort: true,
             pt_alpha_ref: 0xFF,
             simple_shadow: false,
@@ -827,6 +831,16 @@ impl PvrScene {
         self.clip_y = regs.fb_y_clip();
         self.tile_clip = regs.ta_glob_tile_clip();
         self.tile_clip_programmed = regs.ta_glob_tile_clip_programmed();
+        self.fb_r_height = if regs.get(crate::regs::reg_offset::FB_R_SIZE) != 0 {
+            let (_, h, _) = regs.fb_r_size();
+            if regs.spg_interlace() && h <= 288 && !regs.fb_r_ctrl().line_double {
+                h * 2
+            } else {
+                h
+            }
+        } else {
+            0
+        };
         self.autosort = regs.autosort_enabled();
         self.pt_alpha_ref = regs.pt_alpha_ref();
         let (simple_shadow, shadow_scale) = regs.fpu_shad_scale();
@@ -901,8 +915,26 @@ pub fn resolve_render_bounds(
     let mut max_x = max_x.clamp(min_x, 1023);
     let min_y = min_y.min(1023);
     let max_y = max_y.clamp(min_y, 1023);
-    let fb_w = (max_x + 1).clamp(1, 1024);
-    let fb_h = (max_y + 1).clamp(1, 1024);
+    // Preserve stable viewport dimensions across animated FB_X_CLIP/FB_Y_CLIP scissor
+    // wipes so Vulkan render targets and SharedRing buffers never resize mid-animation.
+    let stride_cap_x = if scene.fb_w_linestride_bytes > 0 {
+        let bpp = scene.fb_w_ctrl.pack_mode.bytes_per_pixel();
+        let sp = (scene.fb_w_linestride_bytes / bpp) as u32;
+        if sp > 0 { sp } else { 1024 }
+    } else {
+        1024
+    };
+    let fb_w = if scene.tile_clip_programmed && tile_w > 0 {
+        tile_w.min(stride_cap_x).max(max_x + 1).clamp(1, 1024)
+    } else {
+        (max_x + 1).clamp(1, 1024)
+    };
+    let fb_h = if scene.tile_clip_programmed && tile_h > 0 {
+        let target_h = if scene.fb_r_height > 0 { scene.fb_r_height } else { tile_h };
+        target_h.max(max_y + 1).min(tile_h).clamp(1, 1024)
+    } else {
+        (max_y + 1).clamp(1, 1024)
+    };
     if let Some(scale) = ws_scale {
         // Full-width clips expand across the entire framebuffer; partial clips scale around center.
         if min_x <= 1 && max_x + 2 >= fb_w {

@@ -267,6 +267,8 @@ pub struct VramDirtyTracker {
     global_gen: u64,
     /// Monotonic palette generation counter bumped on Palette RAM or format writes.
     palette_gen: u64,
+    /// Per-16-entry sub-palette generation counters (64 sub-palettes = 1024 entries).
+    palette_sub_gens: [u64; 64],
 }
 
 impl Default for VramDirtyTracker {
@@ -279,13 +281,19 @@ impl VramDirtyTracker {
     /// Creates a new tracker initialized at generation 1.
     #[must_use]
     pub fn new() -> Self {
-        Self { pages: vec![1; VRAM_PAGE_COUNT], global_gen: 1, palette_gen: 1 }
+        Self {
+            pages: vec![1; VRAM_PAGE_COUNT],
+            global_gen: 1,
+            palette_gen: 1,
+            palette_sub_gens: [1; 64],
+        }
     }
 
     /// Resets all page and palette generations, invalidating all cached textures.
     pub fn invalidate_all(&mut self) {
         self.global_gen = self.global_gen.wrapping_add(1).max(1);
         self.palette_gen = self.palette_gen.wrapping_add(1).max(1);
+        self.palette_sub_gens.fill(self.palette_gen);
         self.pages.fill(self.global_gen);
     }
 
@@ -326,9 +334,40 @@ impl VramDirtyTracker {
         self.mark_dirty_32(high_bank_off, half_len);
     }
 
-    /// Bumps the palette generation counter (called on Palette RAM or `PAL_RAM_CTRL` writes).
+    /// Bumps all palette generation counters (called on `PAL_RAM_CTRL` format changes
+    /// or bulk palette invalidations).
     pub fn mark_palette_dirty(&mut self) {
         self.palette_gen = self.palette_gen.wrapping_add(1).max(1);
+        self.palette_sub_gens.fill(self.palette_gen);
+    }
+
+    /// Bumps only the 16-entry sub-palette containing `index` (`0..1024`).
+    #[inline]
+    pub fn mark_palette_entry_dirty(&mut self, index: usize) {
+        self.mark_palette_sub_dirty((index & 0x3FF) >> 4);
+    }
+
+    /// Bumps only the specified 16-entry sub-palette (`0..64`).
+    #[inline]
+    pub fn mark_palette_sub_dirty(&mut self, sub_palette: usize) {
+        self.palette_gen = self.palette_gen.wrapping_add(1).max(1);
+        self.palette_sub_gens[sub_palette & 0x3F] = self.palette_gen;
+    }
+
+    /// Returns the palette generation affecting a `Pal4` (16-entry) or `Pal8`
+    /// (256-entry) texture with the given `palette_select` (`TCW[26:21]`).
+    #[inline]
+    #[must_use]
+    pub fn palette_gen_for(&self, is_pal8: bool, palette_select: u8) -> u64 {
+        if !is_pal8 {
+            return self.palette_sub_gens[(palette_select as usize) & 0x3F];
+        }
+        let bank_start = (((palette_select as usize) >> 4) & 3) * 16;
+        let mut max_g = 0u64;
+        for &g in &self.palette_sub_gens[bank_start..bank_start + 16] {
+            max_g = max_g.max(g);
+        }
+        max_g
     }
 
     /// Returns the current global VRAM write generation.

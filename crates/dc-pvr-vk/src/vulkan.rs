@@ -1462,7 +1462,7 @@ impl VkContext {
                 .queue_submit(self.queue, &[submit], self.fence)
                 .map_err(|e| format!("vkQueueSubmit failed: {e}"))?;
             self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .wait_for_fences(&[self.fence], true, 10_000_000_000)
                 .map_err(|e| format!("vkWaitForFences failed: {e}"))?;
         }
         Ok(())
@@ -1493,8 +1493,9 @@ impl VkContext {
             self.device
                 .queue_submit(self.queue, &[submit], self.fence)
                 .map_err(|e| format!("vkQueueSubmit(shared) failed: {e}"))?;
+            // Bounded 2s fence timeout so a stalled host release semaphore can never wedge a process.
             self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("vkWaitForFences(shared) failed: {e}"))?;
         }
         Ok(())
@@ -1566,15 +1567,34 @@ impl VkContext {
     }
 
     pub(crate) fn cmd_upload_image_2d(&self, staging: &Buffer, dst: &mut Image2D) {
+        self.cmd_upload_image_2d_offset(staging, 0, dst);
+    }
+
+    pub(crate) fn cmd_upload_image_2d_offset(
+        &self,
+        staging: &Buffer,
+        src_offset: u64,
+        dst: &mut Image2D,
+    ) {
+        let (src_stage, src_access) = match dst.layout {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ)
+            }
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+            }
+            _ => (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+        };
         self.cmd_transition_image(
             dst,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            src_stage,
             vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::empty(),
+            src_access,
             vk::AccessFlags::TRANSFER_WRITE,
         );
         let region = vk::BufferImageCopy::default()
+            .buffer_offset(src_offset)
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
@@ -1582,7 +1602,7 @@ impl VkContext {
                 layer_count: 1,
             })
             .image_extent(vk::Extent3D { width: dst.width, height: dst.height, depth: 1 });
-        // SAFETY: `staging` is large enough for `dst.width * dst.height * 4` bytes.
+        // SAFETY: `staging` is large enough for `src_offset + dst.width * dst.height * 4` bytes.
         unsafe {
             self.device.cmd_copy_buffer_to_image(
                 self.cmd,

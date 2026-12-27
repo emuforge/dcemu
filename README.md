@@ -1,4 +1,6 @@
-# dcemu
+<p align="center">
+  <img src="assets/logo/dcemu-text.svg" alt="dcemu" width="420">
+</p>
 
 A Sega Dreamcast emulator in Rust, part of [emuforge](https://emuforge.org).
 

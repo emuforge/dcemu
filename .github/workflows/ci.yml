@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9].*', 'v[0-9].*']
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  # Names each build, makes its Linux (x86_64 and arm64, glibc and musl), Android (arm64),
+  # macOS (arm64, with MoltenVK), and Windows (x86_64) packages (plus dual-export libretro +
+  # forge-c core libraries and dcemu-lab on Linux; Wasm is skipped while apps/dcemu-wasm is
+  # absent), and publishes a pre-release for each commit to main or a stable release (with clean
+  # filenames) for each version tag.
+  release:
+    needs: emulator
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+    with:
+      linux_arm64: true
+      linux_musl: true
+      macos: true
+      macos_archs: arm64
+      macos_moltenvk: true
+      windows: true
+    # emuforge's key for the Android app, used for pushes to main and version tags.
+    secrets: inherit

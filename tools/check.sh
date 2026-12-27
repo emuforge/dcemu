@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Runs every check that CI runs, and stops at the first that fails.
-# With names, runs only those parts: tools/check.sh format clippy.
+# Runs every check that CI runs, and stops at the first that fails. Run it
+# before every push. Needs cargo-deny and forge-docs (docs/development.md).
+#
+# With names, it runs only those parts: tools/check.sh format clippy. CI runs each
+# part by its name, so every part is here, and in no workflow.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { echo "check: $*" >&2; "$@"; }
 format() { step cargo fmt --all --check; }
-clippy() { step cargo clippy --workspace --all-targets -- -D warnings; }
-tests() { step cargo test --workspace; }
+clippy() { step cargo clippy --workspace --all-targets --locked -- -D warnings; }
+tests() {
+  step cargo test --workspace --locked
+}
 licenses() { step cargo deny check; }
 markdown() { step forge-docs check .; }
 

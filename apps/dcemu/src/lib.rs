@@ -12,10 +12,19 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Cap on wall-clock pace catch-up debt (one quarter of a frame).
+const MAX_PACE_DEBT_DIVISOR: u32 = 4;
+/// Minimum queued stereo-frame watermark for `SoundFeed` audio-clock pacing
+/// (~45 ms at 44.1 kHz, absorbing single-frame GPU/CPU spikes without underrun).
+const AUDIO_PACE_MIN_TARGET: usize = 2000;
+/// If the audio device has not drained for this long while queued >= target,
+/// fall back to wall-clock pacing so a stalled sink never blocks emulation.
+const AUDIO_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(250);
 
 use dc_bus::clock::AUDIO_HZ;
 use dc_bus::config::{
@@ -594,6 +603,8 @@ struct GateState {
     running: bool,
     quit: bool,
     paused_ack: bool,
+    pending_cmd: Option<MachineCommand>,
+    cmd_running: bool,
 }
 
 struct FrameInbox {
@@ -618,12 +629,13 @@ type MachineCommand = Box<dyn FnOnce(&mut Machine) + Send>;
 struct SharedState {
     gate: Mutex<GateState>,
     cvar: Condvar,
+    cmd_done: Condvar,
     input: Mutex<[ControllerInput; PLAYERS]>,
     rumble: Mutex<[RumbleState; PLAYERS]>,
     frame: Mutex<FrameInbox>,
     sound_feed: Mutex<Option<SoundFeed>>,
-    machine_cmd: Mutex<Option<MachineCommand>>,
-    cmd_done: Condvar,
+    sound_feed_dirty: AtomicBool,
+    audio_drained_at: AtomicU64,
     dmabuf_enabled: AtomicBool,
     sharing_enabled: AtomicBool,
     waker: Waker,
@@ -682,8 +694,15 @@ impl DcConsole {
         let vmu_b_copy = machine.maple.vmu_flash(MaplePort::B).map(|s| s.to_vec());
 
         let shared = Arc::new(SharedState {
-            gate: Mutex::new(GateState { running: true, quit: false, paused_ack: false }),
+            gate: Mutex::new(GateState {
+                running: true,
+                quit: false,
+                paused_ack: false,
+                pending_cmd: None,
+                cmd_running: false,
+            }),
             cvar: Condvar::new(),
+            cmd_done: Condvar::new(),
             input: Mutex::new([ControllerInput::default(); PLAYERS]),
             rumble: Mutex::new([RumbleState::default(); PLAYERS]),
             frame: Mutex::new(FrameInbox {
@@ -703,8 +722,8 @@ impl DcConsole {
                 dmabuf_released_ids: Vec::new(),
             }),
             sound_feed: Mutex::new(None),
-            machine_cmd: Mutex::new(None),
-            cmd_done: Condvar::new(),
+            sound_feed_dirty: AtomicBool::new(false),
+            audio_drained_at: AtomicU64::new(0),
             dmabuf_enabled: AtomicBool::new(false),
             sharing_enabled: AtomicBool::new(false),
             waker: start.waker().clone(),
@@ -751,11 +770,17 @@ impl DcConsole {
             *out_clone.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
         });
         {
-            let mut slot = self.shared.machine_cmd.lock().unwrap_or_else(PoisonError::into_inner);
-            *slot = Some(boxed);
-            self.shared.cvar.notify_all();
-            while slot.is_some() {
-                slot = self.shared.cmd_done.wait(slot).unwrap_or_else(PoisonError::into_inner);
+            let mut gate = self.shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            while (gate.pending_cmd.is_some() || gate.cmd_running) && !gate.quit {
+                gate = self.shared.cmd_done.wait(gate).unwrap_or_else(PoisonError::into_inner);
+            }
+            if !gate.quit {
+                gate.pending_cmd = Some(boxed);
+                gate.cmd_running = true;
+                self.shared.cvar.notify_all();
+                while gate.cmd_running && !gate.quit {
+                    gate = self.shared.cmd_done.wait(gate).unwrap_or_else(PoisonError::into_inner);
+                }
             }
         }
         let mut guard = out.lock().unwrap_or_else(PoisonError::into_inner);
@@ -770,6 +795,7 @@ impl Drop for DcConsole {
             gate.quit = true;
             gate.running = false;
             self.shared.cvar.notify_all();
+            self.shared.cmd_done.notify_all();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -777,44 +803,164 @@ impl Drop for DcConsole {
     }
 }
 
+/// Computes the target queued stereo-frame watermark for `SoundFeed` audio-clock pacing.
+fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let desired =
+        period.saturating_add(samples_per_frame.saturating_mul(2)).max(AUDIO_PACE_MIN_TARGET);
+    let ceiling = capacity.saturating_sub(samples_per_frame).max(period).min(capacity);
+    desired.min(ceiling)
+}
+
+/// Smooth audio-clock frame scheduler matching `ps2emu`'s `FrameClock`: keeps
+/// frames evenly spaced on wall time while gently nudging frame length within
+/// `+/-0.5%` to track the live sound device's drain clock without underruns.
+struct FrameClock {
+    next: Instant,
+    over: f64,
+    filling: bool,
+    show_after: Duration,
+}
+
+impl FrameClock {
+    const MOST: f64 = 0.005;
+    const SMOOTH: f64 = 0.05;
+
+    const fn new(now: Instant) -> Self {
+        Self { next: now, over: 0.0, filling: true, show_after: Duration::ZERO }
+    }
+
+    fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
+        if self.filling {
+            return work;
+        }
+        self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
+        self.show_after
+    }
+
+    fn after_frame(
+        &mut self,
+        now: Instant,
+        frame: Duration,
+        queued: usize,
+        since_drain: Duration,
+        [period, target, samples_per_frame]: [usize; 3],
+    ) -> Instant {
+        let a_second = samples_per_frame as f64 / frame.as_secs_f64();
+        let played = (since_drain.as_secs_f64() * a_second).min(period as f64);
+        let over = queued as f64 - played + period as f64 / 2.0 - target as f64;
+        self.filling =
+            if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 1.25) };
+        if self.filling {
+            self.over = 0.0;
+            self.next = now;
+            return now;
+        }
+        self.over += (over - self.over) * Self::SMOOTH;
+        let change = (self.over / target.max(1) as f64 * 0.05).clamp(-Self::MOST, Self::MOST);
+        self.next += frame.mul_f64(1.0 + change);
+        if now.saturating_duration_since(self.next) > frame {
+            self.next = now;
+        }
+        self.next
+    }
+}
+
+/// Wall-clock deadline advance used when no live audio sink is draining.
+fn advance_frame_deadline(
+    next_deadline: &mut Instant,
+    now: Instant,
+    frame_duration: Duration,
+) -> Option<Duration> {
+    *next_deadline += frame_duration;
+    if let Some(remaining) = next_deadline.checked_duration_since(now) {
+        Some(remaining)
+    } else {
+        if now.saturating_duration_since(*next_deadline) > frame_duration / MAX_PACE_DEBT_DIVISOR {
+            *next_deadline = now;
+        }
+        None
+    }
+}
+
+/// Sleeps until `at`, waking immediately on pause, host command, or quit.
+fn wait_until(shared: &SharedState, at: Instant) {
+    let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    while let Some(remaining) = at.checked_duration_since(Instant::now()) {
+        if !gate.running || gate.quit || gate.pending_cmd.is_some() {
+            return;
+        }
+        gate = shared.cvar.wait_timeout(gate, remaining).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
 fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
     let mut frame_buf = PvrFrame::default();
     let mut audio_buf = Vec::with_capacity(2048);
+    let mut cached_feed: Option<SoundFeed> = None;
+    let started = Instant::now();
     let mut next_deadline = Instant::now();
+    let mut clock = FrameClock::new(next_deadline);
 
     loop {
-        // Handle synchronous host commands (save/load/reset/memory/settings).
-        {
-            let mut cmd_slot = shared.machine_cmd.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cmd) = cmd_slot.take() {
+        // Wait for running state and service synchronous host commands under the single `gate` mutex
+        // so `with_machine` can never lose a wakeup between checking `pending_cmd` and `cvar.wait`.
+        let mut waited = false;
+        loop {
+            let cmd = {
+                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(cmd) = gate.pending_cmd.take() {
+                        break Some(cmd);
+                    }
+                    if gate.quit {
+                        if gate.cmd_running {
+                            gate.cmd_running = false;
+                            shared.cmd_done.notify_all();
+                        }
+                        return;
+                    }
+                    if !gate.running {
+                        gate.paused_ack = true;
+                        waited = true;
+                        gate = shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+                    gate.paused_ack = false;
+                    break None;
+                }
+            };
+            if let Some(cmd) = cmd {
                 cmd(&mut machine);
+                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                gate.cmd_running = false;
                 shared.cmd_done.notify_all();
-            }
-        }
-
-        let running = {
-            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            if gate.quit {
+            } else {
                 break;
             }
-            if !gate.running {
-                gate.paused_ack = true;
-                let has_cmd =
-                    shared.machine_cmd.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-                if has_cmd {
-                    continue;
-                }
-                gate = shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
-                next_deadline = Instant::now();
-                if gate.quit {
-                    break;
-                }
+        }
+        if waited {
+            next_deadline = Instant::now();
+            let at = started.elapsed().as_micros() as u64;
+            shared.audio_drained_at.store(at, Ordering::Release);
+            clock = FrameClock::new(next_deadline);
+        }
+        let frame_began = Instant::now();
+
+        // Refresh cached SoundFeed and wire `on_drained` wakeup tracking.
+        if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
+            cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(ref feed) = cached_feed {
+                let shared_cb = Arc::clone(&shared);
+                let drained_at = move || {
+                    let at = started.elapsed().as_micros() as u64;
+                    shared_cb.audio_drained_at.store(at, Ordering::Release);
+                };
+                drained_at();
+                feed.on_drained(Arc::new(drained_at));
             }
-            gate.paused_ack = !gate.running;
-            gate.running
-        };
-        if !running {
-            continue;
         }
 
         // Apply latest controller inputs.
@@ -838,12 +984,13 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             r[3] = machine.rumble(MaplePort::D);
         }
 
-        // Push audio to SoundFeed when connected.
+        // Drain audio immediately after `run_frame()` and BEFORE Vulkan display/present
+        // so GPU fence waits never jitter audio delivery.
         audio_buf.clear();
         machine.drain_audio(&mut audio_buf);
+        let pushed_stereo_frames = audio_buf.len() / 2;
         if !audio_buf.is_empty()
-            && let Some(feed) =
-                shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+            && let Some(ref feed) = cached_feed
         {
             feed.push(&audio_buf);
         }
@@ -866,10 +1013,23 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                     if !vk.has_3d_frame() {
                         let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
                     }
-                    if let Ok(Some(dmabuf)) = vk.present_dmabuf(released) {
-                        let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                        f.pending_dmabuf.push(dmabuf);
-                        used_shared = true;
+                    match vk.present_dmabuf(released) {
+                        Ok(opt) => {
+                            // `Ok(None)` means all ring slots are still held by the host;
+                            // skip presenting this frame without flipping to CPU pixels.
+                            used_shared = true;
+                            if let Some(dmabuf) = opt {
+                                let mut f =
+                                    shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                                f.pending_dmabuf.push(dmabuf);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "DMA-BUF zero-copy unavailable ({e}), falling back to memory"
+                            );
+                            shared.dmabuf_enabled.store(false, Ordering::Release);
+                        }
                     }
                 }
             } else if shared.sharing_enabled.load(Ordering::Acquire) {
@@ -883,11 +1043,26 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                     if !vk.has_3d_frame() {
                         let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
                     }
-                    if let Ok(Some(present)) = vk.present_shared(released) {
-                        let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                        f.new_buffers.extend(present.new_buffers);
-                        f.pending_shared.push(present.frame);
-                        used_shared = true;
+                    match vk.present_shared(released) {
+                        Ok(opt) => {
+                            used_shared = true;
+                            if let Some(present) = opt {
+                                let mut f =
+                                    shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                                if !present.new_buffers.is_empty() {
+                                    f.new_buffers = present.new_buffers;
+                                    f.pending_shared.clear();
+                                    f.released_ids.clear();
+                                }
+                                f.pending_shared.push(present.frame);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Vulkan shared memory unavailable ({e}), falling back to memory"
+                            );
+                            shared.sharing_enabled.store(false, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -901,16 +1076,50 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             std::mem::swap(&mut f.rgba, &mut frame_buf.rgba);
             f.ready = true;
         }
+
+        let frame_rate = machine.frame_rate().max(1.0);
+        let frame_dur = Duration::from_secs_f64(1.0 / frame_rate);
+        let samples_per_frame = (f64::from(AUDIO_HZ) / frame_rate).round().max(1.0) as usize;
+
+        if cached_feed.is_some() {
+            let show = frame_began + clock.show_after(frame_began.elapsed(), frame_dur);
+            wait_until(&shared, show);
+        }
         shared.waker.wake();
 
-        // Wall-clock pacing fallback (audio pacing integrates via SoundFeed::on_drained).
-        let frame_dur = Duration::from_secs_f64(1.0 / machine.frame_rate());
-        next_deadline += frame_dur;
-        let now = Instant::now();
-        if next_deadline > now {
-            thread::sleep(next_deadline - now);
-        } else if now - next_deadline > frame_dur * 2 {
-            next_deadline = now;
+        // Pace against the live sound device's drain clock when connected; fall back
+        // to interruptible wall-clock pacing when silent/headless/stalled.
+        let audio_paced = if let Some(ref feed) = cached_feed
+            && pushed_stereo_frames > 0
+            && feed.capacity() > 0
+        {
+            let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
+            let now = Instant::now();
+            let drained_at = shared.audio_drained_at.load(Ordering::Acquire);
+            let since_drain =
+                now.saturating_duration_since(started + Duration::from_micros(drained_at));
+            if feed.queued() >= target && since_drain >= AUDIO_DRAIN_STALE_TIMEOUT {
+                false
+            } else {
+                let sizes = [feed.period(), target, samples_per_frame];
+                let start = clock.after_frame(now, frame_dur, feed.queued(), since_drain, sizes);
+                wait_until(&shared, start);
+                next_deadline = Instant::now();
+                true
+            }
+        } else {
+            false
+        };
+
+        if !audio_paced {
+            let now = Instant::now();
+            if advance_frame_deadline(&mut next_deadline, now, frame_dur).is_some() {
+                wait_until(&shared, next_deadline);
+                let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if !gate.running || gate.quit || gate.pending_cmd.is_some() {
+                    next_deadline = Instant::now();
+                }
+            }
         }
     }
 }
@@ -978,6 +1187,7 @@ impl Console for DcConsole {
 
     fn sound_feed(&mut self, feed: SoundFeed) {
         *self.shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner) = Some(feed);
+        self.shared.sound_feed_dirty.store(true, Ordering::Release);
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
@@ -1138,6 +1348,11 @@ impl Console for DcConsole {
         }
 
         if let Some((w, h)) = shown_cpu {
+            #[cfg(unix)]
+            if let Some(old_id) = self.held_shared_id.take() {
+                let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                f.released_ids.push(old_id);
+            }
             let needed = (w * h * 4) as usize;
             if w > 0 && h > 0 && self.present_rgba.len() >= needed {
                 let dst = screen.pixels(w, h);
@@ -1334,5 +1549,71 @@ mod tests {
             assert_eq!(s.default, 0, "extra setting {} must default to Off", s.name);
         }
         assert_eq!(BUTTONS.len(), 11);
+    }
+
+    #[test]
+    fn audio_pace_target_and_frame_clock_behavior() {
+        // Small 256-frame period still preserves AUDIO_PACE_MIN_TARGET headroom within ring capacity.
+        let target = audio_pace_target(256, 8192, 736);
+        assert!(target >= AUDIO_PACE_MIN_TARGET);
+        assert!(target <= 8192 - 736);
+        // Zero-capacity ring returns 0 safely.
+        assert_eq!(audio_pace_target(256, 0, 736), 0);
+
+        let t0 = Instant::now();
+        let frame = Duration::from_secs_f64(1.0 / 59.94);
+        let mut clock = FrameClock::new(t0);
+        // Under-filled ring stays in filling mode (zero sleep).
+        let next_low = clock.after_frame(t0, frame, 500, Duration::ZERO, [512, 2000, 736]);
+        assert_eq!(next_low, t0);
+        // Target-filled ring advances smoothly by ~1 frame duration.
+        let next_ok = clock.after_frame(t0, frame, 2200, Duration::ZERO, [512, 2000, 736]);
+        let delta = next_ok.saturating_duration_since(t0);
+        assert!(delta >= frame.mul_f64(0.99) && delta <= frame.mul_f64(1.01));
+    }
+
+    #[test]
+    fn console_save_and_drop_complete_promptly_while_running_and_paused() {
+        let mut settings = vec![0i32; SETTINGS.len()];
+        settings[SETTING_GPU] = 2; // Software backend (no Vulkan needed for worker sync test)
+        settings[SETTING_CPU] = 2; // Interpreter
+        let start = Start::for_tests(&settings);
+        // Tiny SH-4 tight loop: BRA -2; NOP
+        let mut console = load_bytes(&[0xFE, 0xAF, 0x09, 0x00], &start).expect("load_bytes");
+
+        // 1. Save state while running (must wake worker out of wait_until immediately).
+        let t0 = Instant::now();
+        let state_running = console.save().expect("save while running");
+        assert!(!state_running.is_empty());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "save while running took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Pause, then save repeatedly and reload while paused (regression for #98 lost-wakeup deadlock).
+        console.run(false);
+        thread::sleep(Duration::from_millis(20));
+        let t1 = Instant::now();
+        let mut last_paused = Vec::new();
+        for _ in 0..5 {
+            last_paused = console.save().expect("save while paused");
+            assert!(!last_paused.is_empty());
+        }
+        console.load_state(&last_paused).expect("load while paused");
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "save/load while paused took too long: {:?}",
+            t1.elapsed()
+        );
+
+        // 3. Drop while paused must join worker promptly.
+        let t2 = Instant::now();
+        drop(console);
+        assert!(
+            t2.elapsed() < Duration::from_secs(2),
+            "drop while paused took too long: {:?}",
+            t2.elapsed()
+        );
     }
 }

@@ -36,6 +36,7 @@ usage:
                      [--texupscale off|2x|4x]
                      [--hdpacks DIR] [--dump-textures DIR]
                      [--screenshot-at F] [--screenshot-dir DIR]
+                     [--dump-wav PATH] [--trace-audio]
                      [--trace-syscalls] [--firmware PATH]
   dcemu-dev reload GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
 ";
@@ -77,6 +78,8 @@ struct RunOpts {
     dump_textures_dir: Option<PathBuf>,
     screenshot_at: Vec<u64>,
     screenshot_dir: Option<PathBuf>,
+    dump_wav: Option<PathBuf>,
+    trace_audio: bool,
     taps: Vec<(u16, u64)>,
     trace_syscalls: bool,
     firmware_path: Option<PathBuf>,
@@ -97,6 +100,8 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         dump_textures_dir: None,
         screenshot_at: Vec::new(),
         screenshot_dir: None,
+        dump_wav: None,
+        trace_audio: false,
         taps: Vec::new(),
         trace_syscalls: false,
         firmware_path: None,
@@ -241,6 +246,15 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
                 opts.trace_syscalls = true;
                 i += 1;
             }
+            "--dump-wav" => {
+                let val = rest.get(i + 1).ok_or("--dump-wav requires a path")?;
+                opts.dump_wav = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--trace-audio" => {
+                opts.trace_audio = true;
+                i += 1;
+            }
             "--firmware" => {
                 let val = rest.get(i + 1).ok_or("--firmware requires a path")?;
                 opts.firmware_path = Some(PathBuf::from(val));
@@ -350,6 +364,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
     let mut frame = PvrFrame::default();
+    let mut wav_pcm: Vec<i16> = Vec::new();
+    let mut frame_pcm: Vec<i16> = Vec::with_capacity(2048);
     let start_t = std::time::Instant::now();
 
     for f in 1..=opts.frames {
@@ -363,6 +379,63 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             machine.set_controller(MaplePort::A, ControllerInput { buttons, ..Default::default() });
         }
         machine.run_frame();
+        frame_pcm.clear();
+        machine.drain_audio(&mut frame_pcm);
+        if opts.dump_wav.is_some() {
+            wav_pcm.extend_from_slice(&frame_pcm);
+        }
+        if opts.trace_audio && f % 30 == 0 {
+            let peak = frame_pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
+            let pairs = frame_pcm.as_chunks::<2>().0;
+            let max_jump = pairs
+                .iter()
+                .zip(pairs.iter().skip(1))
+                .map(|(a, b)| {
+                    (i32::from(b[0]) - i32::from(a[0]))
+                        .abs()
+                        .max((i32::from(b[1]) - i32::from(a[1])).abs())
+                })
+                .max()
+                .unwrap_or(0);
+            let active: Vec<String> = machine
+                .aica
+                .channels()
+                .iter()
+                .enumerate()
+                .filter(|(_, ch)| ch.active)
+                .map(|(i, ch)| {
+                    format!(
+                        "ch{i}(pcms={} lp={} sa=0x{:X} pos={}/{} tl=0x{:02X} eg=0x{:03X} sdl={} pan=0x{:02X} oct={} fns={})",
+                        ch.pcms,
+                        u8::from(ch.lpctl),
+                        ch.sa,
+                        ch.sample_pos,
+                        ch.lea,
+                        ch.tl,
+                        ch.eg_level >> 16,
+                        ch.disdl,
+                        ch.dipan,
+                        ch.oct,
+                        ch.fns,
+                    )
+                })
+                .collect();
+            eprintln!(
+                "audio f={f:4} arm_rst={} arm_pc=0x{:06X} cdda={} pk={peak:5} jump={max_jump:5} n={} active={}",
+                u8::from(machine.aica.arm_reset),
+                machine.aica.arm7.gprs[15],
+                u8::from(machine.gdrom.is_cdda_playing()),
+                frame_pcm.len(),
+                if active.is_empty() { "(none)".to_owned() } else { active.join(" ") }
+            );
+        }
+        if opts.trace_audio && f == opts.frames {
+            let non_zero_ram = machine.aica.wave_ram.iter().filter(|&&b| b != 0).count();
+            eprintln!(
+                "aica summary: wave_ram_non_zero={non_zero_ram}/{}",
+                machine.aica.wave_ram.len()
+            );
+        }
         if opts.screenshot_at.contains(&f)
             && let Some(dir) = opts.screenshot_dir.as_ref()
         {
@@ -370,6 +443,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             let out_path = dir.join(format!("{stem}_f{f:04}.png"));
             write_png_rgba(&out_path, frame.width, frame.height, &frame.rgba)?;
         }
+    }
+    if let Some(wav_path) = opts.dump_wav.as_deref() {
+        write_wav_stereo_i16(wav_path, 44_100, &wav_pcm)?;
     }
 
     machine.capture_frame(&mut frame);
@@ -574,4 +650,26 @@ fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+fn write_wav_stereo_i16(path: &Path, sample_rate: u32, pcm: &[i16]) -> Result<(), String> {
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in pcm {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }

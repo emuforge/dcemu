@@ -12,8 +12,9 @@ use dc_bus::config::{PvrRenderConfig, TextureFilter};
 use dc_bus::traits::PvrFrame;
 use dc_pvr::{
     CullingMode, DepthMode, FbWriteCtrl, FbWriteFormat, FilterMode, ModifierVolumeMode,
-    PolygonParams, PvrScene, SceneDrawGroup, TcwWord, TextureCache, TextureCacheKey, TspWord,
-    VramDirtyTracker, vram_write_u8_32, vram_write_u16_32, vram_write_u32_32,
+    PolygonParams, PvrScene, RenderExtras, SceneDrawGroup, TcwWord, TextureCache, TextureCacheKey,
+    TspWord, VramDirtyTracker, apply_widescreen_x, vram_write_u8_32, vram_write_u16_32,
+    vram_write_u32_32,
 };
 
 use crate::shaders;
@@ -556,6 +557,7 @@ impl VkPvrRenderer {
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
         dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
     ) -> Result<vk::DescriptorSet, String> {
         let key = TextureCacheKey::new(tcw, tsp, scene.text_stride_pixels, scene.palette_format);
         let bilinear = match config.texture_filter {
@@ -566,7 +568,7 @@ impl VkPvrRenderer {
         let sampler_key = (bilinear, config.anisotropy.max(1));
         let sampler = self.get_sampler(sampler_key.0, sampler_key.1)?;
 
-        let decoded = tex_cache.get_or_decode(
+        let decoded = tex_cache.get_or_decode_with_extras(
             tcw,
             tsp,
             scene.text_stride_pixels,
@@ -574,6 +576,7 @@ impl VkPvrRenderer {
             vram,
             palette,
             dirty,
+            extras,
         );
         let hash = decoded.content_hash;
         let w = decoded.width;
@@ -650,10 +653,12 @@ impl VkPvrRenderer {
         Ok(desc_set)
     }
 
-    /// Renders a complete [`PvrScene`] on the Vulkan GPU, writes 1x pixels back
-    /// to 32-bit VRAM at `FB_W_SOF1`, and leaves the high-res output ready for
-    /// `read_frame_rgba`, `present_shared`, or `present_dmabuf`.
-    pub(crate) fn render_scene(
+    /// Renders a complete [`PvrScene`] on the Vulkan GPU with optional zero-cost
+    /// extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`), writes 1x
+    /// pixels back to 32-bit VRAM at `FB_W_SOF1`, and leaves the high-res output
+    /// ready for `read_frame_rgba`, `present_shared`, or `present_dmabuf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_scene_with_extras(
         &mut self,
         scene: &PvrScene,
         config: PvrRenderConfig,
@@ -661,8 +666,10 @@ impl VkPvrRenderer {
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
         dirty: &mut VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
     ) -> Result<(), String> {
-        let (min_x, max_x, min_y, max_y, base_w, base_h) = resolve_clip_bounds(scene);
+        let ws_scale = extras.widescreen_scale();
+        let (min_x, max_x, min_y, max_y, base_w, base_h) = resolve_clip_bounds(scene, ws_scale);
         let scale = u32::from(config.render_scale.clamp(1, 8));
         let scaled_w = (base_w * scale).min(4096);
         let scaled_h = (base_h * scale).min(4096);
@@ -673,11 +680,41 @@ impl VkPvrRenderer {
         // Upload 128-entry Fog Table UBO.
         self.fog_ubo.copy_from_slice(&scene.fog_table);
 
+        // Identify sprite vertices only when widescreen is active (zero cost when disabled).
+        let sprite_verts = if ws_scale.is_some() {
+            let mut flags = vec![false; scene.vertices.len()];
+            for g in scene
+                .opaque
+                .iter()
+                .chain(scene.punch_through.iter())
+                .chain(scene.translucent.iter())
+            {
+                if g.params.is_sprite {
+                    let s = g.index_start as usize;
+                    let e = (s + g.index_count as usize).min(scene.indices.len());
+                    for &vi in &scene.indices[s..e] {
+                        if let Some(slot) = flags.get_mut(vi as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            Some(flags)
+        } else {
+            None
+        };
+
         // Build GPU vertex & index arrays (including optional textured/gradient background quad).
+        let vp_w = base_w as f32;
         let mut gpu_verts: Vec<GpuVertex> = Vec::with_capacity(scene.vertices.len() + 4);
-        for v in &scene.vertices {
+        for (vi, v) in scene.vertices.iter().enumerate() {
+            let x = if let Some(ref sp) = sprite_verts {
+                apply_widescreen_x(v.x, v.inv_w, vp_w, sp[vi], ws_scale)
+            } else {
+                v.x
+            };
             gpu_verts.push(GpuVertex {
-                pos_z: [v.x, v.y, v.inv_w, 0.0],
+                pos_z: [x, v.y, v.inv_w, 0.0],
                 uv: [v.u, v.v, v.u1, v.v1],
                 base0: v.base_color,
                 off0: v.offset_color,
@@ -800,7 +837,17 @@ impl VkPvrRenderer {
 
         let mut mod_verts: Vec<[f32; 3]> = Vec::with_capacity(scene.opaque_mod_triangles.len() * 3);
         for t in &scene.opaque_mod_triangles {
-            mod_verts.extend_from_slice(&t.verts);
+            if ws_scale.is_some() {
+                for v in t.verts {
+                    mod_verts.push([
+                        apply_widescreen_x(v[0], v[2], vp_w, false, ws_scale),
+                        v[1],
+                        v[2],
+                    ]);
+                }
+            } else {
+                mod_verts.extend_from_slice(&t.verts);
+            }
         }
         if !mod_verts.is_empty() {
             Self::ensure_host_buffer(
@@ -823,6 +870,7 @@ impl VkPvrRenderer {
                 palette,
                 tex_cache,
                 dirty,
+                extras,
             )?
         } else {
             self.dummy_desc_set
@@ -841,6 +889,7 @@ impl VkPvrRenderer {
                     palette,
                     tex_cache,
                     dirty,
+                    extras,
                 )?
             } else {
                 self.dummy_desc_set
@@ -855,6 +904,7 @@ impl VkPvrRenderer {
                     palette,
                     tex_cache,
                     dirty,
+                    extras,
                 )?
             } else {
                 self.dummy_desc_set
@@ -875,6 +925,7 @@ impl VkPvrRenderer {
                     palette,
                     tex_cache,
                     dirty,
+                    extras,
                 )?
             } else {
                 self.dummy_desc_set
@@ -894,6 +945,7 @@ impl VkPvrRenderer {
                     palette,
                     tex_cache,
                     dirty,
+                    extras,
                 )?
             } else {
                 self.dummy_desc_set
@@ -1611,7 +1663,7 @@ fn create_depth_target(vk: &VkContext, width: u32, height: u32) -> Result<Image2
     )
 }
 
-fn resolve_clip_bounds(scene: &PvrScene) -> (u32, u32, u32, u32, u32, u32) {
+fn resolve_clip_bounds(scene: &PvrScene, ws_scale: Option<f32>) -> (u32, u32, u32, u32, u32, u32) {
     let (mut min_x, mut max_x) = scene.clip_x;
     let (mut min_y, mut max_y) = scene.clip_y;
     if min_x == 0 && max_x == 0 {
@@ -1626,12 +1678,24 @@ fn resolve_clip_bounds(scene: &PvrScene) -> (u32, u32, u32, u32, u32, u32) {
     if max_y < min_y {
         std::mem::swap(&mut min_y, &mut max_y);
     }
-    let min_x = min_x.min(1023);
-    let max_x = max_x.min(1023);
+    let mut min_x = min_x.min(1023);
+    let mut max_x = max_x.min(1023);
     let min_y = min_y.min(1023);
     let max_y = max_y.min(1023);
     let fb_w = (max_x + 1).clamp(1, 1024);
     let fb_h = (max_y + 1).clamp(1, 1024);
+    if let Some(scale) = ws_scale {
+        if min_x <= 1 && max_x + 2 >= fb_w {
+            min_x = 0;
+            max_x = fb_w - 1;
+        } else {
+            let center = fb_w as f32 * 0.5;
+            min_x = (center + (min_x as f32 - center) * scale).floor().clamp(0.0, (fb_w - 1) as f32)
+                as u32;
+            max_x = (center + (max_x as f32 - center) * scale).ceil().clamp(0.0, (fb_w - 1) as f32)
+                as u32;
+        }
+    }
     (min_x, max_x, min_y, max_y, fb_w, fb_h)
 }
 

@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 
+use dc_bus::extras::{ExtraHooks, HdPackHook, TexUpscaleHook, TextureKey, WidescreenHook};
+
 use crate::regs::PaletteFormat;
 use crate::scene::{PixelFormat, TcwWord, TspWord};
 use crate::vram::{VramDirtyTracker, vram_read_u8_64, vram_read_u16_64};
@@ -508,11 +510,87 @@ fn decode_vq(tcw: TcwWord, w: u32, h: u32, vram: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Optional borrowed extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`)
+/// passed into software or Vulkan rendering.
+///
+/// When all fields are `None` (default), rendering takes the pure hardware fast
+/// path with zero overhead.
+#[derive(Default)]
+pub struct RenderExtras<'a> {
+    /// Optional widescreen horizontal 3D projection & clip hook (`dc-widescreen`).
+    pub widescreen: Option<&'a dyn WidescreenHook>,
+    /// Optional runtime texture upscaler (`dc-texupscale`).
+    pub tex_upscale: Option<&'a mut (dyn TexUpscaleHook + 'static)>,
+    /// Optional HD texture replacement pack loader (`dc-hdpacks`).
+    pub hd_packs: Option<&'a mut (dyn HdPackHook + 'static)>,
+}
+
+impl<'a> RenderExtras<'a> {
+    /// Borrows only the currently enabled renderer-side hooks from [`ExtraHooks`].
+    #[must_use]
+    pub fn from_hooks(hooks: &'a mut ExtraHooks) -> Self {
+        let widescreen = hooks.widescreen.as_deref().filter(|h| h.enabled());
+        let tex_upscale = hooks.tex_upscale.as_deref_mut().filter(|h| h.enabled());
+        let hd_packs = hooks.hd_packs.as_deref_mut().filter(|h| h.enabled());
+        Self { widescreen, tex_upscale, hd_packs }
+    }
+
+    /// Returns the active widescreen horizontal scale factor (`< 1.0`), or `None`
+    /// when widescreen is absent or disabled.
+    #[inline]
+    #[must_use]
+    pub fn widescreen_scale(&self) -> Option<f32> {
+        let ws = self.widescreen?;
+        if !ws.enabled() {
+            return None;
+        }
+        let s = ws.horizontal_scale();
+        ((s - 1.0).abs() > 1e-4 && s.is_finite() && s > 0.0).then_some(s)
+    }
+
+    /// Returns a compact bitmask of active texture-modifying hooks for cache keying.
+    #[inline]
+    #[must_use]
+    pub fn texture_mode_bits(&self) -> u8 {
+        let mut bits = 0u8;
+        if self.hd_packs.as_ref().is_some_and(|h| h.enabled()) {
+            bits |= 1;
+        }
+        if self.tex_upscale.as_ref().is_some_and(|u| u.enabled()) {
+            bits |= 2;
+        }
+        bits
+    }
+}
+
+/// Transforms a screen-space X coordinate for widescreen rendering when `ws_scale`
+/// is `Some(scale)`: 3D geometry (`!is_sprite && inv_w < 0.999`) scales around
+/// `viewport_width * 0.5`, while 2D near-plane HUD layers and sprites are preserved.
+#[inline]
+#[must_use]
+pub fn apply_widescreen_x(
+    x: f32,
+    inv_w: f32,
+    viewport_width: f32,
+    is_sprite: bool,
+    ws_scale: Option<f32>,
+) -> f32 {
+    let Some(scale) = ws_scale else {
+        return x;
+    };
+    if is_sprite || inv_w >= 0.999 {
+        return x;
+    }
+    let center = viewport_width * 0.5;
+    center + (x - center) * scale
+}
+
 #[derive(Clone, Debug)]
 struct CacheEntry {
     tex: DecodedTexture,
     vram_gen: u64,
     palette_gen: u64,
+    extras_mode: u8,
     last_used: u64,
 }
 
@@ -557,18 +635,49 @@ impl TextureCache {
         palette: &[u32; 1024],
         dirty: &VramDirtyTracker,
     ) -> &DecodedTexture {
+        let mut none = RenderExtras::default();
+        self.get_or_decode_with_extras(
+            tcw,
+            tsp,
+            stride_pixels,
+            pal_fmt,
+            vram,
+            palette,
+            dirty,
+            &mut none,
+        )
+    }
+
+    /// Looks up or decodes the texture and optionally applies [`HdPackHook`] (checked
+    /// first by content hash) or [`TexUpscaleHook`] (when no HD pack replaced the
+    /// texture), caching the result so disk I/O and upscaling happen at most once
+    /// per unique texture state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_decode_with_extras(
+        &mut self,
+        tcw: TcwWord,
+        tsp: TspWord,
+        stride_pixels: u32,
+        pal_fmt: PaletteFormat,
+        vram: &[u8],
+        palette: &[u32; 1024],
+        dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+    ) -> &DecodedTexture {
         self.use_clock = self.use_clock.wrapping_add(1);
         let now = self.use_clock;
         let key = TextureCacheKey::new(tcw, tsp, stride_pixels, pal_fmt);
         let is_pal = tcw.pixel_format.is_paletted();
         let cur_pal_gen = dirty.palette_gen();
+        let extras_mode = extras.texture_mode_bits();
 
         let needs_decode = match self.entries.get(&key) {
             Some(entry) => {
                 let vram_dirty =
                     dirty.max_gen_64(entry.tex.vram_addr_64, entry.tex.byte_len) > entry.vram_gen;
                 let pal_dirty = is_pal && entry.palette_gen != cur_pal_gen;
-                vram_dirty || pal_dirty
+                let extras_changed = entry.extras_mode != extras_mode;
+                vram_dirty || pal_dirty || extras_changed
             }
             None => true,
         };
@@ -588,7 +697,7 @@ impl TextureCache {
             }
         }
 
-        let tex = decode_texture(
+        let mut tex = decode_texture(
             tcw,
             u32::from(tsp.tex_width),
             u32::from(tsp.tex_height),
@@ -597,9 +706,50 @@ impl TextureCache {
             vram,
             palette,
         );
+
+        // Zero-cost fast path: skip hook checks completely when no texture extras are active.
+        if extras_mode != 0 {
+            let tex_key = TextureKey {
+                vram_addr: tcw.tex_addr_64,
+                width: tex.width as u16,
+                height: tex.height as u16,
+                pixel_format: tcw.pixel_format as u8,
+                content_hash: tex.content_hash,
+            };
+            let mut replaced = false;
+            if let Some(hd) = extras.hd_packs.as_deref_mut()
+                && hd.enabled()
+                && let Some((nw, nh, rgba)) = hd.lookup(tex_key)
+                && nw > 0
+                && nh > 0
+                && rgba.len() == (nw as usize) * (nh as usize) * 4
+            {
+                tex.width = nw;
+                tex.height = nh;
+                tex.content_hash = fnv1a_hash64(&rgba);
+                tex.rgba = rgba;
+                replaced = true;
+            }
+            if !replaced
+                && let Some(up) = extras.tex_upscale.as_deref_mut()
+                && up.enabled()
+                && let Some((nw, nh, rgba)) = up.upscale(tex_key, &tex.rgba)
+                && nw > 0
+                && nh > 0
+                && rgba.len() == (nw as usize) * (nh as usize) * 4
+            {
+                tex.width = nw;
+                tex.height = nh;
+                tex.content_hash = fnv1a_hash64(&rgba);
+                tex.rgba = rgba;
+            }
+        }
+
         let vram_gen = dirty.max_gen_64(tex.vram_addr_64, tex.byte_len);
-        self.entries
-            .insert(key, CacheEntry { tex, vram_gen, palette_gen: cur_pal_gen, last_used: now });
+        self.entries.insert(
+            key,
+            CacheEntry { tex, vram_gen, palette_gen: cur_pal_gen, extras_mode, last_used: now },
+        );
         &self.entries.get(&key).expect("just inserted").tex
     }
 }

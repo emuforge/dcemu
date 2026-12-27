@@ -30,7 +30,9 @@ use std::any::Any;
 
 use dc_bus::config::PvrRenderConfig;
 use dc_bus::traits::{PvrBackend, PvrFrame};
-use dc_pvr::{PvrRegs, PvrScene, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba};
+use dc_pvr::{
+    PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba,
+};
 
 use crate::renderer::VkPvrRenderer;
 #[cfg(unix)]
@@ -143,14 +145,32 @@ impl VulkanPvrBackend {
         vram: &mut [u8],
         palette: &[u32; 1024],
     ) -> Result<(), String> {
+        let mut none = RenderExtras::default();
+        self.render_scene_with_extras(scene, vram, palette, &mut none)
+    }
+
+    /// Directly renders a pre-built [`PvrScene`] on the Vulkan GPU with optional
+    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`),
+    /// writing 1x results back into 32-bit `vram`.
+    ///
+    /// # Errors
+    /// Returns an error if a Vulkan command submission or allocation fails.
+    pub fn render_scene_with_extras(
+        &mut self,
+        scene: &PvrScene,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        extras: &mut RenderExtras<'_>,
+    ) -> Result<(), String> {
         self.check_palette_hash(palette);
-        self.renderer.render_scene(
+        self.renderer.render_scene_with_extras(
             scene,
             self.config,
             vram,
             palette,
             &mut self.tex_cache,
             &mut self.dirty,
+            extras,
         )?;
         self.has_3d_frame = true;
         self.renders = self.renders.wrapping_add(1);
@@ -196,6 +216,15 @@ impl VulkanPvrBackend {
         self.renderer.present_dmabuf()
     }
 
+    /// Convenience alias for [`Self::present_dmabuf`].
+    ///
+    /// # Errors
+    /// Returns an error if DMA-BUF export or compute dispatch fails.
+    #[cfg(unix)]
+    pub fn dmabuf_frame(&mut self, released_ids: Vec<u32>) -> Result<Option<DmabufFrame>, String> {
+        self.present_dmabuf(released_ids)
+    }
+
     /// Presents the latest rendered frame via Vulkan-to-OpenGL external-memory
     /// sharing when `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd`
     /// are supported by the active GPU.
@@ -211,6 +240,18 @@ impl VulkanPvrBackend {
             return Ok(None);
         }
         self.renderer.present_shared()
+    }
+
+    /// Convenience alias for [`Self::present_shared`].
+    ///
+    /// # Errors
+    /// Returns an error if external-memory export or submission fails.
+    #[cfg(unix)]
+    pub fn shared_present(
+        &mut self,
+        released_ids: Vec<u32>,
+    ) -> Result<Option<SharedPresent>, String> {
+        self.present_shared(released_ids)
     }
 
     fn check_palette_hash(&mut self, palette: &[u32; 1024]) {
@@ -266,15 +307,17 @@ impl PvrBackend for VulkanPvrBackend {
     fn start_render(&mut self, vram: &mut [u8], palette: &[u32; 1024]) {
         self.check_palette_hash(palette);
         self.scene.populate_render_state(&self.regs, vram);
+        let mut none = RenderExtras::default();
         if self
             .renderer
-            .render_scene(
+            .render_scene_with_extras(
                 &self.scene,
                 self.config,
                 vram,
                 palette,
                 &mut self.tex_cache,
                 &mut self.dirty,
+                &mut none,
             )
             .is_ok()
         {
@@ -762,5 +805,191 @@ mod tests {
         // Pre-sorted hardware alpha blend at (20, 4): 50% blue over red -> purple (~128, 0, ~128)
         let b = px(20, 4);
         assert!((110..=145).contains(&b[0]) && (110..=145).contains(&b[2]), "presort: {b:?}");
+    }
+
+    #[test]
+    fn vulkan_render_extras_widescreen_hd_pack_and_tex_upscale() {
+        use dc_bus::extras::{HdPackHook, TexUpscaleHook, TextureKey, WidescreenHook};
+
+        struct MockWs;
+        impl WidescreenHook for MockWs {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn preferred_aspect(&self) -> Option<f64> {
+                Some(16.0 / 9.0)
+            }
+            fn horizontal_scale(&self) -> f32 {
+                0.75
+            }
+        }
+        struct MockHd {
+            calls: usize,
+        }
+        impl HdPackHook for MockHd {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn lookup(&mut self, _key: TextureKey) -> Option<(u32, u32, Vec<u8>)> {
+                self.calls += 1;
+                let mut rgba = vec![0u8; 16 * 16 * 4];
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    *px = [255, 0, 255, 255]; // Magenta HD replacement
+                }
+                Some((16, 16, rgba))
+            }
+        }
+        struct MockUp {
+            calls: usize,
+        }
+        impl TexUpscaleHook for MockUp {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn upscale(&mut self, key: TextureKey, _rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+                self.calls += 1;
+                let nw = u32::from(key.width) * 2;
+                let nh = u32::from(key.height) * 2;
+                let mut out = vec![0u8; (nw * nh * 4) as usize];
+                for px in out.as_chunks_mut::<4>().0 {
+                    *px = [0, 255, 255, 255]; // Cyan upscaled marker
+                }
+                Some((nw, nh, out))
+            }
+        }
+
+        let mut backend = match VulkanPvrBackend::try_new(PvrRenderConfig::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan extras test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+        let fb = 0x0010_0000u32;
+        let tex_addr = 0x0008_0000u32;
+        for i in 0..64u32 {
+            vram_write_u16_64(&mut vram, tex_addr + i * 2, 0xF800); // Red 8x8 RGB565
+        }
+
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_W_SOF1, fb);
+        regs.set(reg_offset::FB_W_CTRL, 1);
+        regs.set(reg_offset::FB_W_LINESTRIDE, (64 * 2) / 8);
+        regs.set(reg_offset::FB_R_SOF1, fb);
+        regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        regs.set(reg_offset::VO_BORDER_COL, 0);
+
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&regs, &vram);
+
+        // Textured 3D quad x=[0..64], y=[0..32], z=0.5 (squeezed to [8..56] under 0.75 widescreen).
+        for &(x, y, u, v) in &[
+            (0.0, 0.0, 0.0, 0.0),
+            (64.0, 0.0, 1.0, 0.0),
+            (64.0, 32.0, 1.0, 1.0),
+            (0.0, 32.0, 0.0, 1.0),
+        ] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                u,
+                v,
+                base_color: [1.0; 4],
+                ..Default::default()
+            });
+        }
+        // 2D near-plane HUD quad x=[0..64], y=[40..60], z=1.0 (preserved!).
+        for &(x, y) in &[(0.0, 40.0), (64.0, 40.0), (64.0, 60.0), (0.0, 60.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 1.0,
+                base_color: [0.0, 1.0, 0.0, 1.0],
+                ..Default::default()
+            });
+        }
+        scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw(((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 25)),
+                tsp: TspWord::from_raw(
+                    ((FogMode::Disabled as u32) << 22) | ((ShadingMode::Decal as u32) << 6),
+                ),
+                tcw: TcwWord::from_raw((1 << 27) | (1 << 26) | (tex_addr >> 3)),
+                ..Default::default()
+            },
+            index_start: 0,
+            index_count: 6,
+        });
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw((FogMode::Disabled as u32) << 22),
+                ..Default::default()
+            },
+            index_start: 6,
+            index_count: 6,
+        });
+
+        backend.sync_regs(&regs);
+
+        // Pass 1: Widescreen + HD Pack + Upscaler (HD pack wins & caches across 2 frames).
+        let ws = MockWs;
+        let mut hd = MockHd { calls: 0 };
+        let mut up = MockUp { calls: 0 };
+        {
+            let mut extras = RenderExtras {
+                widescreen: Some(&ws),
+                tex_upscale: Some(&mut up),
+                hd_packs: Some(&mut hd),
+            };
+            backend
+                .render_scene_with_extras(&scene, &mut vram, &palette, &mut extras)
+                .expect("vk1");
+            backend
+                .render_scene_with_extras(&scene, &mut vram, &palette, &mut extras)
+                .expect("vk2");
+        }
+        assert_eq!(hd.calls, 1);
+        assert_eq!(up.calls, 0);
+
+        let mut frame = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut frame);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+        assert_eq!(px(2, 16), [0, 0, 0, 255]); // Squeezed 3D left pillar
+        assert!(px(32, 16)[0] > 230 && px(32, 16)[2] > 230); // HD magenta
+        assert!(px(2, 50)[1] > 230); // Preserved 2D HUD green at x=2
+
+        // Pass 2: Upscaler only -> Cyan and cached across 2 frames!
+        {
+            let mut extras =
+                RenderExtras { widescreen: None, tex_upscale: Some(&mut up), hd_packs: None };
+            backend
+                .render_scene_with_extras(&scene, &mut vram, &palette, &mut extras)
+                .expect("vk3");
+            backend
+                .render_scene_with_extras(&scene, &mut vram, &palette, &mut extras)
+                .expect("vk4");
+        }
+        assert_eq!(up.calls, 1);
+        backend.read_display_rgba(&vram, &mut frame);
+        let o = (16 * 64 + 2) * 4;
+        assert!(
+            frame.rgba[o] < 20 && frame.rgba[o + 1] > 230 && frame.rgba[o + 2] > 230,
+            "expected cyan upscaled tex on Vulkan, got {:?}",
+            &frame.rgba[o..o + 4]
+        );
     }
 }

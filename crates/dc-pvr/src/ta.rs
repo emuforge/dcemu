@@ -136,9 +136,21 @@ impl TaParser {
     pub fn list_continue(&mut self) {
         self.pending_first_half.fill(0);
         self.expecting_second_half = false;
+        self.global.list_type = None;
         self.global.active_group_idx = None;
         self.global.active_mod_idx = None;
         self.strip_count = 0;
+    }
+
+    /// Resolves the active list type for a Global Parameter.
+    ///
+    /// On PowerVR2 TA hardware, `PCW[26:24]` is only latched on the FIRST Global
+    /// Parameter of an open list (when `self.global.list_type` is `None`).
+    /// Subsequent Global Parameters inside an already-open list reuse the latched
+    /// list type until `EndOfList` (`ParaType=0`) closes it.
+    #[inline]
+    fn resolve_list_type(&self, pcw: u32) -> Option<ListType> {
+        self.global.list_type.or_else(|| ListType::from_bits(pcw >> 24))
     }
 
     /// Returns the total number of 32-byte TA packets processed since creation.
@@ -182,7 +194,7 @@ impl TaParser {
             //   - Volume=0 && ColType=2 (Intensity1) && Offset=1, OR
             //   - Volume=1 (Two-Volume) && ColType=2 (Intensity1)
             4 => {
-                let list_type = ListType::from_bits(pcw >> 24);
+                let list_type = self.resolve_list_type(pcw);
                 if list_type.is_none_or(ListType::is_modifier) {
                     return false;
                 }
@@ -331,7 +343,7 @@ impl TaParser {
         pcw: u32,
         scene: &mut PvrScene,
     ) -> TaPacketEvent {
-        let Some(list_type) = ListType::from_bits(pcw >> 24) else {
+        let Some(list_type) = self.resolve_list_type(pcw) else {
             return TaPacketEvent::IllegalParameter;
         };
         self.apply_group_control(pcw);
@@ -401,7 +413,7 @@ impl TaParser {
         pcw: u32,
         scene: &mut PvrScene,
     ) -> TaPacketEvent {
-        let Some(list_type) = ListType::from_bits(pcw >> 24) else {
+        let Some(list_type) = self.resolve_list_type(pcw) else {
             return TaPacketEvent::IllegalParameter;
         };
         self.apply_group_control(pcw);
@@ -470,7 +482,7 @@ impl TaParser {
         pcw: u32,
         scene: &mut PvrScene,
     ) -> TaPacketEvent {
-        let Some(list_type) = ListType::from_bits(pcw >> 24) else {
+        let Some(list_type) = self.resolve_list_type(pcw) else {
             return TaPacketEvent::IllegalParameter;
         };
         if list_type.is_modifier() {

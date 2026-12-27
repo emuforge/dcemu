@@ -84,6 +84,13 @@ pub fn vram_read_u32_32(vram: &[u8], addr32: u32) -> u32 {
     }
 }
 
+/// Reads an IEEE-754 `f32` from 32-bit linear VRAM.
+#[inline]
+#[must_use]
+pub fn vram_read_f32_32(vram: &[u8], addr32: u32) -> f32 {
+    f32::from_bits(vram_read_u32_32(vram, addr32))
+}
+
 /// Writes one byte to 32-bit linear VRAM.
 #[inline]
 pub fn vram_write_u8_32(vram: &mut [u8], addr32: u32, val: u8) {

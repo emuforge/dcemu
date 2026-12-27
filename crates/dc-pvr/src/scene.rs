@@ -5,7 +5,7 @@
 //! [`crate::SoftwarePvrBackend`] and the Vulkan hardware backend (`dc-pvr-vk`).
 
 use crate::regs::{FbWriteCtrl, PaletteFormat, PvrRegs, fog_table_lookup_raw, unpack_argb8888_f32};
-use crate::vram::{vram_read_f32_64, vram_read_u32_64};
+use crate::vram::{vram_read_f32_32, vram_read_u32_32};
 
 /// PowerVR2 polygon / modifier volume list type (`PCW[26:24]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -847,20 +847,27 @@ impl PvrScene {
     }
 }
 
-/// Reads the PowerVR2 background plane descriptor from 64-bit VRAM at
+/// Reads the PowerVR2 background plane descriptor from 32-bit linear VRAM at
 /// `PARAM_BASE + ((ISP_BACKGND_T >> 3) & 0x1F_FFFF) * 4`.
+///
+/// On Dreamcast hardware, ISP/TSP parameter buffers (`PARAM_BASE`, `REGION_BASE`,
+/// `ISP_BACKGND_T`) reside in 32-bit linear VRAM (`0x0500_0000`), whereas textures
+/// (`TCW`) and YUV output reside in 64-bit interleaved VRAM (`0x0400_0000`).
 fn parse_background_plane(regs: &PvrRegs, vram: &[u8]) -> BackgroundPlane {
     let bg_t = regs.isp_backgnd_t();
     let depth = regs.isp_backgnd_d();
     let clear_color = regs.vo_border_rgba_f32();
 
     let word_off = (bg_t >> 3) & 0x001F_FFFF;
+    let tag_off = (bg_t & 7) * 4;
     let skip = (bg_t >> 24) & 7;
-    let base_addr = regs.param_base().wrapping_add(word_off.wrapping_mul(4)) & 0x007F_FFFF;
+    let shadow = (bg_t & (1 << 27)) != 0;
+    let base_addr = regs.param_base().wrapping_add(word_off.wrapping_mul(4)).wrapping_add(tag_off)
+        & 0x007F_FFFF;
 
-    let isp_raw = vram_read_u32_64(vram, base_addr);
-    let tsp_raw = vram_read_u32_64(vram, base_addr.wrapping_add(4));
-    let tcw_raw = vram_read_u32_64(vram, base_addr.wrapping_add(8));
+    let isp_raw = vram_read_u32_32(vram, base_addr);
+    let tsp_raw = vram_read_u32_32(vram, base_addr.wrapping_add(4));
+    let tcw_raw = vram_read_u32_32(vram, base_addr.wrapping_add(8));
 
     // If ISP_BACKGND_T is unset and VRAM holds zeroes at base, fall back cleanly to border color.
     if bg_t == 0 && isp_raw == 0 && tsp_raw == 0 && tcw_raw == 0 {
@@ -871,14 +878,16 @@ fn parse_background_plane(regs: &PvrRegs, vram: &[u8]) -> BackgroundPlane {
     let tsp = TspWord::from_raw(tsp_raw);
     let tcw = TcwWord::from_raw(tcw_raw);
 
-    // Each background vertex occupies (3 + skip) 32-bit words.
-    let stride_bytes = (3 + skip) * 4;
+    // Header is 3 words (12B) for single-volume, or 5 words (20B) when shadow/two-volume is set.
+    let header_bytes = if shadow { 20u32 } else { 12u32 };
+    // Each background vertex occupies (3 + skip) words, or (3 + skip * 2) when shadow is set.
+    let stride_bytes = (3 + if shadow { skip * 2 } else { skip }) * 4;
     let mut vertices = [SceneVertex::default(); 3];
-    let mut v_addr = base_addr.wrapping_add(12);
+    let mut v_addr = base_addr.wrapping_add(header_bytes);
     for v in &mut vertices {
-        let x = vram_read_f32_64(vram, v_addr);
-        let y = vram_read_f32_64(vram, v_addr.wrapping_add(4));
-        let z = vram_read_f32_64(vram, v_addr.wrapping_add(8));
+        let x = vram_read_f32_32(vram, v_addr);
+        let y = vram_read_f32_32(vram, v_addr.wrapping_add(4));
+        let z = vram_read_f32_32(vram, v_addr.wrapping_add(8));
 
         let mut u = 0.0f32;
         let mut vv = 0.0f32;
@@ -887,33 +896,33 @@ fn parse_background_plane(regs: &PvrRegs, vram: &[u8]) -> BackgroundPlane {
 
         if isp.texture {
             if isp.uv16 {
-                let uv16 = vram_read_u32_64(vram, v_addr.wrapping_add(12));
+                let uv16 = vram_read_u32_32(vram, v_addr.wrapping_add(12));
                 u = f32::from_bits(uv16 & 0xFFFF_0000);
                 vv = f32::from_bits((uv16 & 0x0000_FFFF) << 16);
                 if skip >= 2 {
-                    base_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(16)));
+                    base_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(16)));
                 }
                 if isp.offset && skip >= 3 {
-                    off_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(20)));
+                    off_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(20)));
                 }
             } else {
                 if skip >= 2 {
-                    u = vram_read_f32_64(vram, v_addr.wrapping_add(12));
-                    vv = vram_read_f32_64(vram, v_addr.wrapping_add(16));
+                    u = vram_read_f32_32(vram, v_addr.wrapping_add(12));
+                    vv = vram_read_f32_32(vram, v_addr.wrapping_add(16));
                 }
                 if skip >= 3 {
-                    base_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(20)));
+                    base_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(20)));
                 }
                 if isp.offset && skip >= 4 {
-                    off_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(24)));
+                    off_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(24)));
                 }
             }
         } else {
             if skip >= 1 {
-                base_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(12)));
+                base_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(12)));
             }
             if isp.offset && skip >= 2 {
-                off_col = unpack_argb8888_f32(vram_read_u32_64(vram, v_addr.wrapping_add(16)));
+                off_col = unpack_argb8888_f32(vram_read_u32_32(vram, v_addr.wrapping_add(16)));
             }
         }
 

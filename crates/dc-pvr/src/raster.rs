@@ -7,10 +7,12 @@ use dc_bus::traits::PvrFrame;
 use crate::regs::{FbReadDepth, FbWriteFormat, PvrRegs};
 use crate::scene::{
     BlendFactor, CullingMode, FilterMode, FogMode, ModifierTriangle, ModifierVolumeDraw,
-    ModifierVolumeMode, PolygonParams, PvrScene, SceneDrawGroup, SceneVertex, ShadingMode, TspWord,
+    ModifierVolumeMode, PolygonParams, PvrScene, SceneDrawGroup, ShadingMode, TspWord,
     UserClipMode,
 };
-use crate::texture::{DecodedTexture, TextureCache, expand5, expand6};
+use crate::texture::{
+    DecodedTexture, RenderExtras, TextureCache, apply_widescreen_x, expand5, expand6,
+};
 use crate::vram::{
     VramDirtyTracker, vram_read_u8_32, vram_read_u16_32, vram_read_u32_32, vram_write_u8_32,
     vram_write_u16_32, vram_write_u32_32,
@@ -111,7 +113,25 @@ impl SoftwareRasterizer {
         tex_cache: &mut TextureCache,
         dirty: &mut VramDirtyTracker,
     ) {
-        let (min_x, max_x, min_y, max_y, fb_w, fb_h) = resolve_clip_bounds(scene);
+        let mut none = RenderExtras::default();
+        self.render_scene_with_extras(scene, config, vram, palette, tex_cache, dirty, &mut none);
+    }
+
+    /// Executes a complete PowerVR2 `STARTRENDER` pass over `scene` with optional
+    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_with_extras(
+        &mut self,
+        scene: &PvrScene,
+        config: PvrRenderConfig,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        tex_cache: &mut TextureCache,
+        dirty: &mut VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+    ) {
+        let ws_scale = extras.widescreen_scale();
+        let (min_x, max_x, min_y, max_y, fb_w, fb_h) = resolve_clip_bounds(scene, ws_scale);
         let has_two_volume = scene.opaque.iter().any(|g| g.params.two_volume)
             || scene.punch_through.iter().any(|g| g.params.two_volume);
 
@@ -119,14 +139,14 @@ impl SoftwareRasterizer {
 
         // 1. Background plane / clear pass.
         self.render_background(
-            scene, config, min_x, max_x, min_y, max_y, vram, palette, tex_cache, dirty,
+            scene, config, min_x, max_x, min_y, max_y, vram, palette, tex_cache, dirty, extras,
         );
 
         // 2. Opaque polygon pass (List 0).
         for group in &scene.opaque {
             self.render_opaque_group(
                 scene, group, config, min_x, max_x, min_y, max_y, false, vram, palette, tex_cache,
-                dirty,
+                dirty, extras, ws_scale,
             );
         }
 
@@ -134,19 +154,20 @@ impl SoftwareRasterizer {
         for group in &scene.punch_through {
             self.render_opaque_group(
                 scene, group, config, min_x, max_x, min_y, max_y, true, vram, palette, tex_cache,
-                dirty,
+                dirty, extras, ws_scale,
             );
         }
 
         // 4. Opaque Modifier Volume pass (List 1: cheap shadow or two-volume shading).
         if !scene.opaque_modifiers.is_empty() {
-            self.apply_opaque_modifiers(scene, min_x, max_x, min_y, max_y);
+            self.apply_opaque_modifiers(scene, min_x, max_x, min_y, max_y, ws_scale);
         }
 
         // 5. Translucent pass (List 2) + Translucent Modifier Volumes (List 3).
         if !scene.translucent.is_empty() {
             self.render_translucent(
-                scene, config, min_x, max_x, min_y, max_y, vram, palette, tex_cache, dirty,
+                scene, config, min_x, max_x, min_y, max_y, vram, palette, tex_cache, dirty, extras,
+                ws_scale,
             );
         }
 
@@ -167,6 +188,7 @@ impl SoftwareRasterizer {
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
         dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
     ) {
         let bg = &scene.background;
         self.depth.fill(bg.depth);
@@ -184,7 +206,7 @@ impl SoftwareRasterizer {
         let v1 = bg.vertices[1];
         let v2 = bg.vertices[2];
 
-        // Fast path: solid untextured background (standard BIOS/KOS clear).
+        // Fast path: solid untextured background (standard BIOS/KOS/Katana clear).
         if !bg.isp.texture
             && colors_equal(v0.base_color, v1.base_color)
             && colors_equal(v0.base_color, v2.base_color)
@@ -206,7 +228,7 @@ impl SoftwareRasterizer {
         let tex = if bg.isp.texture {
             Some(
                 tex_cache
-                    .get_or_decode(
+                    .get_or_decode_with_extras(
                         bg.tcw,
                         bg.tsp,
                         scene.text_stride_pixels,
@@ -214,6 +236,7 @@ impl SoftwareRasterizer {
                         vram,
                         palette,
                         dirty,
+                        extras,
                     )
                     .clone(),
             )
@@ -286,6 +309,8 @@ impl SoftwareRasterizer {
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
         dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+        ws_scale: Option<f32>,
     ) {
         if group.index_count < 3 {
             return;
@@ -294,7 +319,7 @@ impl SoftwareRasterizer {
         let tex0 = if params.isp.texture {
             Some(
                 tex_cache
-                    .get_or_decode(
+                    .get_or_decode_with_extras(
                         params.tcw,
                         params.tsp,
                         scene.text_stride_pixels,
@@ -302,6 +327,7 @@ impl SoftwareRasterizer {
                         vram,
                         palette,
                         dirty,
+                        extras,
                     )
                     .clone(),
             )
@@ -311,7 +337,7 @@ impl SoftwareRasterizer {
         let tex1 = if params.two_volume && params.isp.texture {
             Some(
                 tex_cache
-                    .get_or_decode(
+                    .get_or_decode_with_extras(
                         params.tcw1,
                         params.tsp1,
                         scene.text_stride_pixels,
@@ -319,6 +345,7 @@ impl SoftwareRasterizer {
                         vram,
                         palette,
                         dirty,
+                        extras,
                     )
                     .clone(),
             )
@@ -334,144 +361,170 @@ impl SoftwareRasterizer {
             px_flag |= PX_FLAG_TWO_VOLUME;
         }
 
+        let vp_w = self.width as f32;
         let start = group.index_start as usize;
         let end = (start + group.index_count as usize).min(scene.indices.len());
         let indices = &scene.indices[start..end];
 
         for tri in indices.as_chunks::<3>().0 {
-            let v0 = scene.vertices[tri[0] as usize];
-            let v1 = scene.vertices[tri[1] as usize];
-            let v2 = scene.vertices[tri[2] as usize];
+            let mut v0 = scene.vertices[tri[0] as usize];
+            let mut v1 = scene.vertices[tri[1] as usize];
+            let mut v2 = scene.vertices[tri[2] as usize];
+            if ws_scale.is_some() {
+                v0.x = apply_widescreen_x(v0.x, v0.inv_w, vp_w, params.is_sprite, ws_scale);
+                v1.x = apply_widescreen_x(v1.x, v1.inv_w, vp_w, params.is_sprite, ws_scale);
+                v2.x = apply_widescreen_x(v2.x, v2.inv_w, vp_w, params.is_sprite, ws_scale);
+            }
 
-            let Some((sign, inv_det, x0, x1, y0, y1)) =
-                setup_triangle(&v0, &v1, &v2, params, scene.cull_val, min_x, max_x, min_y, max_y)
-            else {
+            let Some(setup) = setup_triangle(
+                v0.x,
+                v0.y,
+                v1.x,
+                v1.y,
+                v2.x,
+                v2.y,
+                if params.is_sprite { CullingMode::None } else { params.isp.culling_mode },
+                scene.cull_val,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            ) else {
                 continue;
             };
 
-            for y in y0..=y1 {
-                let py = y as f32 + 0.5;
+            let mut row_e0 = setup.e0_start;
+            let mut row_e1 = setup.e1_start;
+            let mut row_e2 = setup.e2_start;
+            for y in setup.y0..=setup.y1 {
                 let row_base = y * self.width;
-                for x in x0..=x1 {
-                    if !passes_user_clip(x, y, params) {
-                        continue;
-                    }
-                    let px = x as f32 + 0.5;
-                    let e0 = edge_fn(v1.x, v1.y, v2.x, v2.y, px, py) * sign;
-                    let e1 = edge_fn(v2.x, v2.y, v0.x, v0.y, px, py) * sign;
-                    let e2 = edge_fn(v0.x, v0.y, v1.x, v1.y, px, py) * sign;
-                    if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                        continue;
-                    }
+                let mut e0 = row_e0;
+                let mut e1 = row_e1;
+                let mut e2 = row_e2;
+                for x in setup.x0..=setup.x1 {
+                    if (e0 + setup.bias0) >= 0
+                        && (e1 + setup.bias1) >= 0
+                        && (e2 + setup.bias2) >= 0
+                        && passes_user_clip(x, y, params)
+                    {
+                        let w0 = e0 as f32 * setup.inv_det;
+                        let w1 = e1 as f32 * setup.inv_det;
+                        let w2 = e2 as f32 * setup.inv_det;
+                        let inv_w = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
+                        let idx = row_base + x;
 
-                    let w0 = e0 * inv_det;
-                    let w1 = e1 * inv_det;
-                    let w2 = e2 * inv_det;
-                    let inv_w = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
-                    let idx = row_base + x;
-
-                    if !params.isp.depth_mode.test(inv_w, self.depth[idx]) {
-                        continue;
-                    }
-
-                    let (u, v) = interp_uv_perspective(
-                        v0.u, v0.v, v0.inv_w, v1.u, v1.v, v1.inv_w, v2.u, v2.v, v2.inv_w, w0, w1,
-                        w2, inv_w,
-                    );
-                    let base_c = if params.isp.gouraud && !params.is_sprite {
-                        lerp3_rgba(v0.base_color, v1.base_color, v2.base_color, w0, w1, w2)
-                    } else {
-                        v2.base_color
-                    };
-                    let off_c = if params.isp.offset {
-                        if params.isp.gouraud && !params.is_sprite {
-                            lerp3_rgba(
-                                v0.offset_color,
-                                v1.offset_color,
-                                v2.offset_color,
-                                w0,
-                                w1,
-                                w2,
-                            )
-                        } else {
-                            v2.offset_color
-                        }
-                    } else {
-                        [0.0; 4]
-                    };
-
-                    let col = shade_fragment(
-                        scene,
-                        params.isp.texture,
-                        params.isp.offset,
-                        params.tsp,
-                        tex0.as_ref(),
-                        config.texture_filter,
-                        base_c,
-                        off_c,
-                        u,
-                        v,
-                        inv_w,
-                    );
-
-                    if is_punch_through {
-                        let a8 = (col[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        if a8 < scene.pt_alpha_ref {
-                            continue;
-                        }
-                    }
-
-                    if !params.isp.z_write_disable {
-                        self.depth[idx] = inv_w;
-                    }
-                    if params.tsp.dst_select {
-                        self.secondary[idx] = col;
-                    } else {
-                        self.primary[idx] = col;
-                    }
-                    self.pixel_flags[idx] = px_flag;
-
-                    if params.two_volume {
-                        let (u1, v1_coord) = interp_uv_perspective(
-                            v0.u1, v0.v1, v0.inv_w, v1.u1, v1.v1, v1.inv_w, v2.u1, v2.v1, v2.inv_w,
-                            w0, w1, w2, inv_w,
-                        );
-                        let base_c1 = if params.isp.gouraud && !params.is_sprite {
-                            lerp3_rgba(v0.base_color1, v1.base_color1, v2.base_color1, w0, w1, w2)
-                        } else {
-                            v2.base_color1
-                        };
-                        let off_c1 = if params.isp.offset {
-                            if params.isp.gouraud && !params.is_sprite {
-                                lerp3_rgba(
-                                    v0.offset_color1,
-                                    v1.offset_color1,
-                                    v2.offset_color1,
-                                    w0,
-                                    w1,
-                                    w2,
-                                )
+                        if params.isp.depth_mode.test(inv_w, self.depth[idx]) {
+                            let (u, v) = interp_uv_perspective(
+                                v0.u, v0.v, v0.inv_w, v1.u, v1.v, v1.inv_w, v2.u, v2.v, v2.inv_w,
+                                w0, w1, w2, inv_w,
+                            );
+                            let base_c = if params.isp.gouraud && !params.is_sprite {
+                                lerp3_rgba(v0.base_color, v1.base_color, v2.base_color, w0, w1, w2)
                             } else {
-                                v2.offset_color1
+                                v2.base_color
+                            };
+                            let off_c = if params.isp.offset {
+                                if params.isp.gouraud && !params.is_sprite {
+                                    lerp3_rgba(
+                                        v0.offset_color,
+                                        v1.offset_color,
+                                        v2.offset_color,
+                                        w0,
+                                        w1,
+                                        w2,
+                                    )
+                                } else {
+                                    v2.offset_color
+                                }
+                            } else {
+                                [0.0; 4]
+                            };
+
+                            let col = shade_fragment(
+                                scene,
+                                params.isp.texture,
+                                params.isp.offset,
+                                params.tsp,
+                                tex0.as_ref(),
+                                config.texture_filter,
+                                base_c,
+                                off_c,
+                                u,
+                                v,
+                                inv_w,
+                            );
+
+                            let pass_pt = !is_punch_through
+                                || ((col[3].clamp(0.0, 1.0) * 255.0).round() as u8)
+                                    >= scene.pt_alpha_ref;
+                            if pass_pt {
+                                if !params.isp.z_write_disable {
+                                    self.depth[idx] = inv_w;
+                                }
+                                if params.tsp.dst_select {
+                                    self.secondary[idx] = col;
+                                } else {
+                                    self.primary[idx] = col;
+                                }
+                                self.pixel_flags[idx] = px_flag;
+
+                                if params.two_volume {
+                                    let (u1, v1_coord) = interp_uv_perspective(
+                                        v0.u1, v0.v1, v0.inv_w, v1.u1, v1.v1, v1.inv_w, v2.u1,
+                                        v2.v1, v2.inv_w, w0, w1, w2, inv_w,
+                                    );
+                                    let base_c1 = if params.isp.gouraud && !params.is_sprite {
+                                        lerp3_rgba(
+                                            v0.base_color1,
+                                            v1.base_color1,
+                                            v2.base_color1,
+                                            w0,
+                                            w1,
+                                            w2,
+                                        )
+                                    } else {
+                                        v2.base_color1
+                                    };
+                                    let off_c1 = if params.isp.offset {
+                                        if params.isp.gouraud && !params.is_sprite {
+                                            lerp3_rgba(
+                                                v0.offset_color1,
+                                                v1.offset_color1,
+                                                v2.offset_color1,
+                                                w0,
+                                                w1,
+                                                w2,
+                                            )
+                                        } else {
+                                            v2.offset_color1
+                                        }
+                                    } else {
+                                        [0.0; 4]
+                                    };
+                                    self.inside_color[idx] = shade_fragment(
+                                        scene,
+                                        params.isp.texture,
+                                        params.isp.offset,
+                                        params.tsp1,
+                                        tex1.as_ref(),
+                                        config.texture_filter,
+                                        base_c1,
+                                        off_c1,
+                                        u1,
+                                        v1_coord,
+                                        inv_w,
+                                    );
+                                }
                             }
-                        } else {
-                            [0.0; 4]
-                        };
-                        self.inside_color[idx] = shade_fragment(
-                            scene,
-                            params.isp.texture,
-                            params.isp.offset,
-                            params.tsp1,
-                            tex1.as_ref(),
-                            config.texture_filter,
-                            base_c1,
-                            off_c1,
-                            u1,
-                            v1_coord,
-                            inv_w,
-                        );
+                        }
                     }
+                    e0 += setup.step_x0;
+                    e1 += setup.step_x1;
+                    e2 += setup.step_x2;
                 }
+                row_e0 += setup.step_y0;
+                row_e1 += setup.step_y1;
+                row_e2 += setup.step_y2;
             }
         }
     }
@@ -483,6 +536,7 @@ impl SoftwareRasterizer {
         max_x: usize,
         min_y: usize,
         max_y: usize,
+        ws_scale: Option<f32>,
     ) {
         self.shadow_mask.fill(0);
         self.mod_parity.fill(0);
@@ -499,6 +553,7 @@ impl SoftwareRasterizer {
                     max_x,
                     min_y,
                     max_y,
+                    ws_scale,
                 );
             }
             match draw.mode {
@@ -553,62 +608,48 @@ impl SoftwareRasterizer {
         max_x: usize,
         min_y: usize,
         max_y: usize,
+        ws_scale: Option<f32>,
     ) {
-        let [a, b, c] = tri.verts;
-        let det = edge_fn(a[0], a[1], b[0], b[1], c[0], c[1]);
-        if det.abs() < 1e-6 {
+        let vp_w = self.width as f32;
+        let [mut a, mut b, mut c] = tri.verts;
+        if ws_scale.is_some() {
+            a[0] = apply_widescreen_x(a[0], a[2], vp_w, false, ws_scale);
+            b[0] = apply_widescreen_x(b[0], b[2], vp_w, false, ws_scale);
+            c[0] = apply_widescreen_x(c[0], c[2], vp_w, false, ws_scale);
+        }
+        let Some(setup) = setup_triangle(
+            a[0], a[1], b[0], b[1], c[0], c[1], culling, cull_val, min_x, max_x, min_y, max_y,
+        ) else {
             return;
-        }
-        match culling {
-            CullingMode::None => {}
-            CullingMode::Small => {
-                if det.abs() < cull_val {
-                    return;
-                }
-            }
-            CullingMode::NegativeCcw => {
-                if det < cull_val {
-                    return;
-                }
-            }
-            CullingMode::PositiveCw => {
-                if -det < cull_val {
-                    return;
-                }
-            }
-        }
+        };
 
-        let sign = if det > 0.0 { 1.0 } else { -1.0 };
-        let inv_det = 1.0 / det.abs();
-        let x0 = (a[0].min(b[0]).min(c[0]).floor() as i32).max(min_x as i32) as usize;
-        let x1 = (a[0].max(b[0]).max(c[0]).ceil() as i32).min(max_x as i32);
-        let y0 = (a[1].min(b[1]).min(c[1]).floor() as i32).max(min_y as i32) as usize;
-        let y1 = (a[1].max(b[1]).max(c[1]).ceil() as i32).min(max_y as i32);
-        if x1 < x0 as i32 || y1 < y0 as i32 {
-            return;
-        }
-
-        for y in y0..=(y1 as usize) {
-            let py = y as f32 + 0.5;
+        let mut row_e0 = setup.e0_start;
+        let mut row_e1 = setup.e1_start;
+        let mut row_e2 = setup.e2_start;
+        for y in setup.y0..=setup.y1 {
             let row_base = y * self.width;
-            for x in x0..=(x1 as usize) {
-                let px = x as f32 + 0.5;
-                let e0 = edge_fn(b[0], b[1], c[0], c[1], px, py) * sign;
-                let e1 = edge_fn(c[0], c[1], a[0], a[1], px, py) * sign;
-                let e2 = edge_fn(a[0], a[1], b[0], b[1], px, py) * sign;
-                if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                    continue;
+            let mut e0 = row_e0;
+            let mut e1 = row_e1;
+            let mut e2 = row_e2;
+            for x in setup.x0..=setup.x1 {
+                if (e0 + setup.bias0) >= 0 && (e1 + setup.bias1) >= 0 && (e2 + setup.bias2) >= 0 {
+                    let w0 = e0 as f32 * setup.inv_det;
+                    let w1 = e1 as f32 * setup.inv_det;
+                    let w2 = e2 as f32 * setup.inv_det;
+                    let z_mod = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                    let idx = row_base + x;
+                    // Count intersections strictly in front of the stored scene pixel (1/W > depth).
+                    if z_mod > self.depth[idx] {
+                        self.mod_parity[idx] ^= 1;
+                    }
                 }
-                let w0 = e0 * inv_det;
-                let w1 = e1 * inv_det;
-                let w2 = e2 * inv_det;
-                let z_mod = w0 * a[2] + w1 * b[2] + w2 * c[2];
-                let idx = row_base + x;
-                // Count intersections strictly in front of the stored scene pixel (1/W > depth).
-                if z_mod > self.depth[idx] {
-                    self.mod_parity[idx] ^= 1;
-                }
+                e0 += setup.step_x0;
+                e1 += setup.step_x1;
+                e2 += setup.step_x2;
             }
+            row_e0 += setup.step_y0;
+            row_e1 += setup.step_y1;
+            row_e2 += setup.step_y2;
         }
     }
 
@@ -625,6 +666,8 @@ impl SoftwareRasterizer {
         palette: &[u32; 1024],
         tex_cache: &mut TextureCache,
         dirty: &VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+        ws_scale: Option<f32>,
     ) {
         let use_oit = scene.autosort && config.per_pixel_oit;
         if use_oit {
@@ -632,6 +675,7 @@ impl SoftwareRasterizer {
             self.oit_arena.clear();
         }
         let has_trans_mods = !scene.trans_modifiers.is_empty();
+        let vp_w = self.width as f32;
         let mut seq = 0u32;
 
         for group in &scene.translucent {
@@ -642,7 +686,7 @@ impl SoftwareRasterizer {
             let tex0 = if params.isp.texture {
                 Some(
                     tex_cache
-                        .get_or_decode(
+                        .get_or_decode_with_extras(
                             params.tcw,
                             params.tsp,
                             scene.text_stride_pixels,
@@ -650,6 +694,7 @@ impl SoftwareRasterizer {
                             vram,
                             palette,
                             dirty,
+                            extras,
                         )
                         .clone(),
                 )
@@ -659,7 +704,7 @@ impl SoftwareRasterizer {
             let tex1 = if params.two_volume && params.isp.texture && has_trans_mods {
                 Some(
                     tex_cache
-                        .get_or_decode(
+                        .get_or_decode_with_extras(
                             params.tcw1,
                             params.tsp1,
                             scene.text_stride_pixels,
@@ -667,6 +712,7 @@ impl SoftwareRasterizer {
                             vram,
                             palette,
                             dirty,
+                            extras,
                         )
                         .clone(),
                 )
@@ -679,15 +725,23 @@ impl SoftwareRasterizer {
             let indices = &scene.indices[start..end];
 
             for tri in indices.as_chunks::<3>().0 {
-                let v0 = scene.vertices[tri[0] as usize];
-                let v1 = scene.vertices[tri[1] as usize];
-                let v2 = scene.vertices[tri[2] as usize];
+                let mut v0 = scene.vertices[tri[0] as usize];
+                let mut v1 = scene.vertices[tri[1] as usize];
+                let mut v2 = scene.vertices[tri[2] as usize];
+                if ws_scale.is_some() {
+                    v0.x = apply_widescreen_x(v0.x, v0.inv_w, vp_w, params.is_sprite, ws_scale);
+                    v1.x = apply_widescreen_x(v1.x, v1.inv_w, vp_w, params.is_sprite, ws_scale);
+                    v2.x = apply_widescreen_x(v2.x, v2.inv_w, vp_w, params.is_sprite, ws_scale);
+                }
 
-                let Some((sign, inv_det, x0, x1, y0, y1)) = setup_triangle(
-                    &v0,
-                    &v1,
-                    &v2,
-                    params,
+                let Some(setup) = setup_triangle(
+                    v0.x,
+                    v0.y,
+                    v1.x,
+                    v1.y,
+                    v2.x,
+                    v2.y,
+                    if params.is_sprite { CullingMode::None } else { params.isp.culling_mode },
                     scene.cull_val,
                     min_x,
                     max_x,
@@ -697,175 +751,194 @@ impl SoftwareRasterizer {
                     continue;
                 };
 
-                for y in y0..=y1 {
+                let mut row_e0 = setup.e0_start;
+                let mut row_e1 = setup.e1_start;
+                let mut row_e2 = setup.e2_start;
+                for y in setup.y0..=setup.y1 {
                     let py = y as f32 + 0.5;
                     let row_base = y * self.width;
-                    for x in x0..=x1 {
-                        if !passes_user_clip(x, y, params) {
-                            continue;
-                        }
-                        let px = x as f32 + 0.5;
-                        let e0 = edge_fn(v1.x, v1.y, v2.x, v2.y, px, py) * sign;
-                        let e1 = edge_fn(v2.x, v2.y, v0.x, v0.y, px, py) * sign;
-                        let e2 = edge_fn(v0.x, v0.y, v1.x, v1.y, px, py) * sign;
-                        if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                            continue;
-                        }
+                    let mut e0 = row_e0;
+                    let mut e1 = row_e1;
+                    let mut e2 = row_e2;
+                    for x in setup.x0..=setup.x1 {
+                        if (e0 + setup.bias0) >= 0
+                            && (e1 + setup.bias1) >= 0
+                            && (e2 + setup.bias2) >= 0
+                            && passes_user_clip(x, y, params)
+                        {
+                            let px = x as f32 + 0.5;
+                            let w0 = e0 as f32 * setup.inv_det;
+                            let w1 = e1 as f32 * setup.inv_det;
+                            let w2 = e2 as f32 * setup.inv_det;
+                            let inv_w = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
+                            let idx = row_base + x;
 
-                        let w0 = e0 * inv_det;
-                        let w1 = e1 * inv_det;
-                        let w2 = e2 * inv_det;
-                        let inv_w = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
-                        let idx = row_base + x;
-
-                        // In hardware autosort mode, translucent polygons always test >= opaque depth.
-                        let depth_ok = if use_oit {
-                            inv_w >= self.depth[idx]
-                        } else {
-                            params.isp.depth_mode.test(inv_w, self.depth[idx])
-                        };
-                        if !depth_ok {
-                            continue;
-                        }
-
-                        let in_trans_mod = has_trans_mods
-                            && (params.shadow_affected || params.two_volume)
-                            && point_inside_modifiers(
-                                px,
-                                py,
-                                inv_w,
-                                &scene.trans_modifiers,
-                                &scene.trans_mod_triangles,
-                            );
-
-                        let mut col = if in_trans_mod && params.two_volume && !scene.simple_shadow {
-                            let (u1, v1_c) = interp_uv_perspective(
-                                v0.u1, v0.v1, v0.inv_w, v1.u1, v1.v1, v1.inv_w, v2.u1, v2.v1,
-                                v2.inv_w, w0, w1, w2, inv_w,
-                            );
-                            let bc1 = if params.isp.gouraud && !params.is_sprite {
-                                lerp3_rgba(
-                                    v0.base_color1,
-                                    v1.base_color1,
-                                    v2.base_color1,
-                                    w0,
-                                    w1,
-                                    w2,
-                                )
+                            // In hardware autosort mode, translucent polygons test >= opaque depth.
+                            let depth_ok = if use_oit {
+                                inv_w >= self.depth[idx]
                             } else {
-                                v2.base_color1
+                                params.isp.depth_mode.test(inv_w, self.depth[idx])
                             };
-                            let oc1 = if params.isp.offset {
-                                lerp3_rgba(
-                                    v0.offset_color1,
-                                    v1.offset_color1,
-                                    v2.offset_color1,
-                                    w0,
-                                    w1,
-                                    w2,
-                                )
-                            } else {
-                                [0.0; 4]
-                            };
-                            shade_fragment(
-                                scene,
-                                params.isp.texture,
-                                params.isp.offset,
-                                params.tsp1,
-                                tex1.as_ref(),
-                                config.texture_filter,
-                                bc1,
-                                oc1,
-                                u1,
-                                v1_c,
-                                inv_w,
-                            )
-                        } else {
-                            let (u, v) = interp_uv_perspective(
-                                v0.u, v0.v, v0.inv_w, v1.u, v1.v, v1.inv_w, v2.u, v2.v, v2.inv_w,
-                                w0, w1, w2, inv_w,
-                            );
-                            let bc = if params.isp.gouraud && !params.is_sprite {
-                                lerp3_rgba(v0.base_color, v1.base_color, v2.base_color, w0, w1, w2)
-                            } else {
-                                v2.base_color
-                            };
-                            let oc = if params.isp.offset {
-                                if params.isp.gouraud && !params.is_sprite {
-                                    lerp3_rgba(
-                                        v0.offset_color,
-                                        v1.offset_color,
-                                        v2.offset_color,
-                                        w0,
-                                        w1,
-                                        w2,
+                            if depth_ok {
+                                let in_trans_mod = has_trans_mods
+                                    && (params.shadow_affected || params.two_volume)
+                                    && point_inside_modifiers(
+                                        px,
+                                        py,
+                                        inv_w,
+                                        &scene.trans_modifiers,
+                                        &scene.trans_mod_triangles,
+                                        vp_w,
+                                        ws_scale,
+                                    );
+
+                                let mut col = if in_trans_mod
+                                    && params.two_volume
+                                    && !scene.simple_shadow
+                                {
+                                    let (u1, v1_c) = interp_uv_perspective(
+                                        v0.u1, v0.v1, v0.inv_w, v1.u1, v1.v1, v1.inv_w, v2.u1,
+                                        v2.v1, v2.inv_w, w0, w1, w2, inv_w,
+                                    );
+                                    let bc1 = if params.isp.gouraud && !params.is_sprite {
+                                        lerp3_rgba(
+                                            v0.base_color1,
+                                            v1.base_color1,
+                                            v2.base_color1,
+                                            w0,
+                                            w1,
+                                            w2,
+                                        )
+                                    } else {
+                                        v2.base_color1
+                                    };
+                                    let oc1 = if params.isp.offset {
+                                        lerp3_rgba(
+                                            v0.offset_color1,
+                                            v1.offset_color1,
+                                            v2.offset_color1,
+                                            w0,
+                                            w1,
+                                            w2,
+                                        )
+                                    } else {
+                                        [0.0; 4]
+                                    };
+                                    shade_fragment(
+                                        scene,
+                                        params.isp.texture,
+                                        params.isp.offset,
+                                        params.tsp1,
+                                        tex1.as_ref(),
+                                        config.texture_filter,
+                                        bc1,
+                                        oc1,
+                                        u1,
+                                        v1_c,
+                                        inv_w,
                                     )
                                 } else {
-                                    v2.offset_color
+                                    let (u, v) = interp_uv_perspective(
+                                        v0.u, v0.v, v0.inv_w, v1.u, v1.v, v1.inv_w, v2.u, v2.v,
+                                        v2.inv_w, w0, w1, w2, inv_w,
+                                    );
+                                    let bc = if params.isp.gouraud && !params.is_sprite {
+                                        lerp3_rgba(
+                                            v0.base_color,
+                                            v1.base_color,
+                                            v2.base_color,
+                                            w0,
+                                            w1,
+                                            w2,
+                                        )
+                                    } else {
+                                        v2.base_color
+                                    };
+                                    let oc = if params.isp.offset {
+                                        if params.isp.gouraud && !params.is_sprite {
+                                            lerp3_rgba(
+                                                v0.offset_color,
+                                                v1.offset_color,
+                                                v2.offset_color,
+                                                w0,
+                                                w1,
+                                                w2,
+                                            )
+                                        } else {
+                                            v2.offset_color
+                                        }
+                                    } else {
+                                        [0.0; 4]
+                                    };
+                                    let mut c = shade_fragment(
+                                        scene,
+                                        params.isp.texture,
+                                        params.isp.offset,
+                                        params.tsp,
+                                        tex0.as_ref(),
+                                        config.texture_filter,
+                                        bc,
+                                        oc,
+                                        u,
+                                        v,
+                                        inv_w,
+                                    );
+                                    if in_trans_mod && params.shadow_affected && scene.simple_shadow
+                                    {
+                                        c[0] *= scene.shadow_scale;
+                                        c[1] *= scene.shadow_scale;
+                                        c[2] *= scene.shadow_scale;
+                                    }
+                                    c
+                                };
+
+                                if in_trans_mod
+                                    && params.shadow_affected
+                                    && scene.simple_shadow
+                                    && params.two_volume
+                                {
+                                    col[0] *= scene.shadow_scale;
+                                    col[1] *= scene.shadow_scale;
+                                    col[2] *= scene.shadow_scale;
                                 }
-                            } else {
-                                [0.0; 4]
-                            };
-                            let mut c = shade_fragment(
-                                scene,
-                                params.isp.texture,
-                                params.isp.offset,
-                                params.tsp,
-                                tex0.as_ref(),
-                                config.texture_filter,
-                                bc,
-                                oc,
-                                u,
-                                v,
-                                inv_w,
-                            );
-                            if in_trans_mod && params.shadow_affected && scene.simple_shadow {
-                                c[0] *= scene.shadow_scale;
-                                c[1] *= scene.shadow_scale;
-                                c[2] *= scene.shadow_scale;
-                            }
-                            c
-                        };
 
-                        if in_trans_mod
-                            && params.shadow_affected
-                            && scene.simple_shadow
-                            && params.two_volume
-                        {
-                            col[0] *= scene.shadow_scale;
-                            col[1] *= scene.shadow_scale;
-                            col[2] *= scene.shadow_scale;
-                        }
-
-                        if use_oit {
-                            let frag_idx = self.oit_arena.len() as u32;
-                            self.oit_arena.push(OitFragment {
-                                inv_w,
-                                seq,
-                                color: col,
-                                src_blend: params.tsp.src_blend,
-                                dst_blend: params.tsp.dst_blend,
-                                src_select: params.tsp.src_select,
-                                dst_select: params.tsp.dst_select,
-                                next: self.oit_head[idx],
-                            });
-                            self.oit_head[idx] = frag_idx;
-                            seq = seq.wrapping_add(1);
-                        } else {
-                            if !params.isp.z_write_disable {
-                                self.depth[idx] = inv_w;
+                                if use_oit {
+                                    let frag_idx = self.oit_arena.len() as u32;
+                                    self.oit_arena.push(OitFragment {
+                                        inv_w,
+                                        seq,
+                                        color: col,
+                                        src_blend: params.tsp.src_blend,
+                                        dst_blend: params.tsp.dst_blend,
+                                        src_select: params.tsp.src_select,
+                                        dst_select: params.tsp.dst_select,
+                                        next: self.oit_head[idx],
+                                    });
+                                    self.oit_head[idx] = frag_idx;
+                                    seq = seq.wrapping_add(1);
+                                } else {
+                                    if !params.isp.z_write_disable {
+                                        self.depth[idx] = inv_w;
+                                    }
+                                    blend_pixel(
+                                        &mut self.primary[idx],
+                                        &mut self.secondary[idx],
+                                        col,
+                                        params.tsp.src_blend,
+                                        params.tsp.dst_blend,
+                                        params.tsp.src_select,
+                                        params.tsp.dst_select,
+                                    );
+                                }
                             }
-                            blend_pixel(
-                                &mut self.primary[idx],
-                                &mut self.secondary[idx],
-                                col,
-                                params.tsp.src_blend,
-                                params.tsp.dst_blend,
-                                params.tsp.src_select,
-                                params.tsp.dst_select,
-                            );
                         }
+                        e0 += setup.step_x0;
+                        e1 += setup.step_x1;
+                        e2 += setup.step_x2;
                     }
+                    row_e0 += setup.step_y0;
+                    row_e1 += setup.step_y1;
+                    row_e2 += setup.step_y2;
                 }
             }
         }
@@ -1195,7 +1268,10 @@ fn quantize_channel(v: f32, max_val: f32, dither: f32) -> u16 {
     (v.clamp(0.0, 1.0) * max_val + dither).round().clamp(0.0, max_val) as u16
 }
 
-fn resolve_clip_bounds(scene: &PvrScene) -> (usize, usize, usize, usize, usize, usize) {
+fn resolve_clip_bounds(
+    scene: &PvrScene,
+    ws_scale: Option<f32>,
+) -> (usize, usize, usize, usize, usize, usize) {
     let (mut min_x, mut max_x) = scene.clip_x;
     let (mut min_y, mut max_y) = scene.clip_y;
     if min_x == 0 && max_x == 0 {
@@ -1210,64 +1286,168 @@ fn resolve_clip_bounds(scene: &PvrScene) -> (usize, usize, usize, usize, usize, 
     if max_y < min_y {
         std::mem::swap(&mut min_y, &mut max_y);
     }
-    let min_x = (min_x as usize).min(1023);
-    let max_x = (max_x as usize).min(1023);
+    let mut min_x = (min_x as usize).min(1023);
+    let mut max_x = (max_x as usize).min(1023);
     let min_y = (min_y as usize).min(1023);
     let max_y = (max_y as usize).min(1023);
     let fb_w = (max_x + 1).clamp(1, 1024);
     let fb_h = (max_y + 1).clamp(1, 1024);
+    if let Some(scale) = ws_scale {
+        // Full-width clips expand across the entire framebuffer; partial clips scale around center.
+        if min_x <= 1 && max_x + 2 >= fb_w {
+            min_x = 0;
+            max_x = fb_w - 1;
+        } else {
+            let center = fb_w as f32 * 0.5;
+            min_x = (center + (min_x as f32 - center) * scale).floor().clamp(0.0, (fb_w - 1) as f32)
+                as usize;
+            max_x = (center + (max_x as f32 - center) * scale).ceil().clamp(0.0, (fb_w - 1) as f32)
+                as usize;
+        }
+    }
     (min_x, max_x, min_y, max_y, fb_w, fb_h)
+}
+
+/// Precomputed 4-bit subpixel (`1/16` px) integer triangle edge setup with exact
+/// Top-Left Fill Rule biases so shared edges in strips and quads have zero 1px
+/// gaps and zero double-blended seams.
+struct TriSetup {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    e0_start: i64,
+    e1_start: i64,
+    e2_start: i64,
+    step_x0: i64,
+    step_x1: i64,
+    step_x2: i64,
+    step_y0: i64,
+    step_y1: i64,
+    step_y2: i64,
+    bias0: i64,
+    bias1: i64,
+    bias2: i64,
+    inv_det: f32,
+}
+
+#[inline]
+fn to_subpixel(v: f32) -> i64 {
+    (v.clamp(-32768.0, 32768.0) * 16.0).round() as i64
+}
+
+#[inline]
+const fn top_left_bias(dx: i64, dy: i64) -> i64 {
+    // In screen space (+X right, +Y down) with CW winding (interior on right):
+    // top edge has dy == 0 && dx > 0; left edge has dy < 0.
+    if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn setup_triangle(
-    v0: &SceneVertex,
-    v1: &SceneVertex,
-    v2: &SceneVertex,
-    params: PolygonParams,
+    v0x: f32,
+    v0y: f32,
+    v1x: f32,
+    v1y: f32,
+    v2x: f32,
+    v2y: f32,
+    culling: CullingMode,
     cull_val: f32,
     min_x: usize,
     max_x: usize,
     min_y: usize,
     max_y: usize,
-) -> Option<(f32, f32, usize, usize, usize, usize)> {
-    let det = edge_fn(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
-    if !det.is_finite() || det.abs() < 1e-6 {
+) -> Option<TriSetup> {
+    if !v0x.is_finite()
+        || !v0y.is_finite()
+        || !v1x.is_finite()
+        || !v1y.is_finite()
+        || !v2x.is_finite()
+        || !v2y.is_finite()
+    {
         return None;
     }
 
-    if !params.is_sprite {
-        match params.isp.culling_mode {
-            CullingMode::None => {}
-            CullingMode::Small => {
-                if det.abs() < cull_val {
-                    return None;
-                }
+    let sx0 = to_subpixel(v0x);
+    let sy0 = to_subpixel(v0y);
+    let sx1 = to_subpixel(v1x);
+    let sy1 = to_subpixel(v1y);
+    let sx2 = to_subpixel(v2x);
+    let sy2 = to_subpixel(v2y);
+
+    let det = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+    if det == 0 {
+        return None;
+    }
+    let det_px = det as f32 / 256.0;
+
+    match culling {
+        CullingMode::None => {}
+        CullingMode::Small => {
+            if det_px.abs() < cull_val {
+                return None;
             }
-            CullingMode::NegativeCcw => {
-                if det < cull_val {
-                    return None;
-                }
+        }
+        CullingMode::NegativeCcw => {
+            if det_px < cull_val {
+                return None;
             }
-            CullingMode::PositiveCw => {
-                if -det < cull_val {
-                    return None;
-                }
+        }
+        CullingMode::PositiveCw => {
+            if -det_px < cull_val {
+                return None;
             }
         }
     }
 
-    let x0 = (v0.x.min(v1.x).min(v2.x).floor() as i32).max(min_x as i32);
-    let x1 = (v0.x.max(v1.x).max(v2.x).ceil() as i32).min(max_x as i32);
-    let y0 = (v0.y.min(v1.y).min(v2.y).floor() as i32).max(min_y as i32);
-    let y1 = (v0.y.max(v1.y).max(v2.y).ceil() as i32).min(max_y as i32);
-    if x1 < x0 || y1 < y0 {
+    let bx0 = (v0x.min(v1x).min(v2x).floor() as i32).max(min_x as i32);
+    let bx1 = (v0x.max(v1x).max(v2x).ceil() as i32).min(max_x as i32);
+    let by0 = (v0y.min(v1y).min(v2y).floor() as i32).max(min_y as i32);
+    let by1 = (v0y.max(v1y).max(v2y).ceil() as i32).min(max_y as i32);
+    if bx1 < bx0 || by1 < by0 {
         return None;
     }
 
-    let sign = if det > 0.0 { 1.0 } else { -1.0 };
-    Some((sign, 1.0 / det.abs(), x0 as usize, x1 as usize, y0 as usize, y1 as usize))
+    let (a0x, a0y, b0x, b0y, a1x, a1y, b1x, b1y, a2x, a2y, b2x, b2y) = if det > 0 {
+        (sx1, sy1, sx2, sy2, sx2, sy2, sx0, sy0, sx0, sy0, sx1, sy1)
+    } else {
+        (sx2, sy2, sx1, sy1, sx0, sy0, sx2, sy2, sx1, sy1, sx0, sy0)
+    };
+
+    let dx0 = b0x - a0x;
+    let dy0 = b0y - a0y;
+    let dx1 = b1x - a1x;
+    let dy1 = b1y - a1y;
+    let dx2 = b2x - a2x;
+    let dy2 = b2y - a2y;
+
+    let px0 = i64::from(bx0) * 16 + 8;
+    let py0 = i64::from(by0) * 16 + 8;
+
+    let e0_start = dx0 * (py0 - a0y) - (px0 - a0x) * dy0;
+    let e1_start = dx1 * (py0 - a1y) - (px0 - a1x) * dy1;
+    let e2_start = dx2 * (py0 - a2y) - (px0 - a2x) * dy2;
+
+    Some(TriSetup {
+        x0: bx0 as usize,
+        x1: bx1 as usize,
+        y0: by0 as usize,
+        y1: by1 as usize,
+        e0_start,
+        e1_start,
+        e2_start,
+        step_x0: -dy0 * 16,
+        step_x1: -dy1 * 16,
+        step_x2: -dy2 * 16,
+        step_y0: dx0 * 16,
+        step_y1: dx1 * 16,
+        step_y2: dx2 * 16,
+        bias0: top_left_bias(dx0, dy0),
+        bias1: top_left_bias(dx1, dy1),
+        bias2: top_left_bias(dx2, dy2),
+        inv_det: 1.0 / (det.unsigned_abs() as f32),
+    })
 }
 
 #[inline]
@@ -1593,25 +1773,53 @@ fn point_inside_modifiers(
     inv_w: f32,
     draws: &[ModifierVolumeDraw],
     tris: &[ModifierTriangle],
+    vp_w: f32,
+    ws_scale: Option<f32>,
 ) -> bool {
+    let spx = to_subpixel(px);
+    let spy = to_subpixel(py);
     let mut inside = false;
     let mut parity = false;
     for draw in draws {
         let start = draw.first_tri as usize;
         let end = (start + draw.tri_count as usize).min(tris.len());
         for tri in &tris[start..end] {
-            let [a, b, c] = tri.verts;
-            let det = edge_fn(a[0], a[1], b[0], b[1], c[0], c[1]);
-            if det.abs() < 1e-6 {
+            let [mut a, mut b, mut c] = tri.verts;
+            if ws_scale.is_some() {
+                a[0] = apply_widescreen_x(a[0], a[2], vp_w, false, ws_scale);
+                b[0] = apply_widescreen_x(b[0], b[2], vp_w, false, ws_scale);
+                c[0] = apply_widescreen_x(c[0], c[2], vp_w, false, ws_scale);
+            }
+            let sx0 = to_subpixel(a[0]);
+            let sy0 = to_subpixel(a[1]);
+            let sx1 = to_subpixel(b[0]);
+            let sy1 = to_subpixel(b[1]);
+            let sx2 = to_subpixel(c[0]);
+            let sy2 = to_subpixel(c[1]);
+            let det = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+            if det == 0 {
                 continue;
             }
-            let sign = if det > 0.0 { 1.0 } else { -1.0 };
-            let e0 = edge_fn(b[0], b[1], c[0], c[1], px, py) * sign;
-            let e1 = edge_fn(c[0], c[1], a[0], a[1], px, py) * sign;
-            let e2 = edge_fn(a[0], a[1], b[0], b[1], px, py) * sign;
-            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
-                let inv_det = 1.0 / det.abs();
-                let z_mod = (e0 * a[2] + e1 * b[2] + e2 * c[2]) * inv_det;
+            let (a0x, a0y, b0x, b0y, a1x, a1y, b1x, b1y, a2x, a2y, b2x, b2y) = if det > 0 {
+                (sx1, sy1, sx2, sy2, sx2, sy2, sx0, sy0, sx0, sy0, sx1, sy1)
+            } else {
+                (sx2, sy2, sx1, sy1, sx0, sy0, sx2, sy2, sx1, sy1, sx0, sy0)
+            };
+            let dx0 = b0x - a0x;
+            let dy0 = b0y - a0y;
+            let dx1 = b1x - a1x;
+            let dy1 = b1y - a1y;
+            let dx2 = b2x - a2x;
+            let dy2 = b2y - a2y;
+            let e0 = dx0 * (spy - a0y) - (spx - a0x) * dy0;
+            let e1 = dx1 * (spy - a1y) - (spx - a1x) * dy1;
+            let e2 = dx2 * (spy - a2y) - (spx - a2x) * dy2;
+            if (e0 + top_left_bias(dx0, dy0)) >= 0
+                && (e1 + top_left_bias(dx1, dy1)) >= 0
+                && (e2 + top_left_bias(dx2, dy2)) >= 0
+            {
+                let inv_det = 1.0 / (det.unsigned_abs() as f32);
+                let z_mod = (e0 as f32 * a[2] + e1 as f32 * b[2] + e2 as f32 * c[2]) * inv_det;
                 if z_mod > inv_w {
                     parity = !parity;
                 }

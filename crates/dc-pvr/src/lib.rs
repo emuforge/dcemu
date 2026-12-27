@@ -49,15 +49,16 @@ pub use scene::{
 };
 pub use ta::{TaPacketEvent, TaParser, decode_uv16, encode_uv16};
 pub use texture::{
-    DecodedTexture, MIP_OFFSET_4B, MIP_OFFSET_8B, MIP_OFFSET_16B, MIP_OFFSET_VQ, TextureCache,
-    TextureCacheKey, VQ_CODEBOOK_BYTES, decode_argb1555, decode_argb4444, decode_palette_entry,
-    decode_rgb565, decode_texture, fnv1a_hash64, mipmap_offset, texture_byte_size, twiddle_index,
+    DecodedTexture, MIP_OFFSET_4B, MIP_OFFSET_8B, MIP_OFFSET_16B, MIP_OFFSET_VQ, RenderExtras,
+    TextureCache, TextureCacheKey, VQ_CODEBOOK_BYTES, apply_widescreen_x, decode_argb1555,
+    decode_argb4444, decode_palette_entry, decode_rgb565, decode_texture, fnv1a_hash64,
+    mipmap_offset, texture_byte_size, twiddle_index,
 };
 pub use vram::{
-    VRAM_MASK, VramDirtyTracker, vram_32_to_64_offset, vram_64_to_32_offset, vram_read_f32_64,
-    vram_read_u8_32, vram_read_u8_64, vram_read_u16_32, vram_read_u16_64, vram_read_u32_32,
-    vram_read_u32_64, vram_write_bytes_32, vram_write_bytes_64, vram_write_u8_32, vram_write_u8_64,
-    vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
+    VRAM_MASK, VramDirtyTracker, vram_32_to_64_offset, vram_64_to_32_offset, vram_read_f32_32,
+    vram_read_f32_64, vram_read_u8_32, vram_read_u8_64, vram_read_u16_32, vram_read_u16_64,
+    vram_read_u32_32, vram_read_u32_64, vram_write_bytes_32, vram_write_bytes_64, vram_write_u8_32,
+    vram_write_u8_64, vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
     write_ta_texture_path,
 };
 pub use yuv::{YuvConverter, yuv_to_rgb};
@@ -159,14 +160,28 @@ impl SoftwarePvrBackend {
     /// Directly renders a pre-built [`PvrScene`] into 32-bit VRAM using this backend's
     /// software rasterizer and texture cache.
     pub fn render_scene(&mut self, scene: &PvrScene, vram: &mut [u8], palette: &[u32; 1024]) {
+        let mut none = RenderExtras::default();
+        self.render_scene_with_extras(scene, vram, palette, &mut none);
+    }
+
+    /// Directly renders a pre-built [`PvrScene`] into 32-bit VRAM with optional
+    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`).
+    pub fn render_scene_with_extras(
+        &mut self,
+        scene: &PvrScene,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        extras: &mut RenderExtras<'_>,
+    ) {
         self.check_palette_hash(palette);
-        self.rasterizer.render_scene(
+        self.rasterizer.render_scene_with_extras(
             scene,
             self.config,
             vram,
             palette,
             &mut self.tex_cache,
             &mut self.dirty,
+            extras,
         );
         self.renders = self.renders.wrapping_add(1);
     }
@@ -620,6 +635,25 @@ impl Pvr {
         self.backend.read_display_rgba(&self.vram, out);
     }
 
+    /// Executes a `STARTRENDER` pass on [`SoftwarePvrBackend`] with optional
+    /// zero-cost extra hooks (`WidescreenHook`, `TexUpscaleHook`, `HdPackHook`),
+    /// raising `END_OF_RENDER` IRQs on completion.
+    pub fn start_render_with_extras(
+        &mut self,
+        irqs: &mut dyn IrqController,
+        extras: &mut RenderExtras<'_>,
+    ) {
+        let regs_snap = self.pvr_regs();
+        self.scene.populate_render_state(&regs_snap, &self.vram);
+        if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
+            sw.sync_regs(&regs_snap);
+            sw.render_scene_with_extras(&self.scene, &mut self.vram, &self.palette, extras);
+        } else {
+            self.backend.start_render(&mut self.vram, &self.palette);
+        }
+        irqs.raise_normal(PVR_RENDER_DONE_ALL);
+    }
+
     fn sync_backend_regs(&mut self) {
         let snap = self.pvr_regs();
         if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
@@ -927,7 +961,8 @@ mod tests {
         assert!((d_vert.u - 0.0).abs() < 1e-4 && (d_vert.v - 1.0).abs() < 1e-4);
         assert!((d_vert.inv_w - 0.5).abs() < 1e-6);
 
-        // 4. Modifier Volume (List 1, InclusionLast)
+        // 4. Close Opaque list before opening Modifier Volume (List 1, InclusionLast)
+        parser.submit_packet(&make_eol(), &mut scene);
         let mg = make_poly_global_32(ListType::OpaqueModifier, 1 << 6, 1 << 29, 0, 0);
         parser.submit_packet(&mg, &mut scene);
         let mut m1 = [0u8; 32];
@@ -1466,25 +1501,25 @@ mod tests {
         let fb_addr = 0x0010_0000u32;
         setup_64x64_rgb565_pvr(&mut pvr, &mut irqs, fb_addr);
 
-        // 1. Program a solid dark-gray ISP_BACKGND_T background plane in 64-bit VRAM.
+        // 1. Program a solid dark-gray ISP_BACKGND_T background plane in 32-bit VRAM.
         let param_base = 0x0005_0000u32;
         pvr.write_reg(reg_offset::PARAM_BASE, param_base, &mut irqs);
         // word_off = 0, skip = 1 (bit 24)
         pvr.write_reg(reg_offset::ISP_BACKGND_T, 1 << 24, &mut irqs);
         pvr.write_reg(reg_offset::ISP_BACKGND_D, 0.01f32.to_bits(), &mut irqs);
-        vram_write_u32_64(&mut pvr.vram, param_base, 0); // ISP
-        vram_write_u32_64(&mut pvr.vram, param_base + 4, (FogMode::Disabled as u32) << 22); // TSP
-        vram_write_u32_64(&mut pvr.vram, param_base + 8, 0); // TCW
+        vram_write_u32_32(&mut pvr.vram, param_base, 0); // ISP
+        vram_write_u32_32(&mut pvr.vram, param_base + 4, (FogMode::Disabled as u32) << 22); // TSP
+        vram_write_u32_32(&mut pvr.vram, param_base + 8, 0); // TCW
         for vi in 0..3u32 {
             let va = param_base + 12 + vi * 16;
-            vram_write_u32_64(&mut pvr.vram, va, (if vi == 2 { 64.0f32 } else { 0.0 }).to_bits());
-            vram_write_u32_64(
+            vram_write_u32_32(&mut pvr.vram, va, (if vi == 2 { 64.0f32 } else { 0.0 }).to_bits());
+            vram_write_u32_32(
                 &mut pvr.vram,
                 va + 4,
                 (if vi == 1 { 64.0f32 } else { 0.0 }).to_bits(),
             );
-            vram_write_u32_64(&mut pvr.vram, va + 8, 0.01f32.to_bits());
-            vram_write_u32_64(&mut pvr.vram, va + 12, 0xFF40_4040); // Gray (64,64,64)
+            vram_write_u32_32(&mut pvr.vram, va + 8, 0.01f32.to_bits());
+            vram_write_u32_32(&mut pvr.vram, va + 12, 0xFF40_4040); // Gray (64,64,64)
         }
 
         // 2. Program Table Fog: pure white fog, density = 1.0 (mant=128, exp=0), table[0] = 0x8080 (50% fog).
@@ -1772,5 +1807,322 @@ mod tests {
         // SOFTRESET clears scene cleanly.
         pvr.write_reg(reg_offset::SOFTRESET, 3, &mut irqs);
         assert_eq!(pvr.scene.total_triangles(), 0);
+    }
+
+    #[test]
+    fn rasterizer_top_left_fill_rule_zero_quad_diagonal_seam() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+        let fb = 0x0010_0000u32;
+        setup_64x64_rgb565_pvr(&mut pvr, &mut irqs, fb);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x0000_0000, &mut irqs);
+
+        let isp = (DepthMode::GreaterOrEqual as u32) << 29;
+        let tsp_op = (FogMode::Disabled as u32) << 22;
+
+        // 1. Opaque 4-vertex strip quad covering [4..28) x [4..28) in pure red.
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::Opaque, 1 << 1, isp, tsp_op, 0),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(&make_vertex_type0(4.0, 4.0, 0.5, 0xFFFF_0000, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(28.0, 4.0, 0.5, 0xFFFF_0000, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(4.0, 28.0, 0.5, 0xFFFF_0000, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(28.0, 28.0, 0.5, 0xFFFF_0000, true), &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        // 2. Translucent 50% white 4-vertex strip quad covering [32..56) x [4..28) over black.
+        // Without top-left fill rule, the shared diagonal is double-blended (~192 instead of ~128)!
+        let tsp_tr = ((BlendFactor::SrcAlpha as u32) << 29)
+            | ((BlendFactor::InvSrcAlpha as u32) << 26)
+            | ((FogMode::Disabled as u32) << 22)
+            | (1 << 20);
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::Translucent, 1 << 1, isp, tsp_tr, 0),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(&make_vertex_type0(32.0, 4.0, 0.6, 0x80FF_FFFF, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(56.0, 4.0, 0.6, 0x80FF_FFFF, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(32.0, 28.0, 0.6, 0x80FF_FFFF, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(56.0, 28.0, 0.6, 0x80FF_FFFF, true), &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+
+        // Every single pixel inside the opaque quad must be solid red (zero 1px gaps).
+        for y in 4..28 {
+            for x in 4..28 {
+                let c = px(x, y);
+                assert!(c[0] > 240 && c[1] < 10 && c[2] < 10, "opaque seam at ({x},{y}): {c:?}");
+            }
+        }
+
+        // Every single pixel inside the translucent 50% white quad must be uniform ~128 gray
+        // (zero gaps = 0 and zero double-blended diagonal seam = ~192!).
+        for y in 4..28 {
+            for x in 32..56 {
+                let c = px(x, y);
+                assert!(
+                    (115..=142).contains(&c[0])
+                        && (115..=142).contains(&c[1])
+                        && (115..=142).contains(&c[2]),
+                    "translucent diagonal seam/gap at ({x},{y}): {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_plane_32bit_vram_bank0_and_bank1() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+        let fb = 0x0010_0000u32;
+        setup_64x64_rgb565_pvr(&mut pvr, &mut irqs, fb);
+
+        // Verify both Bank 0 (0x0000_0000) and Bank 1 (0x0040_0000) PARAM_BASE background planes.
+        for (param_base, bg_col, expect_rgb) in [
+            (0x0000_0000u32, 0xFFFF_C500u32, (255u8, 197u8, 0u8)), // Crazy Taxi yellow
+            (0x0040_0000u32, 0xFF28_2828u32, (40u8, 40u8, 40u8)),  // MvC1 dark gray
+        ] {
+            pvr.write_reg(reg_offset::PARAM_BASE, param_base, &mut irqs);
+            pvr.write_reg(reg_offset::ISP_BACKGND_T, 1 << 24, &mut irqs); // skip=1
+            pvr.write_reg(reg_offset::ISP_BACKGND_D, 1e-5f32.to_bits(), &mut irqs);
+            vram_write_u32_32(&mut pvr.vram, param_base, 0x8080_0000);
+            vram_write_u32_32(&mut pvr.vram, param_base + 4, 0x2088_0440); // Fog disabled
+            vram_write_u32_32(&mut pvr.vram, param_base + 8, 0);
+            for (vi, &(vx, vy)) in [(0.0f32, 0.0f32), (64.0, 0.0), (0.0, 64.0)].iter().enumerate() {
+                let va = param_base + 12 + (vi as u32) * 16;
+                vram_write_u32_32(&mut pvr.vram, va, vx.to_bits());
+                vram_write_u32_32(&mut pvr.vram, va + 4, vy.to_bits());
+                vram_write_u32_32(&mut pvr.vram, va + 8, 1e-5f32.to_bits());
+                vram_write_u32_32(&mut pvr.vram, va + 12, bg_col);
+            }
+            pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+            let mut frame = PvrFrame::default();
+            pvr.read_display_rgba(&mut frame);
+            let c = &frame.rgba[0..4];
+            assert!(
+                c[0].abs_diff(expect_rgb.0) <= 10
+                    && c[1].abs_diff(expect_rgb.1) <= 10
+                    && c[2].abs_diff(expect_rgb.2) <= 10,
+                "param_base={param_base:#x}: expected ~{expect_rgb:?}, got {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_extras_widescreen_hd_pack_and_tex_upscale() {
+        use dc_bus::extras::{HdPackHook, TexUpscaleHook, TextureKey, WidescreenHook};
+
+        struct MockWidescreen;
+        impl WidescreenHook for MockWidescreen {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn preferred_aspect(&self) -> Option<f64> {
+                Some(16.0 / 9.0)
+            }
+            fn horizontal_scale(&self) -> f32 {
+                0.75
+            }
+        }
+        struct MockHdPack {
+            calls: usize,
+        }
+        impl HdPackHook for MockHdPack {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn lookup(&mut self, _key: TextureKey) -> Option<(u32, u32, Vec<u8>)> {
+                self.calls += 1;
+                // Replace with solid magenta 16x16 texture.
+                let mut rgba = vec![0u8; 16 * 16 * 4];
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    *px = [255, 0, 255, 255];
+                }
+                Some((16, 16, rgba))
+            }
+        }
+        struct MockUpscaler {
+            calls: usize,
+        }
+        impl TexUpscaleHook for MockUpscaler {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn upscale(&mut self, key: TextureKey, _rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+                self.calls += 1;
+                let nw = u32::from(key.width) * 2;
+                let nh = u32::from(key.height) * 2;
+                let mut out = vec![0u8; (nw * nh * 4) as usize];
+                for px in out.as_chunks_mut::<4>().0 {
+                    *px = [0, 255, 255, 255]; // Cyan upscaled marker
+                }
+                Some((nw, nh, out))
+            }
+        }
+
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+        let fb = 0x0010_0000u32;
+        setup_64x64_rgb565_pvr(&mut pvr, &mut irqs, fb);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0, &mut irqs);
+
+        // Upload 8x8 red non-twiddled RGB565 texture at 64-bit VRAM 0x0008_0000.
+        let tex_addr = 0x0008_0000u32;
+        for i in 0..64u32 {
+            vram_write_u16_64(&mut pvr.vram, tex_addr + i * 2, 0xF800);
+        }
+
+        // Textured 3D quad covering x=[0..64], y=[0..32], z=0.5 (under 0.75 widescreen -> x=[8..56]).
+        let isp_tex = ((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 25);
+        let tsp_tex = ((FogMode::Disabled as u32) << 22) | ((ShadingMode::Decal as u32) << 6);
+        let tcw_tex = (1 << 27) | (1 << 26) | (tex_addr >> 3);
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::Opaque, 1 << 3, isp_tex, tsp_tex, tcw_tex),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(0.0, 0.0, 0.5, 0.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(64.0, 0.0, 0.5, 1.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(0.0, 32.0, 0.5, 0.0, 1.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(64.0, 32.0, 0.5, 1.0, 1.0, 0xFFFF_FFFF, 0, true),
+            &mut irqs,
+        );
+        // 2D near-plane HUD quad covering x=[0..64], y=[40..60], z=1.0 (preserved across full width!).
+        let isp_hud = (DepthMode::GreaterOrEqual as u32) << 29;
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::Opaque, 0, isp_hud, tsp_tex, 0),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 40.0, 1.0, 0xFF00_FF00, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(64.0, 40.0, 1.0, 0xFF00_FF00, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 60.0, 1.0, 0xFF00_FF00, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(64.0, 60.0, 1.0, 0xFF00_FF00, true), &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        // Pass 1: Widescreen + HD Pack + Upscaler (HD pack wins, upscaler skipped, cached on 2nd frame!).
+        let ws = MockWidescreen;
+        let mut hd = MockHdPack { calls: 0 };
+        let mut up = MockUpscaler { calls: 0 };
+        {
+            let mut extras = RenderExtras {
+                widescreen: Some(&ws),
+                tex_upscale: Some(&mut up),
+                hd_packs: Some(&mut hd),
+            };
+            pvr.start_render_with_extras(&mut irqs, &mut extras);
+            pvr.start_render_with_extras(&mut irqs, &mut extras);
+        }
+        assert_eq!(hd.calls, 1, "HD pack lookup must be cached across frames");
+        assert_eq!(up.calls, 0, "upscaler must be skipped when HD pack replaced texture");
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+        // Widescreen squeezed 3D quad [0..64] -> [8..56]: (2, 16) is black, (32, 16) is HD magenta!
+        assert_eq!(px(2, 16), [0, 0, 0, 255]);
+        assert!(px(32, 16)[0] > 240 && px(32, 16)[2] > 240);
+        // 2D near-plane HUD (inv_w=1.0) is preserved at x=2 (green)!
+        assert!(px(2, 50)[1] > 240);
+
+        // Pass 2: Upscaler only (no HD pack) -> texture becomes cyan and cached!
+        {
+            let mut extras =
+                RenderExtras { widescreen: None, tex_upscale: Some(&mut up), hd_packs: None };
+            pvr.start_render_with_extras(&mut irqs, &mut extras);
+            pvr.start_render_with_extras(&mut irqs, &mut extras);
+        }
+        assert_eq!(up.calls, 1, "upscaler result must be cached across frames");
+        pvr.read_display_rgba(&mut frame);
+        let c = [
+            frame.rgba[(16 * 64 + 2) * 4],
+            frame.rgba[(16 * 64 + 2) * 4 + 1],
+            frame.rgba[(16 * 64 + 2) * 4 + 2],
+        ];
+        assert!(c[0] < 10 && c[1] > 240 && c[2] > 240, "expected upscaled cyan at x=2, got {c:?}");
+    }
+
+    #[test]
+    fn ta_latches_list_type_on_first_global_until_end_of_list() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+
+        // Open a Translucent list (PCW[26:24] = 2).
+        let isp = (DepthMode::GreaterOrEqual as u32) << 29;
+        let tsp = (4 << 29) | (5 << 26);
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::Translucent, 0, isp, tsp, 0),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 0.0, 0.5, 0x80FF_0000, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(10.0, 0.0, 0.5, 0x80FF_0000, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 10.0, 0.5, 0x80FF_0000, true), &mut irqs);
+
+        // Subsequent 32B Poly Global leaves PCW[26:24] = 0 (Opaque) as Kamui/Shinobi games do.
+        pvr.submit_ta_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(10.0, 0.0, 0.5, 0x8000_FF00, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(20.0, 0.0, 0.5, 0x8000_FF00, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(10.0, 10.0, 0.5, 0x8000_FF00, true), &mut irqs);
+
+        // Subsequent 64B Poly Global (Intensity1 + Offset) also leaves PCW[26:24] = 0.
+        let mut g64_a = [0u8; 32];
+        write_u32_le(&mut g64_a, 0, (4 << 29) | (2 << 4) | (1 << 2));
+        write_u32_le(&mut g64_a, 4, isp);
+        write_u32_le(&mut g64_a, 8, tsp);
+        let mut g64_b = [0u8; 32];
+        write_f32_le(&mut g64_b, 0, 1.0);
+        write_f32_le(&mut g64_b, 4, 1.0);
+        pvr.submit_ta_packet(&g64_a, &mut irqs);
+        pvr.submit_ta_packet(&g64_b, &mut irqs);
+
+        // Subsequent Sprite Global also leaves PCW[26:24] = 0.
+        let mut spr = [0u8; 32];
+        write_u32_le(&mut spr, 0, 5 << 29);
+        write_u32_le(&mut spr, 4, isp);
+        write_u32_le(&mut spr, 8, tsp);
+        write_u32_le(&mut spr, 16, 0x8000_00FF);
+        pvr.submit_ta_packet(&spr, &mut irqs);
+
+        // End of List must fire TA_TRANS_DONE (0x200), NOT TA_OPAQUE_DONE (0x80)!
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+        assert_ne!(irqs.normal & istnrm::TA_TRANS_DONE, 0);
+        assert_eq!(irqs.normal & istnrm::TA_OPAQUE_DONE, 0);
+        assert!(pvr.scene.opaque.is_empty());
+        assert_eq!(pvr.scene.translucent.len(), 4);
+
+        // Next list: TranslucentModifier (3), followed by a second global with OpaqueModifier (1).
+        irqs.normal = 0;
+        let mut mod_open = [0u8; 32];
+        write_u32_le(&mut mod_open, 0, (4 << 29) | (3 << 24));
+        let mut mod_cont = [0u8; 32];
+        write_u32_le(&mut mod_cont, 0, (4 << 29) | (1 << 24));
+        pvr.submit_ta_packet(&mod_open, &mut irqs);
+        pvr.submit_ta_packet(&mod_cont, &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+        assert_ne!(irqs.normal & istnrm::TA_TRANS_MOD_DONE, 0);
+        assert_eq!(irqs.normal & istnrm::TA_OPAQUE_MOD_DONE, 0);
+        assert!(pvr.scene.opaque_modifiers.is_empty());
+        assert_eq!(pvr.scene.trans_modifiers.len(), 2);
     }
 }

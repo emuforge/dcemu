@@ -682,7 +682,7 @@ impl DcConsole {
         let vmu_b_copy = machine.maple.vmu_flash(MaplePort::B).map(|s| s.to_vec());
 
         let shared = Arc::new(SharedState {
-            gate: Mutex::new(GateState { running: false, quit: false, paused_ack: true }),
+            gate: Mutex::new(GateState { running: true, quit: false, paused_ack: false }),
             cvar: Condvar::new(),
             input: Mutex::new([ControllerInput::default(); PLAYERS]),
             rumble: Mutex::new([RumbleState::default(); PLAYERS]),
@@ -1139,13 +1139,13 @@ impl Console for DcConsole {
 
         if let Some((w, h)) = shown_cpu {
             let needed = (w * h * 4) as usize;
-            if self.present_rgba.len() >= needed {
+            if w > 0 && h > 0 && self.present_rgba.len() >= needed {
                 let dst = screen.pixels(w, h);
                 if dst.len() == needed {
                     dst.copy_from_slice(&self.present_rgba[..needed]);
                 }
+                self.last_size = (w, h);
             }
-            self.last_size = (w, h);
         }
         Ok(())
     }

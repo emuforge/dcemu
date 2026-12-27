@@ -14,7 +14,9 @@ use std::process::ExitCode;
 
 use dc_bus::IrqController;
 use dc_bus::config::{CpuMode, GpuMode, PowerOn};
-use dc_bus::traits::{DiscFormat, PvrBackend, PvrFrame};
+use dc_bus::traits::{
+    ControllerInput, DiscFormat, MaplePort, PvrBackend, PvrFrame, controller_buttons,
+};
 use dc_core::Machine;
 use dc_core::identify::identify_path;
 use dc_hdpacks::HdPacks;
@@ -75,6 +77,7 @@ struct RunOpts {
     dump_textures_dir: Option<PathBuf>,
     screenshot_at: Vec<u64>,
     screenshot_dir: Option<PathBuf>,
+    taps: Vec<(u16, u64)>,
     trace_syscalls: bool,
     firmware_path: Option<PathBuf>,
 }
@@ -94,6 +97,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         dump_textures_dir: None,
         screenshot_at: Vec::new(),
         screenshot_dir: None,
+        taps: Vec::new(),
         trace_syscalls: false,
         firmware_path: None,
     };
@@ -189,6 +193,32 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
             "--dump-textures" => {
                 let val = rest.get(i + 1).ok_or("--dump-textures requires a directory")?;
                 opts.dump_textures_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--tap" => {
+                let val = rest.get(i + 1).ok_or("--tap requires BTN:FRAME")?;
+                for part in val.split(',') {
+                    let (btn_s, frame_s) = part
+                        .trim()
+                        .split_once(':')
+                        .ok_or_else(|| format!("invalid --tap '{part}' (expected BTN:FRAME)"))?;
+                    let mask = match btn_s.to_ascii_uppercase().as_str() {
+                        "START" => controller_buttons::START,
+                        "A" => controller_buttons::A,
+                        "B" => controller_buttons::B,
+                        "X" => controller_buttons::X,
+                        "Y" => controller_buttons::Y,
+                        "UP" => controller_buttons::UP,
+                        "DOWN" => controller_buttons::DOWN,
+                        "LEFT" => controller_buttons::LEFT,
+                        "RIGHT" => controller_buttons::RIGHT,
+                        _ => return Err(format!("unknown button '{btn_s}' in --tap")),
+                    };
+                    let f: u64 = frame_s
+                        .parse()
+                        .map_err(|_| format!("invalid frame '{frame_s}' in --tap"))?;
+                    opts.taps.push((mask, f));
+                }
                 i += 2;
             }
             "--screenshot-at" => {
@@ -323,6 +353,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let start_t = std::time::Instant::now();
 
     for f in 1..=opts.frames {
+        if !opts.taps.is_empty() {
+            let mut buttons = 0u16;
+            for &(mask, start_f) in &opts.taps {
+                if f >= start_f && f < start_f + 10 {
+                    buttons |= mask;
+                }
+            }
+            machine.set_controller(MaplePort::A, ControllerInput { buttons, ..Default::default() });
+        }
         machine.run_frame();
         if opts.screenshot_at.contains(&f)
             && let Some(dir) = opts.screenshot_dir.as_ref()

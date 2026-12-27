@@ -2408,4 +2408,84 @@ mod tests {
             cache.get_or_decode(tcw_sub5, tsp, 0, PaletteFormat::Argb1555, &vram, &palette, &dirty);
         assert_eq!(cache.stats(), (1, 3));
     }
+
+    #[test]
+    fn rgb888_and_rgb0888_writeback_and_scanout_match_re2_wince() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Exact Resident Evil 2 (WinCE) 640x480 24-bit RGB888 register configuration:
+        // FB_W_CTRL=4 (Rgb888), FB_W_LINESTRIDE=0xF0 (240 * 8 = 1920 bytes),
+        // FB_R_CTRL=0x0080_0009 (enable + Rgb888 + vclk_div),
+        // FB_R_SIZE=0x0017_7DDF (ww=480 words = 1920 bytes, h=480, mod=1),
+        // progressive SPG_CONTROL=0x100, SCALER_CTL=0x400, non-zero FB_W_SOF2/FB_R_SOF2.
+        let sof1 = 0x0010_7280u32;
+        let sof2 = 0x0010_7A00u32; // +1920 bytes
+        pvr.write_reg(reg_offset::FB_X_CLIP, 639 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 479 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, sof1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF2, sof2, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0004, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 0x0000_00F0, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, sof1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF2, sof2, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 0x0080_0009, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, 0x0017_7DDF, &mut irqs);
+        pvr.write_reg(reg_offset::SPG_CONTROL, 0x0000_0100, &mut irqs);
+        pvr.write_reg(reg_offset::SCALER_CTL, 0x0000_0400, &mut irqs);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x0018_2838, &mut irqs);
+        pvr.write_reg(reg_offset::ISP_BACKGND_D, 0.0f32.to_bits(), &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+
+        // Draw a red left bar (0..200) and a bright yellow right bar (440..640).
+        let isp = (DepthMode::GreaterOrEqual as u32) << 29;
+        let tsp = (FogMode::Disabled as u32) << 22;
+        pvr.submit_ta_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 0.0, 0.5, 0xFFE0_2010, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(200.0, 0.0, 0.5, 0xFFE0_2010, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(0.0, 480.0, 0.5, 0xFFE0_2010, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(200.0, 480.0, 0.5, 0xFFE0_2010, true), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(440.0, 0.0, 0.5, 0xFFF0_D020, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(640.0, 0.0, 0.5, 0xFFF0_D020, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(440.0, 480.0, 0.5, 0xFFF0_D020, false), &mut irqs);
+        pvr.submit_ta_packet(&make_vertex_type0(640.0, 480.0, 0.5, 0xFFF0_D020, true), &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        assert_eq!((frame.width, frame.height), (640, 480));
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 640 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+        // Exact 24-bit RGB888 colors at top, middle, and bottom rows (zero stride drift).
+        for y in [10usize, 240, 470] {
+            assert_eq!(px(100, y), [0xE0, 0x20, 0x10, 0xFF], "left red bar at y={y}");
+            assert_eq!(px(320, y), [0x18, 0x28, 0x38, 0xFF], "center background at y={y}");
+            assert_eq!(px(540, y), [0xF0, 0xD0, 0x20, 0xFF], "right yellow bar at y={y}");
+        }
+
+        // Also verify 32-bit Krgb0888 writeback + Rgb0888 scanout round-trip at 64x64.
+        let sof32 = 0x0020_0000u32;
+        pvr.write_reg(reg_offset::FB_X_CLIP, 63 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 63 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, sof32, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0005, &mut irqs); // Krgb0888
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, (64 * 4) / 8, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, sof32, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 1 | (3 << 2), &mut irqs); // enable + Rgb0888
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 63, &mut irqs);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x0033_6699, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        pvr.read_display_rgba(&mut frame);
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert_eq!(&frame.rgba[0..4], &[0x33, 0x66, 0x99, 0xFF]);
+        assert_eq!(
+            &frame.rgba[(63 * 64 + 63) * 4..(63 * 64 + 63) * 4 + 4],
+            &[0x33, 0x66, 0x99, 0xFF]
+        );
+    }
 }

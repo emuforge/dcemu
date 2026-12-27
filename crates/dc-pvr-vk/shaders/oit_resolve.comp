@@ -1,0 +1,93 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D u_color;
+layout(set = 0, binding = 1) readonly buffer OitHeads {
+    uint heads[];
+} oit_heads;
+layout(set = 0, binding = 2) readonly buffer OitNodes {
+    uvec4 nodes[];
+} oit_nodes;
+
+layout(push_constant) uniform Push {
+    uvec4 dims; // (width, height, 0, 0)
+} pc;
+
+const int MAX_LAYERS = 32;
+
+vec4 eval_factor(uint factor, vec4 src, vec4 dst, bool is_src) {
+    if (factor == 0u) return vec4(0.0);
+    if (factor == 1u) return vec4(1.0);
+    if (factor == 2u) return is_src ? dst : src;
+    if (factor == 3u) return vec4(1.0) - (is_src ? dst : src);
+    if (factor == 4u) return vec4(src.a);
+    if (factor == 5u) return vec4(1.0 - src.a);
+    if (factor == 6u) return vec4(dst.a);
+    return vec4(1.0 - dst.a);
+}
+
+void main() {
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    if (coord.x >= pc.dims.x || coord.y >= pc.dims.y) {
+        return;
+    }
+
+    uint px = coord.y * pc.dims.x + coord.x;
+    uint head = oit_heads.heads[px];
+    if (head == 0xFFFFFFFFu) {
+        return;
+    }
+
+    uvec4 frags[MAX_LAYERS];
+    int n = 0;
+    while (head != 0xFFFFFFFFu && n < MAX_LAYERS) {
+        uvec4 node = oit_nodes.nodes[head];
+        frags[n] = node;
+        n++;
+        head = node.w;
+    }
+
+    // Insertion sort ascending by (inv_w, seq): smallest 1/W (farthest) blends first.
+    for (int i = 1; i < n; i++) {
+        uvec4 key = frags[i];
+        float key_z = uintBitsToFloat(key.x);
+        uint key_seq = key.z >> 8;
+        int j = i - 1;
+        while (j >= 0) {
+            float jz = uintBitsToFloat(frags[j].x);
+            uint jseq = frags[j].z >> 8;
+            if (jz > key_z || (jz == key_z && jseq > key_seq)) {
+                frags[j + 1] = frags[j];
+                j--;
+            } else {
+                break;
+            }
+        }
+        frags[j + 1] = key;
+    }
+
+    vec4 prim = imageLoad(u_color, ivec2(coord));
+    vec4 sec = vec4(0.0);
+
+    for (int i = 0; i < n; i++) {
+        vec4 frag_col = unpackUnorm4x8(frags[i].y);
+        uint meta = frags[i].z;
+        uint src_f = meta & 7u;
+        uint dst_f = (meta >> 3) & 7u;
+        bool src_sel = (meta & (1u << 6)) != 0u;
+        bool dst_sel = (meta & (1u << 7)) != 0u;
+
+        vec4 src = src_sel ? sec : frag_col;
+        vec4 dst = dst_sel ? sec : prim;
+        vec4 sf = eval_factor(src_f, src, dst, true);
+        vec4 df = eval_factor(dst_f, src, dst, false);
+        vec4 blended = clamp(src * sf + dst * df, 0.0, 1.0);
+        if (dst_sel) {
+            sec = blended;
+        } else {
+            prim = blended;
+        }
+    }
+
+    imageStore(u_color, ivec2(coord), prim);
+}

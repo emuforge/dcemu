@@ -1,111 +1,175 @@
 //! Vulkan 1.1 hardware PowerVR2 CLX2 renderer implementing
 //! [`dc_bus::PvrBackend`].
 //!
-//! Designed around the same architecture as `ps2-gs-vk` and `ps1-gpu-vk`:
-//! - Per-pixel Order-Independent Transparency (OIT) matching PowerVR2 hardware
-//!   per-pixel translucency sorting.
-//! - Configurable `1x..=8x` internal resolution, FXAA, and `2x..=16x`
-//!   anisotropic filtering.
+//! Architecture:
+//! - Consumes `dc_pvr`'s [`PvrScene`], [`PvrRegs`], [`TaParser`], and
+//!   [`TextureCache`] directly so TA packet parsing and PowerVR2 texture
+//!   decoding are never duplicated.
+//! - True per-pixel Order-Independent Transparency (OIT) via GPU linked-list
+//!   A-buffer (`oit_capture.frag` + `oit_resolve.comp`) matching PowerVR2
+//!   hardware per-pixel translucency autosorting, with fast hardware-blended
+//!   pre-sorted fallback.
+//! - Hardware stencil modifier volumes (Cheap Shadow & Two-Volume shading),
+//!   configurable `1x..=8x` internal render scale, FXAA compute post-process,
+//!   and `1x..=16x` anisotropic filtering.
+//! - Direct 2D CPU framebuffer (`FB_R_SOF`) upload when games/BIOS write to
+//!   32-bit VRAM without calling `STARTRENDER`, plus 1x VRAM writeback for
+//!   render-to-texture readback.
 //! - Unix zero-copy Vulkan-to-OpenGL external-memory buffer ring
-//!   ([`SharedBufferExport`] / [`SharedPresent`]) and DMA-BUF zero-copy
-//!   presentation ([`DmabufFrame`]) for `forge-app`'s `Screen` sharing path.
+//!   ([`SharedBufferExport`] / [`SharedPresent`]) and Linux DRM PRIME DMA-BUF
+//!   zero-copy presentation ([`DmabufFrame`]).
 #![deny(unsafe_code)]
 
-use std::any::Any;
+mod renderer;
+mod shaders;
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
+mod share;
+mod vulkan;
+
+use std::any::Any;
 
 use dc_bus::config::PvrRenderConfig;
 use dc_bus::traits::{PvrBackend, PvrFrame};
+use dc_pvr::{PvrRegs, PvrScene, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba};
 
-/// Exported Vulkan device memory buffer and sync semaphores handed once to
-/// `forge-app`'s `Screen::share` on Unix.
+use crate::renderer::VkPvrRenderer;
 #[cfg(unix)]
-#[derive(Debug)]
-pub struct SharedBufferExport {
-    /// Unique buffer id referenced by [`SharedFrame::id`].
-    pub id: u32,
-    /// Exported opaque device memory FD (`VK_KHR_external_memory_fd`).
-    pub memory: OwnedFd,
-    /// Allocation size in bytes.
-    pub allocation: u64,
-    /// Buffer size in bytes.
-    pub size: u64,
-    /// Dedicated allocation flag.
-    pub dedicated: bool,
-    /// Signaled by Vulkan when the rendered frame is ready.
-    pub ready: OwnedFd,
-    /// Signaled by the host when it finishes displaying the buffer.
-    pub released: OwnedFd,
-}
+pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
+pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 
-/// Picture coordinates inside a previously exported [`SharedBufferExport`].
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SharedFrame {
-    /// Buffer id matching [`SharedBufferExport::id`].
-    pub id: u32,
-    /// Output width and height in pixels.
-    pub size: (u32, u32),
-    /// Byte offset of the first row inside the buffer.
-    pub offset: u64,
-    /// Row stride in bytes (`width * 4`).
-    pub stride: u32,
-}
-
-/// Output of one zero-copy Vulkan external-memory presentation step.
-#[cfg(unix)]
-#[derive(Debug)]
-pub struct SharedPresent {
-    /// Newly created or resized buffers to import via `Screen::share`.
-    pub new_buffers: Vec<SharedBufferExport>,
-    /// The frame just rendered into one of the shared buffers.
-    pub frame: SharedFrame,
-}
-
-/// Zero-copy DMA-BUF exported frame handed to `forge-app`'s `Screen::dmabuf` /
-/// `Screen::dmabuf_push` on Unix.
-#[cfg(unix)]
-#[derive(Debug)]
-pub struct DmabufFrame {
-    /// Ring slot id returned via release tracking.
-    pub id: u32,
-    /// Linear DMA-BUF file descriptor (`VK_EXT_external_memory_dma_buf`).
-    pub fd: OwnedFd,
-    /// Output width and height in pixels.
-    pub size: (u32, u32),
-    /// Byte offset of the first row inside the DMA-BUF.
-    pub offset: u64,
-    /// Row stride in bytes.
-    pub stride: u32,
-}
-
-/// Vulkan 1.1 hardware PowerVR2 backend.
-///
-/// Milestone 1 scaffold: probes Vulkan entry availability via `ash` and exposes
-/// the frozen sharing and [`PvrBackend`] contracts for parallel Milestone 4
-/// implementation.
+/// Vulkan 1.1 hardware PowerVR2 CLX2 backend implementing [`dc_bus::PvrBackend`].
 pub struct VulkanPvrBackend {
     config: PvrRenderConfig,
-    fallback: dc_pvr::SoftwarePvrBackend,
+    regs: PvrRegs,
+    ta: TaParser,
+    scene: PvrScene,
+    tex_cache: TextureCache,
+    dirty: VramDirtyTracker,
+    last_palette_hash: u64,
+    renderer: VkPvrRenderer,
+    /// True after a 3D `STARTRENDER` until overwritten by a direct CPU write into `FB_R_SOF`.
+    has_3d_frame: bool,
+    /// Scratch buffer for direct 2D CPU VRAM scanout uploads.
+    scanout_2d_scratch: PvrFrame,
+    ta_packets: u64,
+    renders: u64,
 }
 
 impl VulkanPvrBackend {
-    /// Attempts to initialize the Vulkan 1.1 PowerVR2 backend.
+    /// Attempts to initialize the Vulkan 1.1 PowerVR2 backend on the best
+    /// available GPU (Discrete > Integrated > Virtual > CPU).
     ///
     /// # Errors
     /// Returns a human-readable error if no compatible Vulkan loader or device
-    /// is available so `apps/dcemu` can fall back cleanly to software rendering.
+    /// is available so callers can fall back cleanly to [`dc_pvr::SoftwarePvrBackend`].
     pub fn try_new(config: PvrRenderConfig) -> Result<Self, String> {
-        #[allow(unsafe_code)]
-        // SAFETY: `ash::Entry::load` dynamically opens the system Vulkan loader
-        // (`libvulkan`) using standard dlopen/LoadLibrary and returns an error
-        // if unavailable.
-        let _entry = unsafe { ash::Entry::load() }
-            .map_err(|e| format!("failed to load Vulkan library: {e}"))?;
-        let mut fallback = dc_pvr::SoftwarePvrBackend::new();
-        fallback.set_config(config);
-        Ok(Self { config, fallback })
+        let renderer = VkPvrRenderer::new()?;
+        Ok(Self {
+            config,
+            regs: PvrRegs::default(),
+            ta: TaParser::new(),
+            scene: PvrScene::new(),
+            tex_cache: TextureCache::new(),
+            dirty: VramDirtyTracker::new(),
+            last_palette_hash: 0,
+            renderer,
+            has_3d_frame: false,
+            scanout_2d_scratch: PvrFrame::default(),
+            ta_packets: 0,
+            renders: 0,
+        })
+    }
+
+    /// Returns the name of the active Vulkan physical device.
+    #[inline]
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.renderer.vk.device_name
+    }
+
+    /// Returns the current scaled GPU render target dimensions `(width, height)`.
+    #[inline]
+    #[must_use]
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        self.renderer.output_dimensions()
+    }
+
+    /// Synchronizes PowerVR2 core registers and the 128-entry Fog Table from [`dc_pvr::Pvr`].
+    pub fn sync_regs(&mut self, regs: &PvrRegs) {
+        if self.regs.palette_format() != regs.palette_format() {
+            self.dirty.mark_palette_dirty();
+        }
+        self.regs = regs.clone();
+    }
+
+    /// Marks Palette RAM dirty for texture cache invalidation.
+    pub fn notify_palette_write(&mut self) {
+        self.dirty.mark_palette_dirty();
+    }
+
+    /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
+    pub fn list_init(&mut self) {
+        self.ta.list_init(&mut self.scene);
+    }
+
+    /// Prepares the TA parser to append additional lists to the current scene (`TA_LIST_CONT`).
+    pub fn list_continue(&mut self) {
+        self.ta.list_continue();
+    }
+
+    /// Invalidates decoded CPU and GPU texture caches (e.g., on savestate restore).
+    pub fn invalidate_caches(&mut self) {
+        self.dirty.invalidate_all();
+        self.tex_cache.clear();
+        self.last_palette_hash = 0;
+        self.has_3d_frame = false;
+    }
+
+    /// Returns a read-only view of the currently binned [`PvrScene`].
+    #[inline]
+    #[must_use]
+    pub fn scene(&self) -> &PvrScene {
+        &self.scene
+    }
+
+    /// Directly renders a pre-built [`PvrScene`] on the Vulkan GPU without
+    /// duplicating TA packet parsing, writing 1x results back into 32-bit `vram`.
+    ///
+    /// # Errors
+    /// Returns an error if a Vulkan command submission or allocation fails.
+    pub fn render_scene(
+        &mut self,
+        scene: &PvrScene,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+    ) -> Result<(), String> {
+        self.check_palette_hash(palette);
+        self.renderer.render_scene(
+            scene,
+            self.config,
+            vram,
+            palette,
+            &mut self.tex_cache,
+            &mut self.dirty,
+        )?;
+        self.has_3d_frame = true;
+        self.renders = self.renders.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Uploads the current 2D CPU display framebuffer (`FB_R_SOF1/2`) from
+    /// 32-bit VRAM into Vulkan so BIOS/2D screens present through `present_dmabuf`
+    /// or `present_shared` even when `STARTRENDER` was never invoked.
+    ///
+    /// # Errors
+    /// Returns an error if the Vulkan upload submission fails.
+    pub fn upload_2d_vram_display(&mut self, vram: &[u8]) -> Result<(), String> {
+        scanout_display_rgba(&self.regs, self.config, vram, &mut self.scanout_2d_scratch);
+        self.renderer.upload_2d_frame(
+            &self.scanout_2d_scratch.rgba,
+            self.scanout_2d_scratch.width,
+            self.scanout_2d_scratch.height,
+        )
     }
 
     /// Returns `(device_uuid, driver_uuid)` for `forge-app` `Screen::sharing`
@@ -113,31 +177,52 @@ impl VulkanPvrBackend {
     #[cfg(unix)]
     #[must_use]
     pub fn sharing_ids(&self) -> Option<([u8; 16], [u8; 16])> {
-        None
+        self.renderer.vk.sharing_ids()
     }
 
-    /// Presents the latest frame via DMA-BUF zero-copy when supported.
+    /// Presents the latest rendered frame via Linux DRM PRIME DMA-BUF zero-copy
+    /// when `VK_EXT_external_memory_dma_buf` is supported by the active GPU.
     ///
     /// # Errors
-    /// Returns an error if DMA-BUF export fails on the active Vulkan device.
+    /// Returns an error if DMA-BUF export or compute dispatch fails.
     #[cfg(unix)]
     pub fn present_dmabuf(
         &mut self,
         _released_ids: Vec<u32>,
     ) -> Result<Option<DmabufFrame>, String> {
-        Ok(None)
+        if !self.has_3d_frame && self.renders == 0 {
+            return Ok(None);
+        }
+        self.renderer.present_dmabuf()
     }
 
-    /// Presents the latest frame via Vulkan-to-OpenGL external-memory sharing.
+    /// Presents the latest rendered frame via Vulkan-to-OpenGL external-memory
+    /// sharing when `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd`
+    /// are supported by the active GPU.
     ///
     /// # Errors
-    /// Returns an error if external-memory export fails on the active device.
+    /// Returns an error if external-memory export or submission fails.
     #[cfg(unix)]
     pub fn present_shared(
         &mut self,
         _released_ids: Vec<u32>,
     ) -> Result<Option<SharedPresent>, String> {
-        Ok(None)
+        if !self.has_3d_frame && self.renders == 0 {
+            return Ok(None);
+        }
+        self.renderer.present_shared()
+    }
+
+    fn check_palette_hash(&mut self, palette: &[u32; 1024]) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &entry in palette {
+            h ^= u64::from(entry);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h != self.last_palette_hash {
+            self.last_palette_hash = h;
+            self.dirty.mark_palette_dirty();
+        }
     }
 }
 
@@ -148,7 +233,6 @@ impl PvrBackend for VulkanPvrBackend {
 
     fn set_config(&mut self, config: PvrRenderConfig) {
         self.config = config;
-        self.fallback.set_config(config);
     }
 
     fn config(&self) -> PvrRenderConfig {
@@ -156,22 +240,527 @@ impl PvrBackend for VulkanPvrBackend {
     }
 
     fn on_vram_write(&mut self, offset: u32, len: u32) {
-        self.fallback.on_vram_write(offset, len);
+        self.dirty.mark_dirty_32(offset, len);
+        // If CPU writes directly into the active display framebuffer after STARTRENDER,
+        // switch display scanout back to direct 2D VRAM readout.
+        let fb_ctrl = self.regs.fb_r_ctrl();
+        if fb_ctrl.enable && self.has_3d_frame {
+            let sof = self.regs.fb_r_sof1();
+            let (ww, h, modulus) = self.regs.fb_r_size();
+            let fb_bytes =
+                ww.saturating_add(modulus.saturating_sub(1)).saturating_mul(4).saturating_mul(h);
+            if fb_bytes > 0
+                && offset < sof.saturating_add(fb_bytes)
+                && offset.saturating_add(len) > sof
+            {
+                self.has_3d_frame = false;
+            }
+        }
     }
 
-    fn submit_ta_packet(&mut self, packet: &[u8; 32], vram: &[u8]) {
-        self.fallback.submit_ta_packet(packet, vram);
+    fn submit_ta_packet(&mut self, packet: &[u8; 32], _vram: &[u8]) {
+        self.ta_packets = self.ta_packets.wrapping_add(1);
+        let _ = self.ta.submit_packet(packet, &mut self.scene);
     }
 
     fn start_render(&mut self, vram: &mut [u8], palette: &[u32; 1024]) {
-        self.fallback.start_render(vram, palette);
+        self.check_palette_hash(palette);
+        self.scene.populate_render_state(&self.regs, vram);
+        if self
+            .renderer
+            .render_scene(
+                &self.scene,
+                self.config,
+                vram,
+                palette,
+                &mut self.tex_cache,
+                &mut self.dirty,
+            )
+            .is_ok()
+        {
+            self.has_3d_frame = true;
+            self.renders = self.renders.wrapping_add(1);
+        }
     }
 
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame) {
-        self.fallback.read_display_rgba(vram, out);
+        let fb_ctrl = self.regs.fb_r_ctrl();
+        if self.has_3d_frame
+            && !self.regs.vo_blank_video()
+            && (fb_ctrl.enable || self.renders > 0)
+            && self.renderer.read_frame_rgba(out).is_ok()
+        {
+            return;
+        }
+        // Direct 2D CPU VRAM scanout (BIOS menus, 2D homebrew without STARTRENDER).
+        scanout_display_rgba(&self.regs, self.config, vram, out);
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dc_bus::map::VRAM_SIZE;
+    use dc_pvr::{
+        BlendFactor, CullingMode, DepthMode, FogMode, IspWord, ListType, ModifierTriangle,
+        ModifierVolumeDraw, ModifierVolumeMode, PolygonParams, SceneDrawGroup, SceneVertex,
+        ShadingMode, TcwWord, TspWord, reg_offset, vram_write_u16_64, vram_write_u32_32,
+    };
+
+    fn make_test_scene(vram: &mut [u8], fb_addr: u32) -> (PvrRegs, PvrScene) {
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_W_SOF1, fb_addr);
+        regs.set(reg_offset::FB_W_CTRL, 1); // RGB565
+        regs.set(reg_offset::FB_W_LINESTRIDE, (64 * 2) / 8);
+        regs.set(reg_offset::FB_R_SOF1, fb_addr);
+        regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        regs.set(reg_offset::VO_BORDER_COL, 0x0010_2030); // Dark slate background
+        regs.set(reg_offset::ISP_BACKGND_D, 0.0f32.to_bits());
+        regs.set(reg_offset::FPU_SHAD_SCALE, (1 << 8) | 128); // 50% cheap shadow
+
+        // Upload 8x8 solid green non-twiddled RGB565 texture in 64-bit VRAM at 0x0008_0000.
+        let tex_addr = 0x0008_0000u32;
+        for i in 0..64u32 {
+            vram_write_u16_64(vram, tex_addr + i * 2, 0x07E0);
+        }
+
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&regs, vram);
+
+        // 1. Opaque red shadow-affected triangle at top-left (0,0)-(40,0)-(0,40), z=0.5.
+        let base_op = scene.vertices.len() as u32;
+        for &(x, y) in &[(0.0, 0.0), (40.0, 0.0), (0.0, 40.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            });
+        }
+        let idx0 = scene.indices.len() as u32;
+        scene.indices.extend_from_slice(&[base_op, base_op + 1, base_op + 2]);
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw(((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 23)),
+                tsp: TspWord::from_raw((FogMode::Disabled as u32) << 22),
+                shadow_affected: true,
+                ..Default::default()
+            },
+            index_start: idx0,
+            index_count: 3,
+        });
+
+        // 2. Opaque textured green triangle at bottom-right (32,32)-(63,32)-(63,63), z=0.6.
+        let base_tex = scene.vertices.len() as u32;
+        for &(x, y, u, v) in
+            &[(32.0, 32.0, 0.0, 0.0), (63.0, 32.0, 1.0, 0.0), (63.0, 63.0, 1.0, 1.0)]
+        {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.6,
+                u,
+                v,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            });
+        }
+        let idx1 = scene.indices.len() as u32;
+        scene.indices.extend_from_slice(&[base_tex, base_tex + 1, base_tex + 2]);
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw(((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 25)),
+                tsp: TspWord::from_raw(
+                    ((FogMode::Disabled as u32) << 22) | ((ShadingMode::Decal as u32) << 6),
+                ),
+                tcw: TcwWord::from_raw((1 << 27) | (1 << 26) | (tex_addr >> 3)),
+                ..Default::default()
+            },
+            index_start: idx1,
+            index_count: 3,
+        });
+
+        // 3. Opaque Modifier Volume (InclusionLast) shading (0..12, 0..12): front z=0.9, back z=0.1.
+        scene.opaque_mod_triangles.push(ModifierTriangle {
+            verts: [[0.0, 0.0, 0.9], [12.0, 0.0, 0.9], [0.0, 12.0, 0.9]],
+        });
+        scene.opaque_mod_triangles.push(ModifierTriangle {
+            verts: [[0.0, 0.0, 0.1], [12.0, 0.0, 0.1], [0.0, 12.0, 0.1]],
+        });
+        scene.opaque_modifiers.push(ModifierVolumeDraw {
+            mode: ModifierVolumeMode::InclusionLast,
+            culling_mode: CullingMode::None,
+            first_tri: 0,
+            tri_count: 2,
+        });
+
+        // 4. Translucent OIT test: submit NEAR 50% blue (z=0.9) BEFORE FAR 100% yellow (z=0.6)
+        // overlapping (15, 3) -> OIT sorts back-to-front: yellow (255,255,0) then 50% blue -> (~128, ~128, ~128)!
+        let base_tr = scene.vertices.len() as u32;
+        for &(x, y) in &[(12.0, 0.0), (28.0, 0.0), (12.0, 16.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.9,
+                base_color: [0.0, 0.0, 1.0, 0.5],
+                ..Default::default()
+            });
+        }
+        for &(x, y) in &[(12.0, 0.0), (28.0, 0.0), (12.0, 16.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.6,
+                base_color: [1.0, 1.0, 0.0, 1.0],
+                ..Default::default()
+            });
+        }
+        let idx2 = scene.indices.len() as u32;
+        scene.indices.extend_from_slice(&[
+            base_tr,
+            base_tr + 1,
+            base_tr + 2,
+            base_tr + 3,
+            base_tr + 4,
+            base_tr + 5,
+        ]);
+        scene.translucent.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Translucent,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw(
+                    ((BlendFactor::SrcAlpha as u32) << 29)
+                        | ((BlendFactor::InvSrcAlpha as u32) << 26)
+                        | ((FogMode::Disabled as u32) << 22)
+                        | (1 << 20),
+                ),
+                ..Default::default()
+            },
+            index_start: idx2,
+            index_count: 6,
+        });
+
+        (regs, scene)
+    }
+
+    #[test]
+    fn vulkan_renders_textured_translucent_oit_modifier_and_2x_scale() {
+        let cfg = PvrRenderConfig {
+            render_scale: 2,
+            fxaa: true,
+            anisotropy: 4,
+            per_pixel_oit: true,
+            ..PvrRenderConfig::default()
+        };
+        let mut backend = match VulkanPvrBackend::try_new(cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan GPU test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+        let fb_addr = 0x0010_0000u32;
+        let (regs, scene) = make_test_scene(&mut vram, fb_addr);
+        backend.sync_regs(&regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("vulkan render_scene");
+
+        let mut frame = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut frame);
+        assert_eq!((frame.width, frame.height), (128, 128));
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 128 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+
+        // Background color (0x10, 0x20, 0x30) at untouched bottom-left (10, 116)
+        let bg = px(10, 116);
+        assert!(
+            (10..=24).contains(&bg[0]) && (24..=40).contains(&bg[1]) && (40..=56).contains(&bg[2]),
+            "unexpected background {bg:?}"
+        );
+
+        // Unshadowed red opaque pixel at 2x (10, 50)
+        let red = px(10, 50);
+        assert!(red[0] > 230 && red[1] < 20 && red[2] < 20, "expected red, got {red:?}");
+
+        // Cheap-shadowed red inside modifier volume at 2x (6, 6) -> ~50% red (~128)
+        let shad = px(6, 6);
+        assert!(
+            (105..=150).contains(&shad[0]) && shad[1] < 20 && shad[2] < 20,
+            "expected ~50% shadowed red, got {shad:?}"
+        );
+
+        // OIT back-to-front sorted pixel at 2x (30, 6): 50% blue over 100% yellow -> (~128, ~128, ~128)
+        let oit = px(30, 6);
+        assert!(
+            (105..=150).contains(&oit[0])
+                && (105..=150).contains(&oit[1])
+                && (105..=150).contains(&oit[2]),
+            "expected OIT gray blend, got {oit:?}"
+        );
+
+        // Textured green pixel at 2x (112, 84)
+        let green = px(112, 84);
+        assert!(green[0] < 20 && green[1] > 230 && green[2] < 20, "expected green, got {green:?}");
+
+        // Verify 1x VRAM writeback also populated 32-bit VRAM at fb_addr!
+        let mut vram_frame = PvrFrame::default();
+        scanout_display_rgba(&regs, cfg, &vram, &mut vram_frame);
+        assert_eq!((vram_frame.width, vram_frame.height), (64, 64));
+        let off = (42 * 64 + 56) * 4;
+        assert!(
+            vram_frame.rgba[off + 1] > 230,
+            "expected green in 1x VRAM writeback, got {:?}",
+            &vram_frame.rgba[off..off + 4]
+        );
+    }
+
+    #[test]
+    fn vulkan_direct_2d_vram_scanout_and_unix_exports() {
+        let mut backend = match VulkanPvrBackend::try_new(PvrRenderConfig::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan 2D/export test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let fb = 0x0020_0000u32;
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_R_SOF1, fb);
+        regs.set(reg_offset::FB_R_CTRL, 1 | (3 << 2)); // enable + 0888
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (15 << 10) | 31); // 32x16
+        vram_write_u32_32(&mut vram, fb + (4 * 32 + 7) * 4, 0x00AB_CDEF);
+
+        backend.sync_regs(&regs);
+        let mut frame = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut frame);
+        assert_eq!((frame.width, frame.height), (32, 16));
+        let off = (4 * 32 + 7) * 4;
+        assert_eq!(&frame.rgba[off..off + 4], &[0xAB, 0xCD, 0xEF, 255]);
+
+        // Upload 2D frame to Vulkan and exercise Unix SharedPresent / DmabufFrame paths when supported.
+        backend.upload_2d_vram_display(&vram).expect("upload 2d");
+        #[cfg(unix)]
+        {
+            backend.has_3d_frame = true;
+            if backend.sharing_ids().is_some() {
+                let present = backend
+                    .present_shared(Vec::new())
+                    .expect("present_shared")
+                    .expect("shared frame");
+                assert_eq!(present.new_buffers.len(), 3);
+                assert_eq!(present.frame.size, (32, 16));
+                assert_eq!(present.frame.stride, 32 * 4);
+            }
+            if let Ok(Some(dmabuf)) = backend.present_dmabuf(Vec::new()) {
+                assert_eq!(dmabuf.size, (32, 16));
+                assert_eq!(dmabuf.stride, 256);
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_punch_through_fog_user_clip_two_volume_and_presort_blend() {
+        let cfg = PvrRenderConfig {
+            render_scale: 1,
+            fxaa: false,
+            per_pixel_oit: false, // Exercise hardware blend fallback path too!
+            ..PvrRenderConfig::default()
+        };
+        let mut backend = match VulkanPvrBackend::try_new(cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan PT/fog/two-vol test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+        assert!(!backend.device_name().is_empty());
+        let devices = enumerate_devices().expect("enumerate_devices");
+        assert!(!devices.is_empty());
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+        let fb_addr = 0x0010_0000u32;
+
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_W_SOF1, fb_addr);
+        regs.set(reg_offset::FB_W_CTRL, 1);
+        regs.set(reg_offset::FB_W_LINESTRIDE, (64 * 2) / 8);
+        regs.set(reg_offset::FB_R_SOF1, fb_addr);
+        regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        regs.set(reg_offset::VO_BORDER_COL, 0);
+        regs.set(reg_offset::FPU_SHAD_SCALE, 0); // Two-Volume mode!
+        regs.set(reg_offset::PT_ALPHA_REF, 128);
+        regs.set(reg_offset::FOG_COL_RAM, 0x00FF_FFFF);
+        regs.set(reg_offset::FOG_DENSITY, 128 << 8); // density = 1.0
+        regs.fog_table[0] = 0x0000_8080; // 50% white fog for inv_w * 1.0 <= 1.0
+
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&regs, &vram);
+
+        // 1. Two-volume opaque triangle clipped Inside tile (0,0): outside = Red, inside = Green.
+        for &(x, y) in &[(0.0, 0.0), (64.0, 0.0), (0.0, 64.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                base_color1: [0.0, 1.0, 0.0, 1.0],
+                ..Default::default()
+            });
+        }
+        scene.indices.extend_from_slice(&[0, 1, 2]);
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw((FogMode::Disabled as u32) << 22),
+                tsp1: TspWord::from_raw((FogMode::Disabled as u32) << 22),
+                two_volume: true,
+                shadow_affected: true,
+                user_clip_mode: dc_pvr::UserClipMode::Inside,
+                user_clip_rect: dc_pvr::TileClipRect { min_x: 0, min_y: 0, max_x: 0, max_y: 0 },
+                ..Default::default()
+            },
+            index_start: 0,
+            index_count: 3,
+        });
+
+        // 2. Table-fogged black opaque triangle at bottom-left (0,40)-(20,40)-(0,60) -> ~50% gray.
+        for &(x, y) in &[(0.0, 40.0), (20.0, 40.0), (0.0, 60.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                base_color: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            });
+        }
+        scene.indices.extend_from_slice(&[3, 4, 5]);
+        scene.opaque.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Opaque,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw((FogMode::LookupTable as u32) << 22),
+                ..Default::default()
+            },
+            index_start: 3,
+            index_count: 3,
+        });
+
+        // 3. Punch-Through: rejected alpha=0.25 at (45,5), accepted alpha=0.8 at (45,45).
+        for &(x, y) in &[(40.0, 0.0), (60.0, 0.0), (40.0, 20.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                base_color: [0.0, 0.0, 1.0, 0.25],
+                ..Default::default()
+            });
+        }
+        for &(x, y) in &[(40.0, 40.0), (60.0, 40.0), (40.0, 60.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.5,
+                base_color: [0.0, 0.0, 1.0, 0.8],
+                ..Default::default()
+            });
+        }
+        scene.indices.extend_from_slice(&[6, 7, 8, 9, 10, 11]);
+        scene.punch_through.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::PunchThrough,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw(((FogMode::Disabled as u32) << 22) | (1 << 20)),
+                ..Default::default()
+            },
+            index_start: 6,
+            index_count: 6,
+        });
+
+        // 4. Modifier volume inclusion covering (0..16, 0..16).
+        scene.opaque_mod_triangles.push(ModifierTriangle {
+            verts: [[0.0, 0.0, 0.9], [16.0, 0.0, 0.9], [0.0, 16.0, 0.9]],
+        });
+        scene.opaque_mod_triangles.push(ModifierTriangle {
+            verts: [[0.0, 0.0, 0.1], [16.0, 0.0, 0.1], [0.0, 16.0, 0.1]],
+        });
+        scene.opaque_modifiers.push(ModifierVolumeDraw {
+            mode: ModifierVolumeMode::InclusionLast,
+            culling_mode: CullingMode::None,
+            first_tri: 0,
+            tri_count: 2,
+        });
+
+        // 5. Pre-sorted hardware alpha blend translucent triangle over (20, 4): 50% blue over red.
+        for &(x, y) in &[(16.0, 0.0), (30.0, 0.0), (16.0, 14.0)] {
+            scene.vertices.push(SceneVertex {
+                x,
+                y,
+                inv_w: 0.7,
+                base_color: [0.0, 0.0, 1.0, 0.5],
+                ..Default::default()
+            });
+        }
+        scene.indices.extend_from_slice(&[12, 13, 14]);
+        scene.translucent.push(SceneDrawGroup {
+            params: PolygonParams {
+                list_type: ListType::Translucent,
+                isp: IspWord::from_raw((DepthMode::GreaterOrEqual as u32) << 29),
+                tsp: TspWord::from_raw(
+                    ((BlendFactor::SrcAlpha as u32) << 29)
+                        | ((BlendFactor::InvSrcAlpha as u32) << 26)
+                        | ((FogMode::Disabled as u32) << 22)
+                        | (1 << 20),
+                ),
+                ..Default::default()
+            },
+            index_start: 12,
+            index_count: 3,
+        });
+
+        backend.sync_regs(&regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("vulkan render");
+        let mut frame = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut frame);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+
+        // Inside two-volume modifier at (4, 4) -> Green!
+        assert!(px(4, 4)[1] > 230 && px(4, 4)[0] < 20, "two-vol inside: {:?}", px(4, 4));
+        // Outside modifier, inside user clip at (4, 24) -> Red!
+        assert!(px(4, 24)[0] > 230 && px(4, 24)[1] < 20, "two-vol outside: {:?}", px(4, 24));
+        // Outside user clip tile (0,0) at (36, 4) -> Clipped out (black)!
+        assert_eq!(px(36, 4), [0, 0, 0, 255]);
+        // Table-fogged black triangle at (5, 45) -> ~50% gray
+        assert!((110..=145).contains(&px(5, 45)[0]), "fogged: {:?}", px(5, 45));
+        // Punch-through rejected at (45, 5) -> black; accepted at (45, 45) -> blue!
+        assert_eq!(px(45, 5), [0, 0, 0, 255]);
+        assert!(px(45, 45)[2] > 230, "pt accepted: {:?}", px(45, 45));
+        // Pre-sorted hardware alpha blend at (20, 4): 50% blue over red -> purple (~128, 0, ~128)
+        let b = px(20, 4);
+        assert!((110..=145).contains(&b[0]) && (110..=145).contains(&b[2]), "presort: {b:?}");
     }
 }

@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D u_src;
+layout(set = 0, binding = 1) writeonly buffer OutPixels {
+    uint pixels[];
+} u_out;
+
+layout(push_constant) uniform Push {
+    uvec4 dims; // (width, height, stride_u32, 0)
+} pc;
+
+void main() {
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    if (coord.x >= pc.dims.x || coord.y >= pc.dims.y) {
+        return;
+    }
+    vec4 c = imageLoad(u_src, ivec2(coord));
+    u_out.pixels[coord.y * pc.dims.z + coord.x] = packUnorm4x8(vec4(c.rgb, 1.0));
+}

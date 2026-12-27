@@ -28,6 +28,9 @@ first.
   AICA, Maple, GD-ROM, and KallistiOS syscall conventions (facts only; no code copied).
 - **SingleStepTests contributors,** for public `SingleStepTests/sh4` processor test vectors (MIT
   license, used strictly as external test data with the caveat below).
+- **Google Corporation and Noto CJK contributors,** for the **Noto Sans CJK JP** font (SIL Open
+  Font License 1.1) rasterized by `tools/gen_romfont.py` to populate `dc-bios`'s Dreamcast ROMFONT
+  12x24 half-width and 24x24 JIS X 0208 tables.
 - **The standards bodies** whose public standards for ATA/ATAPI-4, CD-ROM, ISO 9660, ELF32, and
   Tile-Based Deferred Rendering (TBDR) graphics architecture are listed below.
 
@@ -88,9 +91,69 @@ Facts only are taken from documents. A test that is committed has a license that
 `dc-bios` is our own MPL-2.0 implementation of the Dreamcast boot loader (`IP.BIN` / `1ST_READ.BIN`
 descrambling and Windows CE `0WINCEOS.BIN` loader header stripping), syscall vectors
 (`0x8C00_00B0..=0x8C00_00E0`), FlashROM factory and `0x0005` `SYSCONFIG` partition initialization,
-and a clean-room 12x24 bitmap font. It rests on public documentation (above) and what games and
+and a built-in ROMFONT (`0x0010_0020`). It rests on public documentation (above) and what games and
 homebrew tests are seen to do at the syscall boundary. The original BIOS is watched only at its
 boundary from owners' own dumps via `forge-firmware`, and is never disassembled or included.
+
+### Embedded ROMFONT attribution (`crates/dc-bios/src/romfont_ofl.lzss`)
+
+The compressed 1bpp Dreamcast ROMFONT bitmap table (`crates/dc-bios/src/romfont_ofl.lzss`,
+covering 12x24 ASCII / ISO-8859-1 / half-width Katakana and 24x24 JIS X 0208 Non-Kanji, Level-1
+Kanji, and Level-2 Kanji) is reproducibly generated from **Noto Sans CJK JP Regular**
+(`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`, subfont index 0) using:
+
+```
+python3 tools/gen_romfont.py
+```
+
+The bitmap font data in `crates/dc-bios/src/romfont_ofl.lzss` is derived from **Noto Sans CJK JP**,
+Copyright 2010-2012 Google Corporation, and is distributed under the **SIL Open Font License
+Version 1.1 (OFL-1.1)** with no Reserved Font Name. All Rust source code in `dc-bios` remains
+licensed under MPL-2.0.
+
+```text
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+Copyright (c) 2010-2012, Google Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+the Font Software, to use, study, copy, merge, embed, modify, redistribute, and
+sell modified and unmodified copies of the Font Software, subject to the
+following conditions:
+
+1) Neither the Font Software nor any of its individual components, in Original
+or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy contains
+the above copyright notice and this license. These can be included either as
+stand-alone text files, human-readable headers or in the appropriate
+machine-readable metadata fields within text or binary files as long as those
+fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font Name(s)
+unless explicit written permission is granted by the corresponding Copyright
+Holder. This restriction only applies to the primary font name as presented to
+the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font Software
+shall not be used to promote, endorse or advertise any Modified Version, except
+to acknowledge the contribution(s) of the Copyright Holder(s) and the Author(s)
+or with their explicit written permission.
+
+5) The Font Software, modified or unmodified, in part or in whole, must be
+distributed entirely under this license, and must not be distributed under any
+other license. The requirement for fonts to remain under this license does not
+apply to any document created using the Font Software.
+
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT,
+TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR
+ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT,
+INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF THE USE OF THE FONT SOFTWARE OR FROM OTHER
+DEALINGS IN THE FONT SOFTWARE.
+```
 
 ## emuforge's own code that it reuses
 

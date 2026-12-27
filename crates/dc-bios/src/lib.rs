@@ -24,7 +24,11 @@ pub use boot::{
     boot_session_start, descramble_1st_read, load_elf, parse_ip_bin_header, read_iso9660_root_file,
 };
 pub use flash_init::{FLASH_PARTITIONS, KATANA_FLASH_MAGIC, flash_crc16, init_clean_flash};
-pub use font::{BIOS_FONT_ROM_OFFSET, BIOS_FONT_VIRTUAL_ADDR, HALF_WIDTH_GLYPH_BYTES};
+pub use font::{
+    BIOS_FONT_ROM_OFFSET, BIOS_FONT_VIRTUAL_ADDR, FULL_WIDTH_GLYPH_BYTES, HALF_WIDTH_GLYPH_BYTES,
+    ROMFONT_HWKANA_OFFSET, ROMFONT_ICONS_OFFSET, ROMFONT_L1_KANJI_OFFSET, ROMFONT_L2_KANJI_OFFSET,
+    ROMFONT_LATIN1_OFFSET, ROMFONT_NONKANJI_OFFSET, ROMFONT_RAW_BYTES, jis_kuten_offset,
+};
 pub use syscall::{
     GdcState, SyscallContext, build_toc_408, dispatch_syscall, gdc_cmd, install_hle_ram_vectors,
     stubs, vectors,
@@ -1003,5 +1007,68 @@ mod tests {
         }
         assert_eq!(r[0], 2);
         assert_eq!(bios.gdc.last_cmd_status, 0);
+    }
+
+    #[test]
+    fn romfont_covers_ascii_latin1_hwkana_and_jis_x_0208_ikaruga_glyphs() {
+        let bios = Bios::new();
+        let rom = bios.rom();
+
+        // Half-width ASCII: space (0x20) is blank, 'A' and Yen (index 95 = 0x0D5C) are populated.
+        let space_off = BIOS_FONT_ROM_OFFSET;
+        assert!(rom[space_off..space_off + HALF_WIDTH_GLYPH_BYTES].iter().all(|&b| b == 0));
+        let a_off = BIOS_FONT_ROM_OFFSET + ((b'A' - 0x20) as usize) * HALF_WIDTH_GLYPH_BYTES;
+        assert!(rom[a_off..a_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
+        let yen_off = BIOS_FONT_ROM_OFFSET + 95 * HALF_WIDTH_GLYPH_BYTES;
+        assert_eq!(yen_off - BIOS_FONT_ROM_OFFSET, 0x0D5C);
+        assert!(rom[yen_off..yen_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
+
+        // Half-width ISO-8859-1 (e.g. 0xE9 = 'é') and Half-width Katakana (e.g. 0xB1 = 'ｱ').
+        let eacute_off =
+            BIOS_FONT_ROM_OFFSET + ROMFONT_LATIN1_OFFSET + (0xE9 - 0xA0) * HALF_WIDTH_GLYPH_BYTES;
+        assert!(rom[eacute_off..eacute_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
+        let hwkana_off =
+            BIOS_FONT_ROM_OFFSET + ROMFONT_HWKANA_OFFSET + (0xB1 - 0xA0) * HALF_WIDTH_GLYPH_BYTES;
+        assert!(rom[hwkana_off..hwkana_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
+
+        // Ideographic full-width space (Ku 1, Ten 1) is blank at 0x02880.
+        let id_space = BIOS_FONT_ROM_OFFSET + jis_kuten_offset(1, 1).expect("Ku 1 Ten 1");
+        assert_eq!(id_space - BIOS_FONT_ROM_OFFSET, ROMFONT_NONKANJI_OFFSET);
+        assert!(rom[id_space..id_space + FULL_WIDTH_GLYPH_BYTES].iter().all(|&b| b == 0));
+
+        // Exact JIS X 0208 (ku, ten) glyphs used in Ikaruga's startup VMU prompt:
+        // "【 データファイルを作成中です 】 / メモリーカードを抜かないで下さい。 / スタート...開始..."
+        let ikaruga_glyphs: &[(&str, u8, u8)] = &[
+            ("【", 1, 58),
+            ("】", 1, 59),
+            ("。", 1, 3),
+            ("ー", 1, 28),
+            ("デ", 5, 39),
+            ("タ", 5, 31),
+            ("ス", 5, 25),
+            ("を", 4, 82),
+            ("作", 26, 78),
+            ("成", 32, 46),
+            ("中", 35, 70),
+            ("開", 19, 11),
+            ("始", 27, 47),
+            // Level-2 Kanji check: Ku 48 Ten 1 ('弌') at exact 0x42F90 boundary
+            ("弌", 48, 1),
+        ];
+        assert_eq!(jis_kuten_offset(16, 1), Some(ROMFONT_L1_KANJI_OFFSET));
+        assert_eq!(jis_kuten_offset(48, 1), Some(ROMFONT_L2_KANJI_OFFSET));
+        for &(label, ku, ten) in ikaruga_glyphs {
+            let rel = jis_kuten_offset(ku, ten).expect("valid JIS Ku-Ten");
+            let off = BIOS_FONT_ROM_OFFSET + rel;
+            let glyph = &rom[off..off + FULL_WIDTH_GLYPH_BYTES];
+            assert!(
+                glyph.iter().any(|&b| b != 0),
+                "expected non-empty 24x24 glyph for '{label}' (Ku {ku}, Ten {ten}, rel 0x{rel:X})"
+            );
+        }
+
+        // Clean geometric VMU/controller icons at 0x7E900..0x7EF30.
+        let icon0 = BIOS_FONT_ROM_OFFSET + ROMFONT_ICONS_OFFSET;
+        assert!(rom[icon0..icon0 + FULL_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
     }
 }

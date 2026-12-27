@@ -719,16 +719,20 @@ impl TextureCache {
             let mut replaced = false;
             if let Some(hd) = extras.hd_packs.as_deref_mut()
                 && hd.enabled()
-                && let Some((nw, nh, rgba)) = hd.lookup(tex_key)
-                && nw > 0
-                && nh > 0
-                && rgba.len() == (nw as usize) * (nh as usize) * 4
             {
-                tex.width = nw;
-                tex.height = nh;
-                tex.content_hash = fnv1a_hash64(&rgba);
-                tex.rgba = rgba;
-                replaced = true;
+                if let Some((nw, nh, rgba)) = hd.lookup(tex_key)
+                    && nw > 0
+                    && nh > 0
+                    && rgba.len() == (nw as usize) * (nh as usize) * 4
+                {
+                    tex.width = nw;
+                    tex.height = nh;
+                    tex.content_hash = fnv1a_hash64(&rgba);
+                    tex.rgba = rgba;
+                    replaced = true;
+                } else {
+                    hd.on_miss(tex_key, &tex.rgba);
+                }
             }
             if !replaced
                 && let Some(up) = extras.tex_upscale.as_deref_mut()

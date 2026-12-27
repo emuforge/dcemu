@@ -29,6 +29,7 @@ mod vulkan;
 use std::any::Any;
 
 use dc_bus::config::PvrRenderConfig;
+use dc_bus::extras::ExtraHooks;
 use dc_bus::traits::{PvrBackend, PvrFrame};
 use dc_pvr::{
     PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba,
@@ -51,6 +52,8 @@ pub struct VulkanPvrBackend {
     renderer: VkPvrRenderer,
     /// True after a 3D `STARTRENDER` until overwritten by a direct CPU write into `FB_R_SOF`.
     has_3d_frame: bool,
+    /// True after `upload_2d_vram_display` uploads a direct 2D CPU framebuffer.
+    has_2d_frame: bool,
     /// Scratch buffer for direct 2D CPU VRAM scanout uploads.
     scanout_2d_scratch: PvrFrame,
     ta_packets: u64,
@@ -76,6 +79,7 @@ impl VulkanPvrBackend {
             last_palette_hash: 0,
             renderer,
             has_3d_frame: false,
+            has_2d_frame: false,
             scanout_2d_scratch: PvrFrame::default(),
             ta_packets: 0,
             renders: 0,
@@ -87,6 +91,14 @@ impl VulkanPvrBackend {
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.renderer.vk.device_name
+    }
+
+    /// Returns `true` when the latest presented GPU target came from a 3D
+    /// `STARTRENDER` pass rather than a direct 2D CPU VRAM framebuffer write.
+    #[inline]
+    #[must_use]
+    pub const fn has_3d_frame(&self) -> bool {
+        self.has_3d_frame
     }
 
     /// Returns the current scaled GPU render target dimensions `(width, height)`.
@@ -125,6 +137,7 @@ impl VulkanPvrBackend {
         self.tex_cache.clear();
         self.last_palette_hash = 0;
         self.has_3d_frame = false;
+        self.has_2d_frame = false;
     }
 
     /// Returns a read-only view of the currently binned [`PvrScene`].
@@ -189,7 +202,9 @@ impl VulkanPvrBackend {
             &self.scanout_2d_scratch.rgba,
             self.scanout_2d_scratch.width,
             self.scanout_2d_scratch.height,
-        )
+        )?;
+        self.has_2d_frame = true;
+        Ok(())
     }
 
     /// Returns `(device_uuid, driver_uuid)` for `forge-app` `Screen::sharing`
@@ -210,7 +225,7 @@ impl VulkanPvrBackend {
         &mut self,
         _released_ids: Vec<u32>,
     ) -> Result<Option<DmabufFrame>, String> {
-        if !self.has_3d_frame && self.renders == 0 {
+        if !self.has_3d_frame && !self.has_2d_frame && self.renders == 0 {
             return Ok(None);
         }
         self.renderer.present_dmabuf()
@@ -236,7 +251,7 @@ impl VulkanPvrBackend {
         &mut self,
         _released_ids: Vec<u32>,
     ) -> Result<Option<SharedPresent>, String> {
-        if !self.has_3d_frame && self.renders == 0 {
+        if !self.has_3d_frame && !self.has_2d_frame && self.renders == 0 {
             return Ok(None);
         }
         self.renderer.present_shared()
@@ -305,9 +320,19 @@ impl PvrBackend for VulkanPvrBackend {
     }
 
     fn start_render(&mut self, vram: &mut [u8], palette: &[u32; 1024]) {
+        let mut none = ExtraHooks::default();
+        PvrBackend::start_render_with_extras(self, vram, palette, &mut none);
+    }
+
+    fn start_render_with_extras(
+        &mut self,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        extras: &mut ExtraHooks,
+    ) {
         self.check_palette_hash(palette);
         self.scene.populate_render_state(&self.regs, vram);
-        let mut none = RenderExtras::default();
+        let mut render_extras = RenderExtras::from_hooks(extras);
         if self
             .renderer
             .render_scene_with_extras(
@@ -317,13 +342,33 @@ impl PvrBackend for VulkanPvrBackend {
                 palette,
                 &mut self.tex_cache,
                 &mut self.dirty,
-                &mut none,
+                &mut render_extras,
             )
             .is_ok()
         {
             self.has_3d_frame = true;
             self.renders = self.renders.wrapping_add(1);
         }
+    }
+
+    fn sync_regs(&mut self, regs: &[u32; 128], fog_table: &[u32; 128]) {
+        VulkanPvrBackend::sync_regs(self, &PvrRegs { core: *regs, fog_table: *fog_table });
+    }
+
+    fn list_init(&mut self) {
+        VulkanPvrBackend::list_init(self);
+    }
+
+    fn list_continue(&mut self) {
+        VulkanPvrBackend::list_continue(self);
+    }
+
+    fn notify_palette_write(&mut self) {
+        VulkanPvrBackend::notify_palette_write(self);
+    }
+
+    fn invalidate_caches(&mut self) {
+        VulkanPvrBackend::invalidate_caches(self);
     }
 
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame) {

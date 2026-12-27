@@ -55,6 +55,9 @@ pub trait HdPackHook: Send {
     fn enabled(&self) -> bool;
     /// Looks up a replacement RGBA8888 texture by [`TextureKey`].
     fn lookup(&mut self, key: TextureKey) -> Option<(u32, u32, Vec<u8>)>;
+    /// Optional notification invoked on a lookup miss with the original decoded
+    /// RGBA8888 texels (used for texture-pack dumping when configured).
+    fn on_miss(&mut self, _key: TextureKey, _rgba: &[u8]) {}
 }
 
 /// Collection of optional extra hooks attached to a running `dc-core` machine.

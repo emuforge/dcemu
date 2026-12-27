@@ -47,6 +47,32 @@ pub trait PvrBackend: Send {
     /// internal GPU targets.
     fn start_render(&mut self, vram: &mut [u8], palette: &[u32; 1024]);
 
+    /// Executes a `STARTRENDER` pass with optional zero-cost extra hooks.
+    fn start_render_with_extras(
+        &mut self,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        _extras: &mut crate::extras::ExtraHooks,
+    ) {
+        self.start_render(vram, palette);
+    }
+
+    /// Synchronizes PowerVR2 core registers (`0x000..=0x1FF`) and the 128-entry
+    /// Fog Table (`0x200..=0x3FF`) from the core PVR register file.
+    fn sync_regs(&mut self, _regs: &[u32; 128], _fog_table: &[u32; 128]) {}
+
+    /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
+    fn list_init(&mut self) {}
+
+    /// Prepares the TA parser to append additional lists to the current scene (`TA_LIST_CONT`).
+    fn list_continue(&mut self) {}
+
+    /// Marks Palette RAM dirty for texture cache invalidation.
+    fn notify_palette_write(&mut self) {}
+
+    /// Invalidates cached textures and transient render targets (reset / savestate load).
+    fn invalidate_caches(&mut self) {}
+
     /// Reads out the latest display frame as tightly packed RGBA8888 pixels.
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame);
 

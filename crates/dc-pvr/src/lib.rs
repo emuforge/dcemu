@@ -32,6 +32,7 @@ use std::any::Any;
 
 use dc_bus::clock::{Cycle, SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
 use dc_bus::config::PvrRenderConfig;
+use dc_bus::extras::ExtraHooks;
 use dc_bus::irq::{IrqController, isterr, istnrm};
 use dc_bus::map::VRAM_SIZE;
 use dc_bus::traits::{PvrBackend, PvrFrame};
@@ -222,17 +223,49 @@ impl PvrBackend for SoftwarePvrBackend {
     }
 
     fn start_render(&mut self, vram: &mut [u8], palette: &[u32; 1024]) {
+        let mut none = ExtraHooks::default();
+        PvrBackend::start_render_with_extras(self, vram, palette, &mut none);
+    }
+
+    fn start_render_with_extras(
+        &mut self,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        extras: &mut ExtraHooks,
+    ) {
         self.renders = self.renders.wrapping_add(1);
         self.check_palette_hash(palette);
         self.scene.populate_render_state(&self.regs, vram);
-        self.rasterizer.render_scene(
+        let mut render_extras = RenderExtras::from_hooks(extras);
+        self.rasterizer.render_scene_with_extras(
             &self.scene,
             self.config,
             vram,
             palette,
             &mut self.tex_cache,
             &mut self.dirty,
+            &mut render_extras,
         );
+    }
+
+    fn sync_regs(&mut self, regs: &[u32; 128], fog_table: &[u32; 128]) {
+        SoftwarePvrBackend::sync_regs(self, &PvrRegs { core: *regs, fog_table: *fog_table });
+    }
+
+    fn list_init(&mut self) {
+        SoftwarePvrBackend::list_init(self);
+    }
+
+    fn list_continue(&mut self) {
+        SoftwarePvrBackend::list_continue(self);
+    }
+
+    fn notify_palette_write(&mut self) {
+        SoftwarePvrBackend::notify_palette_write(self);
+    }
+
+    fn invalidate_caches(&mut self) {
+        SoftwarePvrBackend::invalidate_caches(self);
     }
 
     fn read_display_rgba(&mut self, vram: &[u8], out: &mut PvrFrame) {
@@ -313,11 +346,9 @@ impl Pvr {
         self.total_lines = defaults.spg_total_lines();
         self.field_num = false;
         self.line_start_cycle = 0;
-        if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
-            sw.sync_regs(&defaults);
-            sw.list_init();
-            sw.invalidate_caches();
-        }
+        self.backend.sync_regs(&self.regs, &self.fog_table);
+        self.backend.list_init();
+        self.backend.invalidate_caches();
     }
 
     /// Returns a cloned [`PvrRegs`] snapshot of the current core register file
@@ -357,6 +388,19 @@ impl Pvr {
     /// covering core regs `0x000..=0x1FF`, Fog Table `0x200..=0x3FF`, and
     /// Palette RAM `0x1000..=0x1FFF`).
     pub fn write_reg(&mut self, offset: u32, val: u32, irqs: &mut dyn IrqController) {
+        let mut none = ExtraHooks::default();
+        self.write_reg_with_extras(offset, val, irqs, &mut none);
+    }
+
+    /// Writes a 32-bit PowerVR2 register with optional zero-cost extra hooks
+    /// forwarded to `STARTRENDER` on both software and hardware backends.
+    pub fn write_reg_with_extras(
+        &mut self,
+        offset: u32,
+        val: u32,
+        irqs: &mut dyn IrqController,
+        extras: &mut ExtraHooks,
+    ) {
         if (reg_offset::FOG_TABLE_START..=reg_offset::FOG_TABLE_END).contains(&offset) {
             let idx = ((offset - reg_offset::FOG_TABLE_START) >> 2) as usize;
             self.fog_table[idx & 0x7F] = val;
@@ -392,18 +436,12 @@ impl Pvr {
                     // Bit 0: Tile Accelerator soft reset.
                     self.ta.list_init(&mut self.scene);
                     self.yuv.reset();
-                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
-                    {
-                        sw.list_init();
-                    }
+                    self.backend.list_init();
                 }
                 if (val & 2) != 0 {
                     // Bit 1: Core / ISP / TSP soft reset.
                     self.scene.clear();
-                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
-                    {
-                        sw.list_init();
-                    }
+                    self.backend.list_init();
                 }
             }
             reg_offset::SPG_LOAD => {
@@ -415,9 +453,7 @@ impl Pvr {
             }
             reg_offset::PAL_RAM_CTRL => {
                 self.dirty.mark_palette_dirty();
-                if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
-                    sw.notify_palette_write();
-                }
+                self.backend.notify_palette_write();
             }
             reg_offset::TA_OL_BASE => {
                 self.regs[(reg_offset::TA_NEXT_OPB as usize) >> 2] = val & 0x007F_FFE0;
@@ -432,10 +468,7 @@ impl Pvr {
                     self.regs[(reg_offset::TA_ITP_CURRENT as usize) >> 2] =
                         self.regs[(reg_offset::TA_ISP_BASE as usize) >> 2] & 0x007F_FFFC;
                     self.ta.list_init(&mut self.scene);
-                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
-                    {
-                        sw.list_init();
-                    }
+                    self.backend.list_init();
                 }
             }
             reg_offset::TA_LIST_CONT => {
@@ -443,10 +476,7 @@ impl Pvr {
                     let next_init = self.regs[(reg_offset::TA_NEXT_OPB_INIT as usize) >> 2];
                     self.regs[(reg_offset::TA_NEXT_OPB as usize) >> 2] = next_init & 0x007F_FFE0;
                     self.ta.list_continue();
-                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
-                    {
-                        sw.list_continue();
-                    }
+                    self.backend.list_continue();
                 }
             }
             reg_offset::TA_YUV_TEX_BASE => {
@@ -461,7 +491,7 @@ impl Pvr {
                 let regs_snap = self.pvr_regs();
                 self.scene.populate_render_state(&regs_snap, &self.vram);
                 self.sync_backend_regs();
-                self.backend.start_render(&mut self.vram, &self.palette);
+                self.backend.start_render_with_extras(&mut self.vram, &self.palette, extras);
                 irqs.raise_normal(PVR_RENDER_DONE_ALL);
                 return;
             }
@@ -478,9 +508,7 @@ impl Pvr {
         if self.palette[idx] != val {
             self.palette[idx] = val;
             self.dirty.mark_palette_dirty();
-            if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
-                sw.notify_palette_write();
-            }
+            self.backend.notify_palette_write();
         }
     }
 
@@ -655,10 +683,7 @@ impl Pvr {
     }
 
     fn sync_backend_regs(&mut self) {
-        let snap = self.pvr_regs();
-        if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
-            sw.sync_regs(&snap);
-        }
+        self.backend.sync_regs(&self.regs, &self.fog_table);
     }
 }
 
@@ -687,11 +712,8 @@ impl Stateful for Pvr {
         if io.loading() {
             self.dirty.invalidate_all();
             self.scene.clear();
-            let snap = self.pvr_regs();
-            if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>() {
-                sw.sync_regs(&snap);
-                sw.invalidate_caches();
-            }
+            self.backend.sync_regs(&self.regs, &self.fog_table);
+            self.backend.invalidate_caches();
         }
     }
 }

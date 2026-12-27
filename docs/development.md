@@ -3,7 +3,7 @@
 ## Building and checks
 
 During local bring-up, `dcemu` points its `forge-*` workspace dependencies at the isolated sibling
-checkout `../dcemu-forge`. Run the full workspace check suite with:
+checkout `../forge`. Run the full workspace check suite with:
 
 ```
 ./tools/check.sh
@@ -104,7 +104,7 @@ cargo run --release -p dcemu-lab -- sweep path/to/game.cue --frames 60
 ## Verifying `dcemu-libretro` with `forge-libretro-check`
 
 Because `dcemu` is a live (`Pace::Own`) core, pass `--live` to `forge-libretro-check` (built from
-`../dcemu-forge`) with `dcemu_libretro.so` and `packaging/libretro/dcemu_libretro.info` staged
+`../forge`) with `dcemu_libretro.so` and `packaging/libretro/dcemu_libretro.info` staged
 together:
 
 ```
@@ -119,10 +119,10 @@ forge-libretro-check /path/to/staged/dcemu_libretro.so path/to/game.cue \
 
 ```
 SH4_TESTS=/path/to/SingleStepTests/sh4/v1 \
-  cargo test --manifest-path ../dcemu-forge/Cargo.toml -p forge-sh4 -- --ignored
+  cargo test --manifest-path ../forge/Cargo.toml -p forge-sh4 -- --ignored
 
 SH4_TESTS=/path/to/SingleStepTests/sh4/v1 \
-  cargo test --manifest-path ../dcemu-forge/Cargo.toml -p forge-sh4-jit -- --ignored
+  cargo test --manifest-path ../forge/Cargo.toml -p forge-sh4-jit -- --ignored
 ```
 
 ## Vulkan validation layers

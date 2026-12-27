@@ -24,7 +24,7 @@ release candidate.
 
 ## Planned CI release targets
 
-Once the sibling `../dcemu-forge` crates merge upstream into `emuforge/forge` and CI workflows are
+Once the sibling `../forge` crates merge upstream into `emuforge/forge` and CI workflows are
 added, releases cut through `./harness release` will publish:
 
 - Standalone packages (`dcemu`) for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`),

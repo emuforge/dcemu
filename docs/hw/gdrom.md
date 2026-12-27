@@ -3,7 +3,7 @@
 `dc-gdrom` emulates the Sega Dreamcast G1 Bus GD-ROM drive (`0x005F_7000..=0x005F_709F`), its
 ATA/ATAPI-4 Sega Packet Interface (SPI), GD-DMA streaming, 44.1 kHz CD-DA audio playback, and
 ECMA-119 (ISO 9660) / `IP.BIN` inspection. Optical disc containers are parsed by the shared
-`forge-disc` crate (`../dcemu-forge/crates/forge-disc`).
+`forge-disc` crate (`../forge/crates/forge-disc`).
 
 ## GD-ROM Dual-Density Disc Geometry
 

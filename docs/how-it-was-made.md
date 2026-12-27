@@ -28,7 +28,7 @@ suites. See [Attribution](../ATTRIBUTION.md) for license and credit details.
 | Decision or task | Who | Summary |
 |---|---|---|
 | License and architecture | Owner | MPL-2.0 from scratch in Rust, built strictly from public manuals, standards, and tests |
-| Shared `forge` crates | Owner | Place `forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi` ARMv3/FIQ/JIT, `forge-disc` GD-ROM support, `forge-libretro` `LiveFrameGate`, and Dreamcast touch controls in `../dcemu-forge` so future NAOMI and Atomiswave cores share them |
+| Shared `forge` crates | Owner | Place `forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi` ARMv3/FIQ/JIT, `forge-disc` GD-ROM support, `forge-libretro` `LiveFrameGate`, and Dreamcast touch controls in `../forge` so future NAOMI and Atomiswave cores share them |
 | Base settings and 4 default-built extras | Owner | Flat 18-setting list (14 base options + 4 zero-cost optional extras `dc-widescreen`, `dc-vmu-overlay`, `dc-texupscale`, `dc-hdpacks`, all defaulting to `Off`) |
 | Target platforms and art direction | Owner | Native Linux (`x86_64`), macOS (`arm64` Apple Silicon + MoltenVK), and Android (`arm64` Vulkan); brand-free top-down Dreamcast logo and authentic controller SVG |
 | Hardware specs, `dc-bios`, ROMFONT, and docs | Agents | Authored subsystem hardware specs from public documentation; implemented `dc-bios`, FlashROM init, streaming GDC syscalls, SIL OFL-1.1 24x24 JIS X 0208 ROMFONT (`tools/gen_romfont.py`), and `docs/` |
@@ -39,11 +39,11 @@ suites. See [Attribution](../ATTRIBUTION.md) for license and credit details.
 
 ## Build chronicle (git milestones)
 
-1. **Milestone 1 - Workspace scaffold and frozen contracts** (`dcemu`: `f00aa8e`; `dcemu-forge`:
+1. **Milestone 1 - Workspace scaffold and frozen contracts** (`dcemu`: `f00aa8e`; `forge`:
    `e3bf778`): Established the workspace layout, acyclic `dc-bus` traits (`PvrBackend`,
    `MapleBusInterface`, `GdromDrive`, `BiosInterface`, `ExtraHooks`), physical memory map, HOLLY
    IRQ constants, and savestate section contracts.
-2. **Milestone 2 - Shared SH-4 CPU, GD-ROM containers, and ARMv3 sound CPU** (`dcemu-forge`:
+2. **Milestone 2 - Shared SH-4 CPU, GD-ROM containers, and ARMv3 sound CPU** (`forge`:
    `425a6c6`, `a95fcd1`, `8e5712f`, `cf13726`): Implemented the Hitachi SH-4 interpreter, FPU,
    64-entry UTLB / 4-entry ITLB MMU, Store Queues, OCRAM, and on-chip peripherals in `forge-sh4`
    (228/228 `SingleStepTests/sh4` groups); added Redump `.cue`, `.gdi`, `.chd` (`CHGD`/`CHGT`),
@@ -52,14 +52,14 @@ suites. See [Attribution](../ATTRIBUTION.md) for license and credit details.
    `29c0b05`, `b37e245`, `8671d37`, `dc83049`): Implemented `dc-holly`, `dc-maple`, `dc-bios`,
    `dc-gdrom`, `dc-aica`, `dc-pvr`, `dc-pvr-vk` (Vulkan 1.1 per-pixel OIT + DMA-BUF/external-memory
    sharing), all 4 optional extras, and full `dc-core` + 5-app integration.
-4. **Milestone 4 - Pure-Rust `x86_64` SH-4 JIT and hardware accuracy wave** (`dcemu-forge`:
+4. **Milestone 4 - Pure-Rust `x86_64` SH-4 JIT and hardware accuracy wave** (`forge`:
    `306243b`, `d281ad8`, `16e9ced`; `dcemu`: `7a1cb1b`, `c8cab6c`, `301d902`, `513617b`,
    `5c3bd82`, `6023625`, `b255e70`, `14d3d81`, `595abe5`, `02f6cd6`): Built the `x86_64` SSE2
    SH-4 JIT (228/228 `SingleStepTests/sh4`), added `LiveFrameGate` pacing to `forge-libretro`,
    and locked down the PVR2, Sort-DMA, FlashROM, Maple, WinCE GDC streaming, and AICA hardware
    behaviors listed below.
 5. **Milestone 5 - Native MMU JIT, ARMv3 JIT, async Vulkan, JIS X 0208 ROMFONT, and cross-platform
-   AArch64 release readiness** (`dcemu-forge`: `5ef37a7`, `917be61`, `644f693`, `95d4acd`,
+   AArch64 release readiness** (`forge`: `5ef37a7`, `917be61`, `644f693`, `95d4acd`,
    `3b2f73f`, `063b1d1`; `dcemu`: `48c2abd`, `71bacab`, `a2812cb`, `5e4f864`, `e95a6c0`, `04a02bf`,
    `63b421d`, `647b7ef`, `1446b02`, `784e07d`, `a4d51b5`): Added native MMU (`MMUCR.AT == 1`)
    JIT execution with inline 4 KiB soft-TLB, inline OCRAM, L1+L2 SMC invalidation, and JIT idle

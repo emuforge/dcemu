@@ -13,18 +13,17 @@ homepage = "https://emuforge.org/emulators/dcemu/"
 publish = false
 
 [workspace.dependencies]
-# Isolated local copy of emuforge/forge so repos/forge stays untouched during bring-up.
-forge-app = { path = "../dcemu-forge/crates/forge-app" }
-forge-arm7tdmi = { path = "../dcemu-forge/crates/forge-arm7tdmi" }
-forge-c = { path = "../dcemu-forge/crates/forge-c" }
-forge-disc = { path = "../dcemu-forge/crates/forge-disc" }
-forge-firmware = { path = "../dcemu-forge/crates/forge-firmware" }
-forge-lab = { path = "../dcemu-forge" }
-forge-libretro = { path = "../dcemu-forge/crates/forge-libretro" }
-forge-sh4 = { path = "../dcemu-forge/crates/forge-sh4" }
-forge-sh4-jit = { path = "../dcemu-forge/crates/forge-sh4-jit" }
-forge-state = { path = "../dcemu-forge/crates/forge-state" }
-forge-sweep = { path = "../dcemu-forge/crates/forge-sweep" }
+forge-app = { path = "../forge/crates/forge-app" }
+forge-arm7tdmi = { path = "../forge/crates/forge-arm7tdmi" }
+forge-c = { path = "../forge/crates/forge-c" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-firmware = { path = "../forge/crates/forge-firmware" }
+forge-lab = { path = "../forge" }
+forge-libretro = { path = "../forge/crates/forge-libretro" }
+forge-sh4 = { path = "../forge/crates/forge-sh4" }
+forge-sh4-jit = { path = "../forge/crates/forge-sh4-jit" }
+forge-state = { path = "../forge/crates/forge-state" }
+forge-sweep = { path = "../forge/crates/forge-sweep" }
 
 ash = "0.38.0"
 log = "0.4.29"

@@ -8,10 +8,10 @@ contract layer, and one versioned `forge-state` savestate format.
 
 | Crate / App | Role | Dependencies |
 |---|---|---|
-| `../dcemu-forge/crates/forge-sh4` | Reusable Hitachi SH-4 CPU interpreter (integer ISA, FPU, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, TMU, DMAC, INTC, SCIF) | `forge-state` |
-| `../dcemu-forge/crates/forge-sh4-jit` | Pure-Rust `x86_64` SSE2 SH-4 dynamic recompiler with block cache, SMC/DMA page invalidation, and MMU block-cache fallback | `forge-sh4`, `forge-jit-memory` |
-| `../dcemu-forge/crates/forge-arm7tdmi` | Reusable ARM7DI (ARMv3) sound CPU with FIQ support for Yamaha AICA | `forge-state` |
-| `../dcemu-forge/crates/forge-disc` | Shared CD-ROM / GD-ROM image readers (Redump `.cue`, `.gdi`, `.cdi`, `.chd` `CHGD`/`CHGT`, `.iso`, `.zip`) | `chd`, `forge-zip` |
+| `../forge/crates/forge-sh4` | Reusable Hitachi SH-4 CPU interpreter (integer ISA, FPU, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, TMU, DMAC, INTC, SCIF) | `forge-state` |
+| `../forge/crates/forge-sh4-jit` | Pure-Rust `x86_64` SSE2 SH-4 dynamic recompiler with block cache, SMC/DMA page invalidation, and MMU block-cache fallback | `forge-sh4`, `forge-jit-memory` |
+| `../forge/crates/forge-arm7tdmi` | Reusable ARM7DI (ARMv3) sound CPU with FIQ support for Yamaha AICA | `forge-state` |
+| `../forge/crates/forge-disc` | Shared CD-ROM / GD-ROM image readers (Redump `.cue`, `.gdi`, `.cdi`, `.chd` `CHGD`/`CHGT`, `.iso`, `.zip`) | `chd`, `forge-zip` |
 | `crates/dc-bus` | Frozen hardware contracts: memory map, clocks, IRQs, DMA, traits, config, extra plug points | `forge-state` |
 | `crates/dc-holly` | HOLLY ASIC, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM | `dc-bus`, `forge-state` |
 | `crates/dc-pvr` | PowerVR2 CLX2 registers, 8 MiB VRAM (64/32-bit), YUV converter, SPG timing, TA parser, texture decoders, 1x software TBDR | `dc-bus`, `forge-state` |

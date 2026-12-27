@@ -65,8 +65,8 @@ and 2-in-flight async Vulkan submission across three platforms:
 ## Reproducing locally
 
 ```
-# Run SH-4 interpreter and JIT benchmarks / tests in ../dcemu-forge
-cargo test --release --manifest-path ../dcemu-forge/Cargo.toml -p forge-sh4 -p forge-sh4-jit
+# Run SH-4 interpreter and JIT benchmarks / tests in ../forge
+cargo test --release --manifest-path ../forge/Cargo.toml -p forge-sh4 -p forge-sh4-jit
 
 # Compare headless JIT vs Interpreter speed on your own disc image
 cargo run --release -p dcemu-dev -- run path/to/game.cue --frames 240 --cpu interp --gpu vk

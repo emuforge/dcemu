@@ -4,7 +4,7 @@ The Sega Dreamcast main processor is a little-endian Hitachi SH-4 (SH7091 custom
 architecturally compatible with the SH7750) clocked at `200 MHz`, paired with a `100 MHz`
 system bus and `50 MHz` peripheral clock (`PCLK`).
 
-In `dcemu`, the CPU lives in two shared crates in `../dcemu-forge`:
+In `dcemu`, the CPU lives in two shared crates in `../forge`:
 
 - **`forge-sh4`:** Reference interpreter, FPU, 64-entry UTLB / 4-entry ITLB MMU, Store Queues,
   OCRAM, and on-chip peripherals (CCN, UBC, BSC, DMAC, CPG, RTC, INTC, TMU, SCIF).

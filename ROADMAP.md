@@ -4,7 +4,7 @@ This roadmap tracks the from-scratch MPL-2.0 bring-up and stabilization of `dcem
 
 ## Milestone 1: Isolated Workspace and Contracts (Complete)
 
-- Isolated local `forge` copy (`../dcemu-forge`) with shared `forge-sh4` and `forge-sh4-jit` crates
+- Isolated local `forge` copy (`../forge`) with shared `forge-sh4` and `forge-sh4-jit` crates
   designed for reuse by future Dreamcast, NAOMI, and Atomiswave cores.
 - Acyclic workspace (`dc-bus`, `dc-holly`, `dc-pvr`, `dc-pvr-vk`, `dc-aica`, `dc-maple`,
   `dc-gdrom`, `dc-bios`, `dc-core`), four owner-approved optional extras (`dc-widescreen`,

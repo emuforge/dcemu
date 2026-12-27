@@ -13,12 +13,12 @@
 3. **Writing style:** Never use em dashes (U+2014) in any file, comment, doc, or commit message.
 4. **Git hygiene:** Never add `Co-authored-by:` or AI attribution lines to commits. Keep changes
    local unless explicitly instructed to push.
-5. **Isolated forge:** All `forge-*` dependencies point to `../dcemu-forge/crates/...`. Never edit
+5. **Isolated forge:** All `forge-*` dependencies point to `../forge/crates/...`. Never edit
    `../forge`.
 
 ## Crate boundaries (acyclic)
 
-- `../dcemu-forge/crates/forge-sh4`: Reusable Hitachi SH-4 CPU core (FPU, MMU, SQ, OCRAM, on-chip).
+- `../forge/crates/forge-sh4`: Reusable Hitachi SH-4 CPU core (FPU, MMU, SQ, OCRAM, on-chip).
 - `crates/dc-bus`: Frozen contracts (memory map, clocks, IRQs, DMA, traits, config, extra hooks).
 - `crates/dc-holly`: HOLLY ASIC, bus routing, IRQ matrix, G1/G2/PVR/Maple DMA, 128 KiB FlashROM.
 - `crates/dc-pvr`: PowerVR2 CLX2 registers, SPG, TA parser, VRAM 64/32-bit paths, software TBDR.

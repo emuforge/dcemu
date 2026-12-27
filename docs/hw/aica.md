@@ -7,7 +7,7 @@ battery-backed **Real-Time Clock (RTC)**.
 
 In `dcemu`, the AICA synthesizer, DSP, timers, interrupts, and RTC live in `crates/dc-aica`,
 while the ARM7DI CPU core (interpreter + native `x86_64` and 1:1 `aarch64` ARMv3 JITs) lives in
-the shared `forge-arm7tdmi` crate (`../dcemu-forge/crates/forge-arm7tdmi`).
+the shared `forge-arm7tdmi` crate (`../forge/crates/forge-arm7tdmi`).
 
 ## Dual-CPU Memory Map
 

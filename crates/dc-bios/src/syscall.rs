@@ -216,40 +216,120 @@ pub struct SyscallContext<'a> {
     pub flash: &'a mut [u8],
     /// Optional mounted disc for GD-ROM HLE commands.
     pub disc: Option<&'a mut (dyn DiscSource + 'static)>,
+    /// Optional SH-4 virtual-to-physical translator `(va, is_write) -> Result<phys, ()>`.
+    /// When `None`, falls back to direct `va & 0x1FFF_FFFF` masking. Returning
+    /// `Err(())` signals a guest TLB miss so the syscall aborts with
+    /// `tlb_fault = true` and `dc-core` can raise the SH-4 MMU fault to retry.
+    pub translate_va: Option<&'a mut dyn FnMut(u32, bool) -> Result<u32, ()>>,
+    /// Set to `true` when any guest access during [`dispatch_syscall`] hit a
+    /// TLB miss via `translate_va`. No syscall state is committed when `true`.
+    pub tlb_fault: bool,
 }
 
 #[inline]
-fn ram_off(va: u32) -> Option<usize> {
-    let phys = va & 0x1FFF_FFFF;
-    if (0x0C00_0000..0x0D00_0000).contains(&phys) {
-        Some((phys - 0x0C00_0000) as usize)
-    } else {
-        None
-    }
+fn phys_to_ram_off(phys: u32) -> Option<usize> {
+    let p = phys & 0x1FFF_FFFF;
+    if (0x0C00_0000..0x0D00_0000).contains(&p) { Some((p - 0x0C00_0000) as usize) } else { None }
 }
 
-fn ram_read_u32(ram: &[u8], va: u32) -> u32 {
-    if let Some(off) = ram_off(va)
-        && off + 4 <= ram.len()
-    {
-        return u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+impl SyscallContext<'_> {
+    fn translate_ram_off(&mut self, va: u32, is_write: bool) -> Result<Option<usize>, ()> {
+        let phys = if let Some(ref mut tr) = self.translate_va {
+            match tr(va, is_write) {
+                Ok(p) => p,
+                Err(()) => {
+                    self.tlb_fault = true;
+                    return Err(());
+                }
+            }
+        } else {
+            va & 0x1FFF_FFFF
+        };
+        Ok(phys_to_ram_off(phys))
     }
-    0
-}
 
-fn ram_write_u32(ram: &mut [u8], va: u32, val: u32) {
-    if let Some(off) = ram_off(va)
-        && off + 4 <= ram.len()
-    {
-        ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    /// Probes every 4 KiB page covered by `[va .. va + len)` so multi-page
+    /// guest accesses are atomic with respect to SH-4 TLB misses.
+    fn probe_guest_pages(&mut self, va: u32, len: usize, is_write: bool) -> Result<bool, ()> {
+        if len == 0 {
+            return Ok(true);
+        }
+        let mut cur_va = va;
+        let mut remaining = len;
+        while remaining > 0 {
+            let page_rem = 0x1000 - ((cur_va as usize) & 0xFFF);
+            let step = remaining.min(page_rem);
+            let Some(off) = self.translate_ram_off(cur_va, is_write)? else {
+                return Ok(false);
+            };
+            if off.saturating_add(step) > self.ram.len() {
+                return Ok(false);
+            }
+            cur_va = cur_va.wrapping_add(step as u32);
+            remaining -= step;
+        }
+        Ok(true)
+    }
+
+    fn read_guest_bytes(&mut self, va: u32, out: &mut [u8]) -> Result<bool, ()> {
+        if !self.probe_guest_pages(va, out.len(), false)? {
+            return Ok(false);
+        }
+        let mut cur_va = va;
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let page_rem = 0x1000 - ((cur_va as usize) & 0xFFF);
+            let step = (out.len() - pos).min(page_rem);
+            let Some(off) = self.translate_ram_off(cur_va, false)? else {
+                return Ok(false);
+            };
+            out[pos..pos + step].copy_from_slice(&self.ram[off..off + step]);
+            cur_va = cur_va.wrapping_add(step as u32);
+            pos += step;
+        }
+        Ok(true)
+    }
+
+    fn write_guest_bytes(&mut self, va: u32, data: &[u8]) -> Result<bool, ()> {
+        if !self.probe_guest_pages(va, data.len(), true)? {
+            return Ok(false);
+        }
+        let mut cur_va = va;
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let page_rem = 0x1000 - ((cur_va as usize) & 0xFFF);
+            let step = (data.len() - pos).min(page_rem);
+            let Some(off) = self.translate_ram_off(cur_va, true)? else {
+                return Ok(false);
+            };
+            self.ram[off..off + step].copy_from_slice(&data[pos..pos + step]);
+            cur_va = cur_va.wrapping_add(step as u32);
+            pos += step;
+        }
+        Ok(true)
+    }
+
+    fn read_guest_u32(&mut self, va: u32) -> Result<Option<u32>, ()> {
+        let mut buf = [0u8; 4];
+        if self.read_guest_bytes(va, &mut buf)? {
+            Ok(Some(u32::from_le_bytes(buf)))
+        } else {
+            Ok(None)
+        }
     }
 }
 
 /// Dispatches an intercepted Dreamcast BIOS HLE syscall, updating `ctx.r[0]`,
 /// `ctx.ram`, `ctx.flash`, and `bios` state, and optionally recording a
 /// [`SyscallBoundaryEvent`] for `forge-firmware` comparison.
+///
+/// If a guest virtual address triggers a TLB miss via `ctx.translate_va`, this
+/// returns with `ctx.tlb_fault == true` without mutating `ctx.r[0]`,
+/// `bios.gdc`, `bios.syscalls_handled`, or `bios.boundary_events`.
 pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut SyscallContext<'_>) {
+    ctx.tlb_fault = false;
     let args = [ctx.r[4], ctx.r[5], ctx.r[6], ctx.r[7]];
+    let saved_gdc = bios.gdc.clone();
     let result = match syscall {
         BiosSyscall::SysInfo => handle_sysinfo(ctx),
         BiosSyscall::FontRom => handle_font(bios, ctx),
@@ -270,6 +350,10 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
             0
         }
     };
+    if ctx.tlb_fault {
+        bios.gdc = saved_gdc;
+        return;
+    }
     ctx.r[0] = result;
     bios.syscalls_handled = bios.syscalls_handled.wrapping_add(1);
     if bios.record_boundary_events {
@@ -292,13 +376,8 @@ fn handle_sysinfo(ctx: &mut SyscallContext<'_>) -> u32 {
         }
         2 => {
             // SYSINFO_ICON: writes a clean 704-byte VMU icon into buffer at R5.
-            if let Some(off) = ram_off(ctx.r[5])
-                && off + 704 <= ctx.ram.len()
-            {
-                ctx.ram[off..off + 704].fill(0);
-                return 0;
-            }
-            u32::MAX
+            let zeros = [0u8; 704];
+            if ctx.write_guest_bytes(ctx.r[5], &zeros).unwrap_or(false) { 0 } else { u32::MAX }
         }
         3 => {
             // SYSINFO_ID: returns pointer to 8-byte console ID at 0x8C00_0068.
@@ -334,8 +413,10 @@ fn handle_flashrom(ctx: &mut SyscallContext<'_>) -> u32 {
             // FLASHROM_INFO(part=r4, out_buf=r5 -> [start, size])
             let part = ctx.r[4] as usize;
             if let Some(&(start, size)) = FLASH_PARTITIONS.get(part) {
-                ram_write_u32(ctx.ram, ctx.r[5], start);
-                ram_write_u32(ctx.ram, ctx.r[5].wrapping_add(4), size);
+                let mut buf = [0u8; 8];
+                buf[0..4].copy_from_slice(&start.to_le_bytes());
+                buf[4..8].copy_from_slice(&size.to_le_bytes());
+                let _ = ctx.write_guest_bytes(ctx.r[5], &buf);
                 0
             } else {
                 u32::MAX
@@ -345,12 +426,11 @@ fn handle_flashrom(ctx: &mut SyscallContext<'_>) -> u32 {
             // FLASHROM_READ(pos=r4, buf=r5, len=r6) -> bytes read or -1
             let pos = ctx.r[4] as usize;
             let len = ctx.r[6] as usize;
-            if pos + len <= FLASH_SIZE
-                && let Some(dst) = ram_off(ctx.r[5])
-                && dst + len <= ctx.ram.len()
-            {
-                ctx.ram[dst..dst + len].copy_from_slice(&ctx.flash[pos..pos + len]);
-                return len as u32;
+            if pos.saturating_add(len) <= FLASH_SIZE {
+                let data = ctx.flash[pos..pos + len].to_vec();
+                if ctx.write_guest_bytes(ctx.r[5], &data).unwrap_or(false) {
+                    return len as u32;
+                }
             }
             u32::MAX
         }
@@ -359,17 +439,17 @@ fn handle_flashrom(ctx: &mut SyscallContext<'_>) -> u32 {
             let pos = ctx.r[4] as usize;
             let len = ctx.r[6] as usize;
             // Refuse writes overlapping factory read-only Partition 0 (0x1A000..0x1C000).
-            if pos < 0x1C000 && pos + len > 0x1A000 {
+            if pos < 0x1C000 && pos.saturating_add(len) > 0x1A000 {
                 return u32::MAX;
             }
-            if pos + len <= FLASH_SIZE
-                && let Some(src) = ram_off(ctx.r[5])
-                && src + len <= ctx.ram.len()
-            {
-                for i in 0..len {
-                    ctx.flash[pos + i] &= ctx.ram[src + i];
+            if pos.saturating_add(len) <= FLASH_SIZE {
+                let mut src = vec![0u8; len];
+                if ctx.read_guest_bytes(ctx.r[5], &mut src).unwrap_or(false) {
+                    for i in 0..len {
+                        ctx.flash[pos + i] &= src[i];
+                    }
+                    return len as u32;
                 }
-                return len as u32;
             }
             u32::MAX
         }
@@ -407,9 +487,31 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // GDCCMD_REQ_CMD(cmd=r4, params_ptr=r5) -> cmd_id
             let cmd = ctx.r[4];
             let p_ptr = ctx.r[5];
-            let p0 = ram_read_u32(ctx.ram, p_ptr);
-            let p1 = ram_read_u32(ctx.ram, p_ptr.wrapping_add(4));
-            let p2 = ram_read_u32(ctx.ram, p_ptr.wrapping_add(8));
+
+            // Only read the parameter words actually required by each GDC command
+            // so commands passing `params_ptr = 0` or stack pointers near a page
+            // boundary never cause spurious TLB faults.
+            let param_count: usize = match cmd {
+                gdc_cmd::PIOREAD
+                | gdc_cmd::DMAREAD
+                | gdc_cmd::READ
+                | gdc_cmd::PIOREAD_STREAM
+                | gdc_cmd::DMAREAD_STREAM
+                | gdc_cmd::GETSCD => 3,
+                gdc_cmd::GETTOC | gdc_cmd::GETTOC2 | gdc_cmd::GETSES => 2,
+                gdc_cmd::SEEK | gdc_cmd::GET_VERS | gdc_cmd::REQSTAT => 1,
+                _ => 0,
+            };
+            let mut params = [0u32; 3];
+            if param_count > 0 && p_ptr != 0 {
+                for (i, slot) in params.iter_mut().take(param_count).enumerate() {
+                    let Ok(opt) = ctx.read_guest_u32(p_ptr.wrapping_add((i as u32) * 4)) else {
+                        return 0;
+                    };
+                    *slot = opt.unwrap_or(0);
+                }
+            }
+            let [p0, p1, p2] = params;
 
             let cmd_id = bios.gdc.next_cmd_id;
             bios.gdc.next_cmd_id = bios.gdc.next_cmd_id.wrapping_add(1).max(1);
@@ -426,31 +528,74 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     let count = p1;
                     let dst_va = p2;
                     let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
-                    let mut ok = false;
-                    if let (Some(disc), Some(mut dst)) = (ctx.disc.as_deref_mut(), ram_off(dst_va))
+                    let total_bytes = (count as usize).saturating_mul(sec_size);
+                    let is_dma = matches!(cmd, gdc_cmd::DMAREAD | gdc_cmd::DMAREAD_STREAM);
+                    // G1 GD-DMA targets physical Main RAM directly (Katana gdFs passes
+                    // physical `0x0Cxx_xxxx` even with MMUCR.AT=1, e.g. Ikaruga/Rez).
+                    // Use direct physical addressing when `dst_va` is already in
+                    // physical Main RAM or P1/P2 Main RAM; otherwise translate through
+                    // the SH-4 MMU (e.g. WinCE P0 virtual buffers like `0x08xx_xxxx`).
+                    let direct_phys_off = if is_dma
+                        && (dst_va >= 0x8000_0000 || (0x0C00_0000..0x0D00_0000).contains(&dst_va))
                     {
+                        phys_to_ram_off(dst_va)
+                    } else {
+                        None
+                    };
+
+                    // Pre-probe all destination pages when writing through MMU so a
+                    // TLB miss aborts atomically before advancing GDC state.
+                    if direct_phys_off.is_none() {
+                        match ctx.probe_guest_pages(dst_va, total_bytes, true) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                bios.gdc.last_cmd_status = -1;
+                                return cmd_id;
+                            }
+                            Err(()) => return 0,
+                        }
+                    }
+
+                    let mut ok = false;
+                    if ctx.disc.is_some() {
                         ok = true;
                         let mut raw = [0u8; 2352];
                         let mut user = [0u8; 2048];
                         for i in 0..count {
-                            if dst + sec_size > ctx.ram.len() {
-                                ok = false;
-                                break;
-                            }
-                            let res = if sec_size == 2352 {
-                                disc.read_sector_raw(fad + i, &mut raw).map(|()| {
-                                    ctx.ram[dst..dst + 2352].copy_from_slice(&raw);
-                                })
+                            let read_res = if sec_size == 2352 {
+                                ctx.disc
+                                    .as_deref_mut()
+                                    .expect("disc checked")
+                                    .read_sector_raw(fad + i, &mut raw)
                             } else {
-                                disc.read_sector_data(fad + i, &mut user).map(|()| {
-                                    ctx.ram[dst..dst + 2048].copy_from_slice(&user);
-                                })
+                                ctx.disc
+                                    .as_deref_mut()
+                                    .expect("disc checked")
+                                    .read_sector_data(fad + i, &mut user)
                             };
-                            if res.is_err() {
+                            if read_res.is_err() {
                                 ok = false;
                                 break;
                             }
-                            dst += sec_size;
+                            let slice: &[u8] = if sec_size == 2352 { &raw } else { &user };
+                            if let Some(base_off) = direct_phys_off {
+                                let dst = base_off + (i as usize) * sec_size;
+                                if dst + sec_size > ctx.ram.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                ctx.ram[dst..dst + sec_size].copy_from_slice(slice);
+                            } else {
+                                let cur_va = dst_va.wrapping_add(i.wrapping_mul(sec_size as u32));
+                                match ctx.write_guest_bytes(cur_va, slice) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                    Err(()) => return 0,
+                                }
+                            }
                             bios.gdc.last_bytes_transferred += sec_size as u32;
                             bios.gdc.current_fad = fad + i + 1;
                         }
@@ -461,13 +606,16 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     let want_hd = p0 != 0;
                     let dst_va = p1;
                     let mut ok = false;
-                    if let (Some(disc), Some(dst)) = (ctx.disc.as_deref(), ram_off(dst_va))
-                        && dst + 408 <= ctx.ram.len()
-                    {
+                    if let Some(disc) = ctx.disc.as_deref() {
                         let toc = build_toc_408(disc, want_hd);
-                        ctx.ram[dst..dst + 408].copy_from_slice(&toc);
-                        bios.gdc.last_bytes_transferred = 408;
-                        ok = true;
+                        match ctx.write_guest_bytes(dst_va, &toc) {
+                            Ok(true) => {
+                                bios.gdc.last_bytes_transferred = 408;
+                                ok = true;
+                            }
+                            Ok(false) => {}
+                            Err(()) => return 0,
+                        }
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
                 }
@@ -489,11 +637,12 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 }
                 gdc_cmd::GET_VERS => {
                     const GDC_VER: &[u8] = b"GDC Version 1.10 1999-03-31\0\0\0\0\0";
-                    if let Some(dst) = ram_off(p0)
-                        && dst + GDC_VER.len() <= ctx.ram.len()
-                    {
-                        ctx.ram[dst..dst + GDC_VER.len()].copy_from_slice(GDC_VER);
-                        bios.gdc.last_bytes_transferred = GDC_VER.len() as u32;
+                    match ctx.write_guest_bytes(p0, GDC_VER) {
+                        Ok(true) => {
+                            bios.gdc.last_bytes_transferred = GDC_VER.len() as u32;
+                        }
+                        Ok(false) => {}
+                        Err(()) => return 0,
                     }
                     bios.gdc.last_cmd_status = 2;
                 }
@@ -505,20 +654,22 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                             Some(DiscKind::CdRom) => 0x10u32,
                             _ => 0x00u32,
                         };
-                        ram_write_u32(ctx.ram, p0, bios.gdc.drive_state);
-                        ram_write_u32(ctx.ram, p0.wrapping_add(4), disc_type);
-                        ram_write_u32(ctx.ram, p0.wrapping_add(8), bios.gdc.current_fad);
-                        ram_write_u32(ctx.ram, p0.wrapping_add(12), 0);
-                        bios.gdc.last_bytes_transferred = 16;
+                        let mut buf = [0u8; 16];
+                        buf[0..4].copy_from_slice(&bios.gdc.drive_state.to_le_bytes());
+                        buf[4..8].copy_from_slice(&disc_type.to_le_bytes());
+                        buf[8..12].copy_from_slice(&bios.gdc.current_fad.to_le_bytes());
+                        match ctx.write_guest_bytes(p0, &buf) {
+                            Ok(true) => bios.gdc.last_bytes_transferred = 16,
+                            Ok(false) => {}
+                            Err(()) => return 0,
+                        }
                     }
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::GETSES => {
                     // params: [session, out_buf] -> write 6 bytes: [status, 0, track/sessions, fad_hi, fad_mid, fad_lo]
                     let session = p0;
-                    if let (Some(disc), Some(dst)) = (ctx.disc.as_deref(), ram_off(p1))
-                        && dst + 8 <= ctx.ram.len()
-                    {
+                    if let Some(disc) = ctx.disc.as_deref() {
                         let tracks = disc.tracks();
                         let (track_or_cnt, fad) = if session == 0 {
                             let sessions = if disc.kind() == DiscKind::GdRom { 2u8 } else { 1u8 };
@@ -541,35 +692,38 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                             0,
                             0,
                         ];
-                        ctx.ram[dst..dst + 8].copy_from_slice(&buf);
-                        bios.gdc.last_bytes_transferred = 6;
+                        match ctx.write_guest_bytes(p1, &buf) {
+                            Ok(true) => bios.gdc.last_bytes_transferred = 6,
+                            Ok(false) => {}
+                            Err(()) => return 0,
+                        }
                     }
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::GETSCD => {
                     // params: [format, size, out_buf]
                     let sz = (p1 as usize).min(100);
-                    if let Some(dst) = ram_off(p2)
-                        && dst + sz <= ctx.ram.len()
-                    {
-                        ctx.ram[dst..dst + sz].fill(0);
-                        if sz >= 14 {
-                            let audio_st = match bios.gdc.drive_state {
-                                3 => 0x11, // playing
-                                1 => 0x12, // paused
-                                _ => 0x15, // no audio status / idle
-                            };
-                            ctx.ram[dst + 1] = audio_st;
-                            ctx.ram[dst + 3] = 14; // length
-                            ctx.ram[dst + 4] = 0x41; // ctrl=data, adr=1
-                            ctx.ram[dst + 5] = 0x03; // track
-                            ctx.ram[dst + 6] = 0x01; // index
-                            let fad = bios.gdc.current_fad;
-                            ctx.ram[dst + 8] = ((fad >> 16) & 0xFF) as u8;
-                            ctx.ram[dst + 9] = ((fad >> 8) & 0xFF) as u8;
-                            ctx.ram[dst + 10] = (fad & 0xFF) as u8;
-                        }
-                        bios.gdc.last_bytes_transferred = sz as u32;
+                    let mut buf = [0u8; 100];
+                    if sz >= 14 {
+                        let audio_st = match bios.gdc.drive_state {
+                            3 => 0x11, // playing
+                            1 => 0x12, // paused
+                            _ => 0x15, // no audio status / idle
+                        };
+                        buf[1] = audio_st;
+                        buf[3] = 14; // length
+                        buf[4] = 0x41; // ctrl=data, adr=1
+                        buf[5] = 0x03; // track
+                        buf[6] = 0x01; // index
+                        let fad = bios.gdc.current_fad;
+                        buf[8] = ((fad >> 16) & 0xFF) as u8;
+                        buf[9] = ((fad >> 8) & 0xFF) as u8;
+                        buf[10] = (fad & 0xFF) as u8;
+                    }
+                    match ctx.write_guest_bytes(p2, &buf[..sz]) {
+                        Ok(true) => bios.gdc.last_bytes_transferred = sz as u32,
+                        Ok(false) => {}
+                        Err(()) => return 0,
                     }
                     bios.gdc.last_cmd_status = 2;
                 }
@@ -587,10 +741,11 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             if ctx.r[4] == bios.gdc.last_cmd_id && bios.gdc.last_cmd_status != 0 {
                 let st = ctx.r[5];
                 if st != 0 {
-                    ram_write_u32(ctx.ram, st, 0);
-                    ram_write_u32(ctx.ram, st.wrapping_add(4), 0);
-                    ram_write_u32(ctx.ram, st.wrapping_add(8), bios.gdc.last_bytes_transferred);
-                    ram_write_u32(ctx.ram, st.wrapping_add(12), 0);
+                    let mut buf = [0u8; 16];
+                    buf[8..12].copy_from_slice(&bios.gdc.last_bytes_transferred.to_le_bytes());
+                    if ctx.write_guest_bytes(st, &buf).is_err() {
+                        return 0;
+                    }
                 }
                 let res = bios.gdc.last_cmd_status as u32;
                 // Retire completed/errored command slots once reported so callers
@@ -617,8 +772,10 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 Some(DiscKind::CdDa) => 0x00u32,
                 Some(DiscKind::None) | None => 0x00u32,
             };
-            ram_write_u32(ctx.ram, ctx.r[4], bios.gdc.drive_state);
-            ram_write_u32(ctx.ram, ctx.r[4].wrapping_add(4), disc_type);
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&bios.gdc.drive_state.to_le_bytes());
+            buf[4..8].copy_from_slice(&disc_type.to_le_bytes());
+            let _ = ctx.write_guest_bytes(ctx.r[4], &buf);
             0
         }
         5 => {
@@ -641,17 +798,31 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         10 => {
             // CHANGE_DATA_TYPE(params_ptr=r4 -> [rw, mode, sec_type, sec_size])
             let ptr = ctx.r[4];
-            let rw = ram_read_u32(ctx.ram, ptr);
+            let Ok(rw_opt) = ctx.read_guest_u32(ptr) else {
+                return 0;
+            };
+            let rw = rw_opt.unwrap_or(0);
             if rw == 0 {
                 // Write mode
-                bios.gdc.sector_mode[0] = ram_read_u32(ctx.ram, ptr.wrapping_add(4));
-                bios.gdc.sector_mode[1] = ram_read_u32(ctx.ram, ptr.wrapping_add(8));
-                bios.gdc.sector_mode[2] = ram_read_u32(ctx.ram, ptr.wrapping_add(12));
+                let Ok(m0) = ctx.read_guest_u32(ptr.wrapping_add(4)) else {
+                    return 0;
+                };
+                let Ok(m1) = ctx.read_guest_u32(ptr.wrapping_add(8)) else {
+                    return 0;
+                };
+                let Ok(m2) = ctx.read_guest_u32(ptr.wrapping_add(12)) else {
+                    return 0;
+                };
+                bios.gdc.sector_mode[0] = m0.unwrap_or(0);
+                bios.gdc.sector_mode[1] = m1.unwrap_or(0);
+                bios.gdc.sector_mode[2] = m2.unwrap_or(0);
             } else {
                 // Read mode
-                ram_write_u32(ctx.ram, ptr.wrapping_add(4), bios.gdc.sector_mode[0]);
-                ram_write_u32(ctx.ram, ptr.wrapping_add(8), bios.gdc.sector_mode[1]);
-                ram_write_u32(ctx.ram, ptr.wrapping_add(12), bios.gdc.sector_mode[2]);
+                let mut buf = [0u8; 12];
+                buf[0..4].copy_from_slice(&bios.gdc.sector_mode[0].to_le_bytes());
+                buf[4..8].copy_from_slice(&bios.gdc.sector_mode[1].to_le_bytes());
+                buf[8..12].copy_from_slice(&bios.gdc.sector_mode[2].to_le_bytes());
+                let _ = ctx.write_guest_bytes(ptr.wrapping_add(4), &buf);
             }
             0
         }

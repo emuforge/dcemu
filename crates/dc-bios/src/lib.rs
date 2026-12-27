@@ -309,6 +309,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], BIOS_FONT_VIRTUAL_ADDR);
@@ -322,6 +324,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: None,
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -339,6 +343,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: None,
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::FlashRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -368,6 +374,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 1); // cmd id 1
@@ -468,6 +476,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -537,6 +547,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -554,6 +566,8 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 2);
@@ -569,8 +583,103 @@ mod tests {
             ram: &mut ram,
             flash: &mut flash,
             disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 0);
+    }
+
+    #[test]
+    fn syscall_virtual_address_translation_and_tlb_fault_retry() {
+        let mut bios = Bios::new();
+        let mut flash = vec![0u8; FLASH_SIZE];
+        bios.init_flash(
+            &mut flash,
+            Region::Usa,
+            Broadcast::Ntsc,
+            CableType::Vga,
+            Language::English,
+        );
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &[0x09, 0x00]);
+
+        // Map WinCE P0 virtual pages to non-contiguous physical Main RAM pages:
+        //   VA 0x080D_F000 -> PA 0x0C05_0000 (params + first part of TOC)
+        //   VA 0x080E_0000 -> PA 0x0C09_0000 (second part of TOC across 4 KiB boundary)
+        // Initially leave 0x080E_0000 unmapped to verify atomic TLB miss & retry.
+        let mut map_second_page = false;
+        let params_va = 0x080D_F790u32;
+        let toc_va = 0x080D_FF00u32; // 256 bytes in page 0x080D_F000, 152 bytes in page 0x080E_0000
+        // Write GETTOC2 params [1 (HD), toc_va] into physical page 0x0C05_0000 + 0x790.
+        ram[0x50790..0x50794].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x50794..0x50798].copy_from_slice(&toc_va.to_le_bytes());
+
+        let mut r = [0u32; 16];
+        r[0] = 0xDEAD_BEEF;
+        r[4] = gdc_cmd::GETTOC2;
+        r[5] = params_va;
+        r[6] = 0;
+        r[7] = 0;
+
+        // First attempt: page 0x080E_0000 is unmapped -> TLB fault, zero state mutation.
+        {
+            let mut tr = |va: u32, _is_write: bool| -> Result<u32, ()> {
+                match va & !0xFFF {
+                    0x080D_F000 => Ok(0x0C05_0000 | (va & 0xFFF)),
+                    0x080E_0000 if map_second_page => Ok(0x0C09_0000 | (va & 0xFFF)),
+                    _ => Err(()),
+                }
+            };
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_293E,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 0xDEAD_BEEF);
+        assert_eq!(bios.syscalls_handled, 0);
+        assert_eq!(bios.gdc.next_cmd_id, 1);
+        assert_eq!(bios.gdc.last_cmd_id, 0);
+
+        // Retry after WinCE VBR+0x400 maps 0x080E_0000 -> succeeds across both physical pages!
+        map_second_page = true;
+        {
+            let mut tr = |va: u32, _is_write: bool| -> Result<u32, ()> {
+                match va & !0xFFF {
+                    0x080D_F000 => Ok(0x0C05_0000 | (va & 0xFFF)),
+                    0x080E_0000 if map_second_page => Ok(0x0C09_0000 | (va & 0xFFF)),
+                    _ => Err(()),
+                }
+            };
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_293E,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut tr),
+                tlb_fault: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            assert!(!ctx.tlb_fault);
+        }
+        assert_eq!(r[0], 1);
+        assert_eq!(bios.syscalls_handled, 1);
+        assert_eq!(bios.gdc.last_cmd_status, 2);
+        // Track 3 entry at TOC + 8 -> VA 0x080D_FF08 -> PA 0x0C05_0F08.
+        let t3 = u32::from_le_bytes([ram[0x50F08], ram[0x50F09], ram[0x50F0A], ram[0x50F0B]]);
+        assert_eq!(t3 & 0x00FF_FFFF, GD_HD_START_FAD);
+        // Lead-out entry at TOC + 404 (entry 101) -> VA 0x080E_0094 -> PA 0x0C09_0094!
+        let lead_out = u32::from_le_bytes([ram[0x90094], ram[0x90095], ram[0x90096], ram[0x90097]]);
+        assert_eq!(lead_out & 0x00FF_FFFF, GD_HD_START_FAD + 1000);
     }
 }

@@ -12,9 +12,13 @@ pub mod identify;
 use std::path::Path;
 
 use dc_aica::Aica;
-use dc_bios::{Bios, BootResult, SyscallContext, boot_disc, install_hle_ram_vectors, load_elf};
+use dc_bios::boot::BOOT_INITIAL_VBR;
+use dc_bios::{
+    BOOT_INITIAL_FPSCR, BOOT_INITIAL_SP, BOOT_INITIAL_SR, Bios, BootResult, SyscallContext,
+    boot_disc, install_hle_ram_vectors, load_elf,
+};
 use dc_bus::clock::{SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
-use dc_bus::config::{Broadcast, PowerOn, PvrRenderConfig, Region};
+use dc_bus::config::{Broadcast, CpuMode, PowerOn, PvrRenderConfig, Region};
 use dc_bus::dma::{DmaDirection, HollyDmaChannel};
 use dc_bus::extras::ExtraHooks;
 use dc_bus::irq::{IrqController, istnrm};
@@ -27,18 +31,19 @@ use dc_bus::map::{
     TA_YUV_FIFO_BASE, TA_YUV_FIFO_END, VRAM_32_BASE, VRAM_32_END, VRAM_64_BASE, VRAM_64_END,
 };
 use dc_bus::traits::{
-    AicaInterface, BiosInterface, ControllerInput, DiscIdentity, GdromDrive, MapleBusInterface,
-    MaplePort, PvrBackend, PvrFrame, RumbleState,
+    AicaInterface, BiosInterface, BiosSyscall, ControllerInput, DiscIdentity, GdromDrive,
+    MapleBusInterface, MaplePort, PvrBackend, PvrFrame, RumbleState,
 };
 use dc_gdrom::Gdrom;
 use dc_holly::{Holly, HollyEvent};
 use dc_maple::MapleBus;
 use dc_pvr::{
-    Pvr, SoftwarePvrBackend, reg_offset, vram_read_u8_32, vram_read_u8_64, vram_read_u16_32,
-    vram_read_u16_64, vram_read_u32_32, vram_read_u32_64, vram_write_u8_32, vram_write_u8_64,
-    vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
+    Pvr, SoftwarePvrBackend, reg_offset, vram_64_to_32_offset, vram_read_u8_32, vram_read_u8_64,
+    vram_read_u16_32, vram_read_u16_64, vram_read_u32_32, vram_read_u32_64, vram_write_u8_32,
+    vram_write_u8_64, vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
 };
 use forge_sh4::Sh4;
+use forge_sh4_jit::{JitStats, Sh4Jit};
 use forge_state::{StateIo, Stateful};
 
 /// Runtime telemetry counters collected by [`Machine`] for headless bring-up
@@ -73,6 +78,9 @@ pub struct MachineTelemetry {
 pub struct Machine {
     /// Hitachi SH-4 main processor (`200 MHz`).
     pub cpu: Sh4,
+    /// Optional native SH-4 dynamic recompiler (`forge-sh4-jit`), enabled by
+    /// default when supported by the host CPU unless `CpuMode::Interpreter` is chosen.
+    jit: Option<Sh4Jit>,
     /// 16 MiB Main System SDRAM (`0x0C00_0000..=0x0CFF_FFFF`).
     pub ram: Vec<u8>,
     /// HOLLY ASIC (system bus, IRQs, DMA registers, 128 KiB FlashROM).
@@ -108,6 +116,8 @@ pub struct Machine {
     cdda_scratch: Vec<i16>,
     /// Scratch buffer for HOLLY DMA events per slice.
     holly_events: Vec<HollyEvent>,
+    /// Scratch list of `(phys_addr, byte_len)` Main RAM ranges dirtied during a CPU slice.
+    dirty_ram_ranges: Vec<(u32, u32)>,
 }
 
 impl Machine {
@@ -120,8 +130,25 @@ impl Machine {
             (Broadcast::Auto, _) => Broadcast::Ntsc,
             (explicit, _) => explicit,
         };
+        let jit = match power_on.cpu {
+            CpuMode::Interpreter => None,
+            CpuMode::Automatic | CpuMode::Jit => {
+                if forge_sh4_jit::is_available() {
+                    match Sh4Jit::new() {
+                        Ok(j) => Some(j),
+                        Err(err) => {
+                            log::warn!("SH-4 JIT unavailable ({err}), using interpreter");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        };
         let mut machine = Self {
             cpu: Sh4::new(),
+            jit,
             ram: vec![0; MAIN_RAM_SIZE],
             holly: Holly::new(),
             pvr: Pvr::new(pvr_backend),
@@ -139,11 +166,56 @@ impl Machine {
             ta_word_len: 0,
             cdda_scratch: Vec::with_capacity(2048),
             holly_events: Vec::with_capacity(8),
+            dirty_ram_ranges: Vec::with_capacity(16),
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
         machine.reset();
         machine
+    }
+
+    /// Returns the active SH-4 execution engine name (`"JIT"` or `"Interpreter"`).
+    #[inline]
+    #[must_use]
+    pub fn cpu_backend_name(&self) -> &'static str {
+        if self.jit.is_some() { "JIT" } else { "Interpreter" }
+    }
+
+    /// Returns the active PowerVR2 renderer name (`"Vulkan"` or `"Software"`).
+    #[inline]
+    #[must_use]
+    pub fn gpu_backend_name(&self) -> &'static str {
+        self.pvr.backend.name()
+    }
+
+    /// Returns runtime SH-4 JIT statistics when the native recompiler is active.
+    #[must_use]
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        self.jit.as_ref().map(Sh4Jit::stats)
+    }
+
+    /// Invalidates interpreter block cache and any compiled JIT blocks overlapping
+    /// physical Main RAM range `[phys, phys + len)`.
+    pub fn invalidate_ram_range(&mut self, phys: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let p = phys & PHYS_MASK;
+        let off = p.wrapping_sub(MAIN_RAM_BASE);
+        if off < MAIN_RAM_SIZE as u32 {
+            self.cpu.drop_code();
+            if let Some(jit) = self.jit.as_mut() {
+                jit.invalidate_range(p, len);
+            }
+        }
+    }
+
+    /// Invalidates all cached SH-4 interpreter and JIT blocks.
+    pub fn invalidate_all_code(&mut self) {
+        self.cpu.drop_code();
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
     }
 
     /// Creates a new machine using the exact 1x software reference PowerVR2 renderer.
@@ -192,12 +264,13 @@ impl Machine {
         self.ta_word_len = 0;
         self.cdda_scratch.clear();
         self.holly_events.clear();
+        self.dirty_ram_ranges.clear();
 
         if self.external_bios.is_none() {
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
             self.init_hle_video_defaults();
         }
-        self.cpu.drop_code();
+        self.invalidate_all_code();
     }
 
     /// Initializes PowerVR2 SPG and display registers to the standard BIOS
@@ -238,7 +311,7 @@ impl Machine {
         self.cpu.set_sr(boot.sr);
         self.cpu.set_fpscr(boot.fpscr);
         self.cpu.vbr = boot.vbr;
-        self.cpu.drop_code();
+        self.invalidate_all_code();
     }
 
     /// Mounts a Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`,
@@ -286,11 +359,11 @@ impl Machine {
             self.ram[LOAD_OFFSET..LOAD_OFFSET + bytes.len()].copy_from_slice(bytes);
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
             self.cpu.pc = 0x8C01_0000;
-            self.cpu.r[15] = 0x8CFF_FF00;
-            self.cpu.set_sr(dc_bios::BOOT_INITIAL_SR);
-            self.cpu.set_fpscr(dc_bios::BOOT_INITIAL_FPSCR);
-            self.cpu.vbr = 0x8C00_0000;
-            self.cpu.drop_code();
+            self.cpu.r[15] = BOOT_INITIAL_SP;
+            self.cpu.set_sr(BOOT_INITIAL_SR);
+            self.cpu.set_fpscr(BOOT_INITIAL_FPSCR);
+            self.cpu.vbr = BOOT_INITIAL_VBR;
+            self.invalidate_all_code();
         }
         self.gdrom.set_identity(identity);
         Ok(())
@@ -336,7 +409,6 @@ impl Machine {
             return;
         }
         let mut events = std::mem::take(&mut self.holly_events);
-        let mut need_drop_code = false;
         let mut need_soft_reset = false;
 
         for ev in events.drain(..) {
@@ -354,17 +426,17 @@ impl Machine {
                     self.telemetry.sort_dmas += 1;
                 }
                 HollyEvent::MapleDma { mdstar } => {
+                    self.invalidate_maple_recv_buffers(mdstar);
                     self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
                     self.holly.sb_mdst = 0;
                     self.telemetry.maple_dmas += 1;
-                    need_drop_code = true;
                 }
                 HollyEvent::G1GdromDma(req) => {
                     let transferred =
                         self.gdrom.run_g1_dma(req.dst, req.len, &mut self.ram, &mut self.holly.irq);
                     self.holly.finish_g1_dma(transferred);
                     self.telemetry.g1_dmas += 1;
-                    need_drop_code = true;
+                    self.invalidate_ram_range(req.dst, transferred);
                 }
                 HollyEvent::G2Dma(req) => {
                     let ch = match req.channel {
@@ -397,7 +469,7 @@ impl Machine {
                                     let d = (req.dst as usize + i) & ram_mask;
                                     self.ram[d] = aica_ram[s];
                                 }
-                                need_drop_code = true;
+                                self.invalidate_ram_range(req.dst, req.len);
                             }
                         }
                     }
@@ -442,7 +514,7 @@ impl Machine {
                                 };
                                 self.ram[(req.dst as usize + i) & ram_mask] = byte;
                             }
-                            need_drop_code = true;
+                            self.invalidate_ram_range(req.dst, req.len);
                         }
                     }
                     self.holly.pvr_dma.finish(req.len);
@@ -457,10 +529,31 @@ impl Machine {
 
         if need_soft_reset {
             self.reset();
-        } else if need_drop_code {
-            self.cpu.drop_code();
         }
         self.holly_events = events;
+    }
+
+    /// Walks the Maple DMA descriptor chain at `mdstar` and invalidates any
+    /// JIT/interpreter blocks overlapping the destination receive buffers.
+    fn invalidate_maple_recv_buffers(&mut self, mdstar: u32) {
+        let ram_mask = MAIN_RAM_SIZE - 1;
+        let mut cursor = (mdstar as usize) & ram_mask;
+        for _ in 0..64 {
+            let desc = read_slice_le(&self.ram, cursor, 4);
+            let end_of_list = (desc & 0x8000_0000) != 0;
+            let pattern = (desc >> 8) & 0x07;
+            let extra_words = (desc & 0xFF) as usize;
+            if pattern == 0 {
+                let recv_addr = read_slice_le(&self.ram, (cursor + 4) & ram_mask, 4) & 0x1FFF_FFE0;
+                self.invalidate_ram_range(MAIN_RAM_BASE | (recv_addr & (ram_mask as u32)), 1024);
+                cursor = (cursor + (extra_words + 3) * 4) & ram_mask;
+            } else {
+                cursor = (cursor + 4) & ram_mask;
+            }
+            if end_of_list {
+                break;
+            }
+        }
     }
 
     fn execute_ch2_dma(&mut self, dst: u32, len: u32) {
@@ -513,7 +606,10 @@ impl Machine {
                     u32::from_le_bytes(*chunk),
                 );
             }
-            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, 32);
+            let low = ((p & 0x007F_FFFF) >> 1) & 0x003F_FFFC;
+            self.pvr.dirty.mark_dirty_64(p, 32);
+            self.pvr.backend.on_vram_write(low, 20);
+            self.pvr.backend.on_vram_write(0x0040_0000 | low, 20);
         } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p)
             || (0x0700_0000..=0x07FF_FFFF).contains(&p)
         {
@@ -524,7 +620,9 @@ impl Machine {
                     u32::from_le_bytes(*chunk),
                 );
             }
-            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, 32);
+            let off32 = p & 0x007F_FFFF;
+            self.pvr.dirty.mark_dirty_32(off32, 32);
+            self.pvr.backend.on_vram_write(off32, 32);
         }
     }
 
@@ -540,7 +638,7 @@ impl Machine {
         const SLICE: u64 = 4096;
         while self.cpu.cycles < target {
             let chunk = SLICE.min(target - self.cpu.cycles);
-            let mut drop_code_after = false;
+            self.dirty_ram_ranges.clear();
             {
                 let mut bus = SystemBus {
                     ram: &mut self.ram,
@@ -549,16 +647,30 @@ impl Machine {
                     aica: &mut self.aica,
                     gdrom: &mut self.gdrom,
                     bios: &mut self.bios,
+                    extras: &mut self.extras,
                     external_bios: self.external_bios.as_deref(),
                     telemetry: &mut self.telemetry,
                     ta_word_buf: &mut self.ta_word_buf,
                     ta_word_len: &mut self.ta_word_len,
-                    need_drop_code: &mut drop_code_after,
+                    dirty_ram_ranges: &mut self.dirty_ram_ranges,
                 };
-                self.cpu.run(&mut bus, chunk);
+                if !self.cpu.mmu.enabled()
+                    && let Some(jit) = self.jit.as_mut()
+                {
+                    let until = self.cpu.cycles.wrapping_add(chunk);
+                    jit.run(&mut self.cpu, &mut bus, until);
+                } else {
+                    self.cpu.run(&mut bus, chunk);
+                }
             }
-            if drop_code_after {
+            if !self.dirty_ram_ranges.is_empty() {
                 self.cpu.drop_code();
+                if let Some(jit) = self.jit.as_mut() {
+                    for &(phys, len) in &self.dirty_ram_ranges {
+                        jit.invalidate_range(phys, len);
+                    }
+                }
+                self.dirty_ram_ranges.clear();
             }
             self.service_holly_events();
 
@@ -568,14 +680,11 @@ impl Machine {
                 self.telemetry.vblanks += 1;
                 // Hardware VBlank-triggered Maple DMA (SB_MDTSEL == 1 && SB_MDEN == 1).
                 if self.holly.sb_mdtsel == 1 && self.holly.sb_mden == 1 {
-                    self.maple.process_dma(
-                        self.holly.sb_mdstar,
-                        &mut self.ram,
-                        &mut self.holly.irq,
-                    );
+                    let mdstar = self.holly.sb_mdstar;
+                    self.invalidate_maple_recv_buffers(mdstar);
+                    self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
                     self.holly.irq.raise_normal(istnrm::MAPLE_VBLANK_OVER);
                     self.telemetry.maple_dmas += 1;
-                    self.cpu.drop_code();
                 }
             }
 
@@ -629,7 +738,7 @@ impl Machine {
             return Err(format!("invalid dcemu savestate: {err}"));
         }
         dc_bus::state::load_bytes(self, bytes.to_vec())?;
-        self.cpu.drop_code();
+        self.invalidate_all_code();
         Ok(())
     }
 }
@@ -659,11 +768,12 @@ struct SystemBus<'a> {
     aica: &'a mut Aica,
     gdrom: &'a mut Gdrom,
     bios: &'a mut Bios,
+    extras: &'a mut ExtraHooks,
     external_bios: Option<&'a [u8]>,
     telemetry: &'a mut MachineTelemetry,
     ta_word_buf: &'a mut [u8; 32],
     ta_word_len: &'a mut usize,
-    need_drop_code: &'a mut bool,
+    dirty_ram_ranges: &'a mut Vec<(u32, u32)>,
 }
 
 impl SystemBus<'_> {
@@ -754,7 +864,9 @@ impl SystemBus<'_> {
                 2 => vram_write_u16_64(&mut self.pvr.vram, p, val as u16),
                 _ => vram_write_u32_64(&mut self.pvr.vram, p, val),
             }
-            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, size);
+            let off32 = vram_64_to_32_offset(p) as u32;
+            self.pvr.dirty.mark_dirty_64(p, size);
+            self.pvr.backend.on_vram_write(off32, size);
             return;
         }
         if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
@@ -763,7 +875,9 @@ impl SystemBus<'_> {
                 2 => vram_write_u16_32(&mut self.pvr.vram, p, val as u16),
                 _ => vram_write_u32_32(&mut self.pvr.vram, p, val),
             }
-            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, size);
+            let off32 = p & 0x007F_FFFF;
+            self.pvr.dirty.mark_dirty_32(off32, size);
+            self.pvr.backend.on_vram_write(off32, size);
             return;
         }
         if (AICA_RAM_BASE..=0x00FF_FFFF).contains(&p) {
@@ -789,7 +903,7 @@ impl SystemBus<'_> {
             if off == reg_offset::STARTRENDER {
                 self.telemetry.start_renders += 1;
             }
-            self.pvr.write_reg(off, val, &mut self.holly.irq);
+            self.pvr.write_reg_with_extras(off, val, &mut self.holly.irq, self.extras);
             return;
         }
         if (PVR_PALETTE_BASE..=PVR_PALETTE_END).contains(&p) {
@@ -890,7 +1004,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
             if off + 32 <= MAIN_RAM_SIZE {
                 self.ram[off..off + 32].copy_from_slice(data);
-                *self.need_drop_code = true;
+                self.dirty_ram_ranges.push((MAIN_RAM_BASE | (off as u32), 32));
                 return;
             }
         }
@@ -915,17 +1029,100 @@ impl forge_sh4::Bus for SystemBus<'_> {
             return false;
         }
         if let Some(syscall) = self.bios.match_syscall(pc) {
-            let mut ctx = SyscallContext {
-                r: &mut cpu.r,
-                pc,
-                pr: cpu.pr,
-                ram: self.ram,
-                flash: &mut self.holly.flash,
-                disc: self.gdrom.disc_mut(),
+            // Snapshot destination registers before the syscall modifies them so we can
+            // invalidate any JIT code pages overwritten by GDC/FlashROM/SysInfo reads.
+            let mut regs = cpu.r;
+            let r4 = regs[4];
+            let r5 = regs[5];
+            let r6 = regs[6];
+            let r7 = regs[7];
+            let mut mmu_fault = None;
+
+            let gdc_p_va = if syscall == BiosSyscall::GdromMisc && r7 == 0 {
+                let read_p = |cpu: &mut Sh4, delta: u32| -> Option<u32> {
+                    let phys = cpu.translate_va(r5.wrapping_add(delta), false).ok()?;
+                    let p = phys & PHYS_MASK;
+                    if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
+                        let off = (p as usize) & (MAIN_RAM_SIZE - 1);
+                        Some(read_slice_le(self.ram, off, 4))
+                    } else {
+                        None
+                    }
+                };
+                match r4 {
+                    16 | 17 | 24 | 37 | 38 => read_p(cpu, 8), // PIOREAD/DMAREAD/READ dst = p2
+                    18 | 19 | 34 | 35 => read_p(cpu, 4),      // GETTOC/GETSCD/GETSES dst = p1
+                    36 | 40 => read_p(cpu, 0),                // REQSTAT/GET_VERS dst = p0
+                    _ => None,
+                }
+            } else {
+                None
             };
-            self.bios.handle_syscall(syscall, &mut ctx);
+
+            let pr = cpu.pr;
+            let tlb_fault = {
+                let mut translate = |va: u32, is_write: bool| -> Result<u32, ()> {
+                    match cpu.translate_va(va, is_write) {
+                        Ok(phys) => Ok(phys),
+                        Err(fault) => {
+                            mmu_fault = Some(fault);
+                            Err(())
+                        }
+                    }
+                };
+                let mut ctx = SyscallContext {
+                    r: &mut regs,
+                    pc,
+                    pr,
+                    ram: self.ram,
+                    flash: &mut self.holly.flash,
+                    disc: self.gdrom.disc_mut(),
+                    translate_va: Some(&mut translate),
+                    tlb_fault: false,
+                };
+                self.bios.handle_syscall(syscall, &mut ctx);
+                ctx.tlb_fault
+            };
+
+            if tlb_fault {
+                if let Some(fault) = mmu_fault {
+                    cpu.raise_mmu_fault(fault, pc);
+                }
+                return true;
+            }
+
+            cpu.r = regs;
             cpu.pc = cpu.pr;
-            *self.need_drop_code = true;
+
+            // Record Main RAM destination written by the syscall for JIT SMC safety.
+            // When MMU is disabled (`!cpu.mmu.enabled()`), record physical ranges for JIT.
+            if !cpu.mmu.enabled() {
+                match syscall {
+                    BiosSyscall::GdromMisc => {
+                        if let Some(dst_va) = gdc_p_va
+                            && self.bios.gdc.last_bytes_transferred > 0
+                        {
+                            self.dirty_ram_ranges
+                                .push((dst_va & PHYS_MASK, self.bios.gdc.last_bytes_transferred));
+                        }
+                    }
+                    BiosSyscall::FlashRom => {
+                        if r7 == 0 {
+                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, 8));
+                        } else if r7 == 1 && r6 > 0 {
+                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, r6));
+                        }
+                    }
+                    BiosSyscall::SysInfo => {
+                        if r7 == 0 {
+                            self.dirty_ram_ranges.push((MAIN_RAM_BASE + 0x68, 0x100));
+                        } else if r7 == 2 {
+                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, 704));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return true;
         }
         false

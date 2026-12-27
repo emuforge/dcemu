@@ -201,7 +201,7 @@ pub struct SyscallContext<'a> {
     /// 128 KiB FlashROM.
     pub flash: &'a mut [u8],
     /// Optional mounted disc for GD-ROM HLE commands.
-    pub disc: Option<&'a mut dyn DiscSource>,
+    pub disc: Option<&'a mut (dyn DiscSource + 'static)>,
 }
 
 #[inline]

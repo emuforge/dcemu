@@ -61,7 +61,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
         let bytes = std::fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         machine.load_binary(&bytes, id.clone())?;
     } else {
-        machine.gdrom.set_identity(id.clone());
+        machine.load_disc_path(p)?;
     }
     for _ in 0..60 {
         machine.run_frame();

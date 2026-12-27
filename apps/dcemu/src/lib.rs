@@ -291,11 +291,11 @@ pub static EMULATOR: Emulator = Emulator {
     name: "dcemu",
     version: env!("CARGO_PKG_VERSION"),
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
-    files: &["gdi", "cdi", "chd", "cue", "iso", "elf", "bin"],
+    files: &["gdi", "cdi", "chd", "cue", "iso", "zip", "elf", "bin"],
     buttons: &BUTTONS,
     own_screen: false,
     settings: SETTINGS,
-    help: "Sega Dreamcast emulator (.gdi, .cdi, .chd, .cue, .iso, .elf, .bin). Built-in HLE BIOS; no ROM needed.\n",
+    help: "Sega Dreamcast emulator (.gdi, .cdi, .chd, .cue, .iso, .zip, .elf, .bin). Built-in HLE BIOS; no ROM needed.\n",
     load: load_bytes,
 };
 
@@ -568,7 +568,8 @@ pub fn load_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String>
             std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         machine.load_binary(&bytes, id.clone())?;
     } else {
-        machine.gdrom.set_identity(id.clone());
+        let disc_id = machine.load_disc_path(path)?;
+        return Ok(Box::new(DcConsole::spawn(machine, disc_id, start)));
     }
     Ok(Box::new(DcConsole::spawn(machine, id, start)))
 }

@@ -9,30 +9,65 @@
 
 pub mod identify;
 
+use std::path::Path;
+
 use dc_aica::Aica;
-use dc_bios::Bios;
+use dc_bios::{Bios, BootResult, SyscallContext, boot_disc, install_hle_ram_vectors, load_elf};
 use dc_bus::clock::{SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
 use dc_bus::config::{Broadcast, PowerOn, PvrRenderConfig, Region};
+use dc_bus::dma::{DmaDirection, HollyDmaChannel};
 use dc_bus::extras::ExtraHooks;
-use dc_bus::irq::IrqController;
+use dc_bus::irq::{IrqController, istnrm};
 use dc_bus::map::{
-    AICA_RAM_BASE, AICA_RAM_END, AICA_REG_BASE, AICA_REG_END, AICA_RTC_BASE, AICA_RTC_END,
-    BIOS_BASE, BIOS_SIZE, FLASH_BASE, FLASH_END, FLASH_SIZE, G1_DMA_BASE, G1_DMA_END, GDROM_BASE,
-    GDROM_END, HOLLY_BASE, HOLLY_END, MAIN_RAM_AREA_END, MAIN_RAM_BASE, MAIN_RAM_SIZE, MAPLE_BASE,
-    MAPLE_END, PHYS_MASK, PVR_PALETTE_BASE, PVR_PALETTE_END, PVR_REG_BASE, PVR_REG_END,
-    TA_POLY_FIFO_BASE, TA_POLY_FIFO_END, VRAM_32_BASE, VRAM_32_END, VRAM_64_BASE, VRAM_64_END,
-    VRAM_SIZE,
+    AICA_RAM_BASE, AICA_RAM_SIZE, AICA_REG_BASE, AICA_REG_END, AICA_RTC_BASE, AICA_RTC_END,
+    BIOS_BASE, BIOS_SIZE, FLASH_BASE, FLASH_END, G1_DMA_BASE, G1_DMA_END, G2_DMA_BASE, G2_DMA_END,
+    GDROM_BASE, GDROM_END, HOLLY_BASE, HOLLY_END, MAIN_RAM_AREA_END, MAIN_RAM_BASE, MAIN_RAM_SIZE,
+    MAPLE_BASE, MAPLE_END, PHYS_MASK, PVR_DMA_BASE, PVR_DMA_END, PVR_PALETTE_BASE, PVR_PALETTE_END,
+    PVR_REG_BASE, PVR_REG_END, TA_POLY_FIFO_BASE, TA_POLY_FIFO_END, TA_TEX_BASE, TA_TEX_END,
+    TA_YUV_FIFO_BASE, TA_YUV_FIFO_END, VRAM_32_BASE, VRAM_32_END, VRAM_64_BASE, VRAM_64_END,
 };
 use dc_bus::traits::{
     AicaInterface, BiosInterface, ControllerInput, DiscIdentity, GdromDrive, MapleBusInterface,
     MaplePort, PvrBackend, PvrFrame, RumbleState,
 };
 use dc_gdrom::Gdrom;
-use dc_holly::Holly;
+use dc_holly::{Holly, HollyEvent};
 use dc_maple::MapleBus;
-use dc_pvr::{Pvr, SoftwarePvrBackend, vram_64_to_32_offset};
+use dc_pvr::{
+    Pvr, SoftwarePvrBackend, reg_offset, vram_read_u8_32, vram_read_u8_64, vram_read_u16_32,
+    vram_read_u16_64, vram_read_u32_32, vram_read_u32_64, vram_write_u8_32, vram_write_u8_64,
+    vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
+};
 use forge_sh4::Sh4;
 use forge_state::{StateIo, Stateful};
+
+/// Runtime telemetry counters collected by [`Machine`] for headless bring-up
+/// and developer diagnostics (`dcemu-dev`).
+#[derive(Clone, Debug, Default)]
+pub struct MachineTelemetry {
+    /// Total 32-byte TA polygon FIFO packets submitted.
+    pub ta_packets: u64,
+    /// Total 32-byte TA YUV converter packets submitted.
+    pub yuv_packets: u64,
+    /// Total `STARTRENDER` writes received by PowerVR2.
+    pub start_renders: u64,
+    /// Total Maple DMA chains executed.
+    pub maple_dmas: u64,
+    /// Total G1 GD-ROM DMAs executed.
+    pub g1_dmas: u64,
+    /// Total G2 DMAs executed (AICA / Ext / Dev).
+    pub g2_dmas: u64,
+    /// Total SH-4 Ch2 -> HOLLY burst DMAs executed.
+    pub ch2_dmas: u64,
+    /// Total PVR Texture DMAs executed.
+    pub pvr_dmas: u64,
+    /// Total Sort-DMAs executed.
+    pub sort_dmas: u64,
+    /// Total SPG VBlank-in boundaries crossed.
+    pub vblanks: u64,
+    /// Serial console output bytes transmitted via SH-4 SCIF.
+    pub scif_output: String,
+}
 
 /// Complete Sega Dreamcast hardware machine.
 pub struct Machine {
@@ -52,6 +87,9 @@ pub struct Machine {
     pub gdrom: Gdrom,
     /// Built-in MPL-2.0 HLE BIOS/IPL replacement.
     pub bios: Bios,
+    /// Optional local Boot ROM loaded only by `dcemu-dev --features firmware`
+    /// for boundary comparison against an owner's own dump (never bundled).
+    external_bios: Option<Vec<u8>>,
     /// Power-on settings snapshot.
     pub power_on: PowerOn,
     /// Resolved broadcast mode (`Ntsc`, `Pal`, or `Pal60`).
@@ -60,6 +98,16 @@ pub struct Machine {
     pub extras: ExtraHooks,
     /// Total video frames completed since power-on.
     pub frame_count: u64,
+    /// Runtime telemetry counters for bring-up and diagnostics.
+    pub telemetry: MachineTelemetry,
+    /// Staging buffer for non-Store-Queue 32-bit writes to the TA Polygon FIFO.
+    ta_word_buf: [u8; 32],
+    /// Number of bytes buffered in `ta_word_buf` (`0..32`).
+    ta_word_len: usize,
+    /// Scratch buffer for draining CD-DA audio into AICA.
+    cdda_scratch: Vec<i16>,
+    /// Scratch buffer for HOLLY DMA events per slice.
+    holly_events: Vec<HollyEvent>,
 }
 
 impl Machine {
@@ -81,10 +129,16 @@ impl Machine {
             maple: MapleBus::new(power_on.port_a_vmu, power_on.port_b_vmu, power_on.rumble_pack),
             gdrom: Gdrom::new(),
             bios: Bios::new(),
+            external_bios: None,
             power_on,
             broadcast,
             extras: ExtraHooks::default(),
             frame_count: 0,
+            telemetry: MachineTelemetry::default(),
+            ta_word_buf: [0; 32],
+            ta_word_len: 0,
+            cdda_scratch: Vec::with_capacity(2048),
+            holly_events: Vec::with_capacity(8),
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -96,6 +150,21 @@ impl Machine {
     #[must_use]
     pub fn new_software(power_on: PowerOn) -> Self {
         Self::new(power_on, Box::new(SoftwarePvrBackend::new()))
+    }
+
+    /// Loads an owner's local 2 MiB Boot ROM for developer boundary comparison
+    /// (`dcemu-dev --features firmware` only). Passing `None` restores built-in HLE BIOS.
+    ///
+    /// # Errors
+    /// Returns an error if the provided dump is not exactly 2 MiB.
+    pub fn set_external_bios(&mut self, rom: Option<Vec<u8>>) -> Result<(), String> {
+        if let Some(ref bytes) = rom
+            && bytes.len() != BIOS_SIZE
+        {
+            return Err(format!("expected {BIOS_SIZE}-byte Boot ROM, got {} bytes", bytes.len()));
+        }
+        self.external_bios = rom;
+        Ok(())
     }
 
     /// Resets the Dreamcast console to power-on state while preserving persistent
@@ -119,25 +188,110 @@ impl Machine {
         // Wire Dreamcast video cable type onto SH-4 BSC PDTRA[9:8].
         self.cpu.onchip.pdtra = self.power_on.cable.pdtra_bits() << 8;
         self.frame_count = 0;
+        self.telemetry = MachineTelemetry::default();
+        self.ta_word_len = 0;
+        self.cdda_scratch.clear();
+        self.holly_events.clear();
+
+        if self.external_bios.is_none() {
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.init_hle_video_defaults();
+        }
+        self.cpu.drop_code();
     }
 
-    /// Loads a standalone binary (`.bin` / `.elf`) into Main RAM at `0x0C01_0000`
-    /// (`0x8C01_0000` P1 cached) and sets `PC` to the entry point.
+    /// Initializes PowerVR2 SPG and display registers to the standard BIOS
+    /// post-IPL defaults so direct-booted games receive VBlank interrupts and
+    /// have a valid 640x480 framebuffer immediately.
+    fn init_hle_video_defaults(&mut self) {
+        let mut dummy_irq = dc_holly::HollyIrq::default();
+        let is_pal = self.broadcast == Broadcast::Pal;
+        let vcount: u32 = if is_pal { 624 } else { 524 };
+        let hcount: u32 = 857;
+        // SPG_LOAD: [25:16] vcount, [9:0] hcount
+        self.pvr.write_reg(reg_offset::SPG_LOAD, (vcount << 16) | hcount, &mut dummy_irq);
+        // SPG_VBLANK_INT: [25:16] vblank_out (21), [9:0] vblank_in (501 / 480)
+        self.pvr.write_reg(reg_offset::SPG_VBLANK_INT, (21 << 16) | 480, &mut dummy_irq);
+        // SPG_VBLANK: [25:16] vbend (40), [9:0] vbstart (516)
+        self.pvr.write_reg(reg_offset::SPG_VBLANK, (40 << 16) | 516, &mut dummy_irq);
+        // SPG_HBLANK: [25:16] hbend (166), [9:0] hbstart (845)
+        self.pvr.write_reg(reg_offset::SPG_HBLANK, (166 << 16) | 845, &mut dummy_irq);
+        // SPG_CONTROL: sync enable
+        self.pvr.write_reg(reg_offset::SPG_CONTROL, 0x0000_0100, &mut dummy_irq);
+        // FB_R_CTRL: enable RGB565 scanout by default (bit 0 = enable, bits 3:2 = 1 RGB565)
+        self.pvr.write_reg(reg_offset::FB_R_CTRL, 0x0000_0005, &mut dummy_irq);
+        // FB_R_SIZE: 640x480 RGB565 -> x_size = (640*2/4)-1 = 319, y_size = 479, modulus = 1
+        let fb_r_size = (1u32 << 20) | (479u32 << 10) | 319u32;
+        self.pvr.write_reg(reg_offset::FB_R_SIZE, fb_r_size, &mut dummy_irq);
+        // FB_W_CTRL: RGB565 (1)
+        self.pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0001, &mut dummy_irq);
+        // FB_W_LINESTRIDE: 640*2 / 8 = 160
+        self.pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 160, &mut dummy_irq);
+        // FB_X_CLIP / FB_Y_CLIP: 0..639, 0..479
+        self.pvr.write_reg(reg_offset::FB_X_CLIP, 639 << 16, &mut dummy_irq);
+        self.pvr.write_reg(reg_offset::FB_Y_CLIP, 479 << 16, &mut dummy_irq);
+    }
+
+    fn apply_boot_result(&mut self, boot: &BootResult) {
+        self.cpu.pc = boot.pc;
+        self.cpu.r[15] = boot.sp;
+        self.cpu.set_sr(boot.sr);
+        self.cpu.set_fpscr(boot.fpscr);
+        self.cpu.vbr = boot.vbr;
+        self.cpu.drop_code();
+    }
+
+    /// Mounts a Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`,
+    /// `.zip`) from `path` strictly read-only and boots it via the built-in HLE
+    /// BIOS (or cold-boots into an external BIOS if loaded via `dcemu-dev`).
     ///
     /// # Errors
-    /// Returns an error if `bytes` is empty or exceeds available Main RAM.
+    /// Returns an error if the disc cannot be opened or booted.
+    pub fn load_disc_path(&mut self, path: &Path) -> Result<DiscIdentity, String> {
+        let id = self.gdrom.mount_path(path)?;
+        self.reset();
+        if self.external_bios.is_none() {
+            let boot = {
+                let disc = self
+                    .gdrom
+                    .disc_mut()
+                    .ok_or_else(|| "mounted disc source unexpectedly missing".to_owned())?;
+                boot_disc(disc, &mut self.ram)?
+            };
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.apply_boot_result(&boot);
+        }
+        Ok(id)
+    }
+
+    /// Loads a standalone executable (`.elf` or raw `.bin`) into Main RAM and
+    /// initializes SH-4 state for immediate execution.
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` is empty, invalid ELF, or exceeds Main RAM.
     pub fn load_binary(&mut self, bytes: &[u8], identity: DiscIdentity) -> Result<(), String> {
         const LOAD_OFFSET: usize = 0x0001_0000;
         if bytes.is_empty() {
             return Err("executable is empty".into());
         }
-        if LOAD_OFFSET + bytes.len() > MAIN_RAM_SIZE {
-            return Err("executable exceeds 16 MiB Dreamcast Main RAM".into());
-        }
         self.reset();
-        self.ram[LOAD_OFFSET..LOAD_OFFSET + bytes.len()].copy_from_slice(bytes);
-        self.cpu.pc = 0x8C01_0000;
-        self.cpu.r[15] = 0x8CFF_FF00;
+        if bytes.len() >= 4 && &bytes[0..4] == b"\x7FELF" {
+            let boot = load_elf(bytes, &mut self.ram)?;
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.apply_boot_result(&boot);
+        } else {
+            if LOAD_OFFSET + bytes.len() > MAIN_RAM_SIZE {
+                return Err("executable exceeds 16 MiB Dreamcast Main RAM".into());
+            }
+            self.ram[LOAD_OFFSET..LOAD_OFFSET + bytes.len()].copy_from_slice(bytes);
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.cpu.pc = 0x8C01_0000;
+            self.cpu.r[15] = 0x8CFF_FF00;
+            self.cpu.set_sr(dc_bios::BOOT_INITIAL_SR);
+            self.cpu.set_fpscr(dc_bios::BOOT_INITIAL_FPSCR);
+            self.cpu.vbr = 0x8C00_0000;
+            self.cpu.drop_code();
+        }
         self.gdrom.set_identity(identity);
         Ok(())
     }
@@ -174,6 +328,206 @@ impl Machine {
         self.maple.rumble(port)
     }
 
+    /// Executes any queued HOLLY DMA / soft-reset events after a CPU slice.
+    fn service_holly_events(&mut self) {
+        self.holly_events.clear();
+        self.holly.drain_events(&mut self.holly_events);
+        if self.holly_events.is_empty() {
+            return;
+        }
+        let mut events = std::mem::take(&mut self.holly_events);
+        let mut need_drop_code = false;
+        let mut need_soft_reset = false;
+
+        for ev in events.drain(..) {
+            match ev {
+                HollyEvent::Ch2Dma { dst, len } => {
+                    self.execute_ch2_dma(dst, len);
+                }
+                HollyEvent::SortDma => {
+                    let count = self.holly.sort_dma.execute(&self.ram, |pkt| {
+                        self.pvr.submit_ta_packet(pkt, &mut self.holly.irq);
+                        self.telemetry.ta_packets += 1;
+                    });
+                    let _ = count;
+                    self.holly.irq.raise_normal(istnrm::SORT_DMA_DONE);
+                    self.telemetry.sort_dmas += 1;
+                }
+                HollyEvent::MapleDma { mdstar } => {
+                    self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
+                    self.holly.sb_mdst = 0;
+                    self.telemetry.maple_dmas += 1;
+                    need_drop_code = true;
+                }
+                HollyEvent::G1GdromDma(req) => {
+                    let transferred =
+                        self.gdrom.run_g1_dma(req.dst, req.len, &mut self.ram, &mut self.holly.irq);
+                    self.holly.finish_g1_dma(transferred);
+                    self.telemetry.g1_dmas += 1;
+                    need_drop_code = true;
+                }
+                HollyEvent::G2Dma(req) => {
+                    let ch = match req.channel {
+                        HollyDmaChannel::G2Aica => 0,
+                        HollyDmaChannel::G2Ext1 => 1,
+                        HollyDmaChannel::G2Ext2 => 2,
+                        _ => 3,
+                    };
+                    let len = req.len as usize;
+                    let ram_mask = MAIN_RAM_SIZE - 1;
+                    let aica_mask = AICA_RAM_SIZE - 1;
+                    match req.dir {
+                        DmaDirection::RamToDevice => {
+                            let dst_p = req.dst & PHYS_MASK;
+                            if (AICA_RAM_BASE..AICA_RAM_BASE + 0x0080_0000).contains(&dst_p) {
+                                let aica_ram = self.aica.wave_ram_mut();
+                                for i in 0..len {
+                                    let s = (req.src as usize + i) & ram_mask;
+                                    let d = ((dst_p - AICA_RAM_BASE) as usize + i) & aica_mask;
+                                    aica_ram[d] = self.ram[s];
+                                }
+                            }
+                        }
+                        DmaDirection::DeviceToRam => {
+                            let src_p = req.src & PHYS_MASK;
+                            if (AICA_RAM_BASE..AICA_RAM_BASE + 0x0080_0000).contains(&src_p) {
+                                let aica_ram = self.aica.wave_ram();
+                                for i in 0..len {
+                                    let s = ((src_p - AICA_RAM_BASE) as usize + i) & aica_mask;
+                                    let d = (req.dst as usize + i) & ram_mask;
+                                    self.ram[d] = aica_ram[s];
+                                }
+                                need_drop_code = true;
+                            }
+                        }
+                    }
+                    self.holly.g2_dma[ch].finish(req.len);
+                    let irq_bit = match ch {
+                        0 => istnrm::AICA_DMA_DONE,
+                        1 => istnrm::EXT1_DMA_DONE,
+                        2 => istnrm::EXT2_DMA_DONE,
+                        _ => istnrm::DEV_DMA_DONE,
+                    };
+                    self.holly.irq.raise_normal(irq_bit);
+                    self.telemetry.g2_dmas += 1;
+                }
+                HollyEvent::PvrDma(req) => {
+                    let len = req.len as usize;
+                    let ram_mask = MAIN_RAM_SIZE - 1;
+                    match req.dir {
+                        DmaDirection::RamToDevice => {
+                            let dst_p = req.dst & PHYS_MASK;
+                            let mut off = 0usize;
+                            while off + 32 <= len {
+                                let mut pkt = [0u8; 32];
+                                for (j, b) in pkt.iter_mut().enumerate() {
+                                    *b = self.ram[(req.src as usize + off + j) & ram_mask];
+                                }
+                                self.write_area4_or_vram_burst(
+                                    dst_p.wrapping_add(off as u32),
+                                    &pkt,
+                                );
+                                off += 32;
+                            }
+                        }
+                        DmaDirection::DeviceToRam => {
+                            let src_p = req.src & PHYS_MASK;
+                            for i in 0..len {
+                                let byte = if (VRAM_64_BASE..=VRAM_64_END).contains(&src_p)
+                                    || (0x0600_0000..=0x06FF_FFFF).contains(&src_p)
+                                {
+                                    vram_read_u8_64(&self.pvr.vram, src_p.wrapping_add(i as u32))
+                                } else {
+                                    vram_read_u8_32(&self.pvr.vram, src_p.wrapping_add(i as u32))
+                                };
+                                self.ram[(req.dst as usize + i) & ram_mask] = byte;
+                            }
+                            need_drop_code = true;
+                        }
+                    }
+                    self.holly.pvr_dma.finish(req.len);
+                    self.holly.irq.raise_normal(1 << 11); // PVR_DMA
+                    self.telemetry.pvr_dmas += 1;
+                }
+                HollyEvent::SoftReset => {
+                    need_soft_reset = true;
+                }
+            }
+        }
+
+        if need_soft_reset {
+            self.reset();
+        } else if need_drop_code {
+            self.cpu.drop_code();
+        }
+        self.holly_events = events;
+    }
+
+    fn execute_ch2_dma(&mut self, dst: u32, len: u32) {
+        let src = self.cpu.onchip.dmac[2].sar;
+        let byte_len = (len as usize) & !31;
+        let ram_mask = MAIN_RAM_SIZE - 1;
+        let dst_p = dst & PHYS_MASK;
+
+        let mut off = 0usize;
+        while off < byte_len {
+            let mut pkt = [0u8; 32];
+            for (j, b) in pkt.iter_mut().enumerate() {
+                *b = self.ram[(src as usize + off + j) & ram_mask];
+            }
+            self.write_area4_or_vram_burst(dst_p.wrapping_add(off as u32), &pkt);
+            off += 32;
+        }
+
+        self.cpu.onchip.dmac[2].sar = src.wrapping_add(byte_len as u32);
+        self.cpu.onchip.dmac[2].dmatcr = 0;
+        self.cpu.onchip.dmac[2].chcr |= 2; // TE (Transfer End)
+        self.holly.sb_c2dst = 0;
+        self.holly.irq.raise_normal(istnrm::PVR_CH2_DMA_DONE);
+        self.telemetry.ch2_dmas += 1;
+    }
+
+    fn write_area4_or_vram_burst(&mut self, phys: u32, pkt: &[u8; 32]) {
+        // Area 4 mirrors bit 25 (0x1200_0000..=0x13FF_FFFF mirrors 0x1000_0000..=0x11FF_FFFF).
+        let p = phys & PHYS_MASK;
+        if (0x1000_0000..=0x13FF_FFFF).contains(&p) {
+            let a4 = p & !0x0200_0000;
+            if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&a4) {
+                self.pvr.submit_ta_packet(pkt, &mut self.holly.irq);
+                self.telemetry.ta_packets += 1;
+            } else if (TA_YUV_FIFO_BASE..=TA_YUV_FIFO_END).contains(&a4) {
+                self.pvr.submit_yuv_packet(pkt, &mut self.holly.irq);
+                self.telemetry.yuv_packets += 1;
+            } else if (TA_TEX_BASE..=0x117F_FFFF).contains(&a4) {
+                self.pvr.write_ta_texture_burst(a4 - TA_TEX_BASE, pkt, self.holly.sb_lmmode0);
+            } else if (0x1180_0000..=TA_TEX_END).contains(&a4) {
+                self.pvr.write_ta_texture_burst(a4 - 0x1180_0000, pkt, self.holly.sb_lmmode1);
+            }
+            return;
+        }
+        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
+            for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
+                vram_write_u32_64(
+                    &mut self.pvr.vram,
+                    p.wrapping_add((i as u32) * 4),
+                    u32::from_le_bytes(*chunk),
+                );
+            }
+            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, 32);
+        } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p)
+            || (0x0700_0000..=0x07FF_FFFF).contains(&p)
+        {
+            for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
+                vram_write_u32_32(
+                    &mut self.pvr.vram,
+                    p.wrapping_add((i as u32) * 4),
+                    u32::from_le_bytes(*chunk),
+                );
+            }
+            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, 32);
+        }
+    }
+
     /// Runs the Dreamcast hardware for one complete video frame.
     pub fn run_frame(&mut self) {
         let budget = match self.broadcast {
@@ -181,25 +535,62 @@ impl Machine {
             Broadcast::Auto | Broadcast::Ntsc | Broadcast::Pal60 => SH4_CYCLES_PER_NTSC_FRAME,
         };
         let target = self.cpu.cycles.wrapping_add(budget);
-        // Step in modest slices so SPG/AICA/GD-ROM stay tightly coupled.
+        // Step in scanline-sized slices (~6,367 SH-4 cycles per NTSC scanline)
+        // so SPG HBlank/VBlank, HOLLY DMAs, AICA, and GD-ROM stay tightly coupled.
         const SLICE: u64 = 4096;
         while self.cpu.cycles < target {
             let chunk = SLICE.min(target - self.cpu.cycles);
-            let mut bus = SystemBus {
-                ram: &mut self.ram,
-                holly: &mut self.holly,
-                pvr: &mut self.pvr,
-                aica: &mut self.aica,
-                maple: &mut self.maple,
-                gdrom: &mut self.gdrom,
-                bios: &mut self.bios,
-            };
-            self.cpu.run(&mut bus, chunk);
+            let mut drop_code_after = false;
+            {
+                let mut bus = SystemBus {
+                    ram: &mut self.ram,
+                    holly: &mut self.holly,
+                    pvr: &mut self.pvr,
+                    aica: &mut self.aica,
+                    gdrom: &mut self.gdrom,
+                    bios: &mut self.bios,
+                    external_bios: self.external_bios.as_deref(),
+                    telemetry: &mut self.telemetry,
+                    ta_word_buf: &mut self.ta_word_buf,
+                    ta_word_len: &mut self.ta_word_len,
+                    need_drop_code: &mut drop_code_after,
+                };
+                self.cpu.run(&mut bus, chunk);
+            }
+            if drop_code_after {
+                self.cpu.drop_code();
+            }
+            self.service_holly_events();
+
             let now = self.cpu.cycles;
-            self.pvr.step_to(now, &mut self.holly.irq);
-            self.aica.step_to(now, &mut self.holly.irq);
+            let vblank = self.pvr.step_to(now, &mut self.holly.irq);
+            if vblank {
+                self.telemetry.vblanks += 1;
+                // Hardware VBlank-triggered Maple DMA (SB_MDTSEL == 1 && SB_MDEN == 1).
+                if self.holly.sb_mdtsel == 1 && self.holly.sb_mden == 1 {
+                    self.maple.process_dma(
+                        self.holly.sb_mdstar,
+                        &mut self.ram,
+                        &mut self.holly.irq,
+                    );
+                    self.holly.irq.raise_normal(istnrm::MAPLE_VBLANK_OVER);
+                    self.telemetry.maple_dmas += 1;
+                    self.cpu.drop_code();
+                }
+            }
+
             self.gdrom.step_to(now, &mut self.holly.irq);
+            if self.gdrom.is_cdda_playing() {
+                self.cdda_scratch.clear();
+                self.gdrom.drain_cdda_audio(&mut self.cdda_scratch);
+                for pair in self.cdda_scratch.as_chunks::<2>().0 {
+                    self.aica.set_cdda_sample(pair[0], pair[1]);
+                }
+            }
+            self.aica.step_to(now, &mut self.holly.irq);
         }
+
+        self.maple.tick_frame();
         self.frame_count = self.frame_count.wrapping_add(1);
     }
 
@@ -231,14 +622,15 @@ impl Machine {
     /// # Errors
     /// Returns an error string if the state stream is invalid or corrupted.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        // Validate the stream first before mutating live state.
         let mut check = StateIo::load(bytes.to_vec());
         let mut probe = Self::new_software(self.power_on);
         probe.state(&mut check);
         if let Some(err) = check.failed() {
             return Err(format!("invalid dcemu savestate: {err}"));
         }
-        dc_bus::state::load_bytes(self, bytes.to_vec())
+        dc_bus::state::load_bytes(self, bytes.to_vec())?;
+        self.cpu.drop_code();
+        Ok(())
     }
 }
 
@@ -265,9 +657,13 @@ struct SystemBus<'a> {
     holly: &'a mut Holly,
     pvr: &'a mut Pvr,
     aica: &'a mut Aica,
-    maple: &'a mut MapleBus,
     gdrom: &'a mut Gdrom,
     bios: &'a mut Bios,
+    external_bios: Option<&'a [u8]>,
+    telemetry: &'a mut MachineTelemetry,
+    ta_word_buf: &'a mut [u8; 32],
+    ta_word_len: &'a mut usize,
+    need_drop_code: &'a mut bool,
 }
 
 impl SystemBus<'_> {
@@ -278,39 +674,57 @@ impl SystemBus<'_> {
             return read_slice_le(self.ram, off, size);
         }
         if p < BIOS_BASE + BIOS_SIZE as u32 {
-            return read_slice_le(self.bios.rom(), p as usize, size);
+            let rom = self.external_bios.unwrap_or_else(|| self.bios.rom());
+            return read_slice_le(rom, p as usize, size);
         }
         if (FLASH_BASE..=FLASH_END).contains(&p) {
-            let off = (p - FLASH_BASE) as usize & (FLASH_SIZE - 1);
-            return read_slice_le(&self.holly.flash, off, size);
+            let off = p - FLASH_BASE;
+            return match size {
+                1 => u32::from(self.holly.read_flash_u8(off)),
+                2 => u32::from(self.holly.read_flash_u16(off)),
+                _ => self.holly.read_flash_u32(off),
+            };
         }
-        if (VRAM_32_BASE..=VRAM_32_END).contains(&p) {
-            let off = (p as usize) & (VRAM_SIZE - 1);
-            return read_slice_le(&self.pvr.vram, off, size);
+        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
+            return match size {
+                1 => u32::from(vram_read_u8_64(&self.pvr.vram, p)),
+                2 => u32::from(vram_read_u16_64(&self.pvr.vram, p)),
+                _ => vram_read_u32_64(&self.pvr.vram, p),
+            };
         }
-        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) {
-            let off = vram_64_to_32_offset(p - VRAM_64_BASE);
-            return read_slice_le(&self.pvr.vram, off, size);
+        if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
+            return match size {
+                1 => u32::from(vram_read_u8_32(&self.pvr.vram, p)),
+                2 => u32::from(vram_read_u16_32(&self.pvr.vram, p)),
+                _ => vram_read_u32_32(&self.pvr.vram, p),
+            };
         }
-        if (AICA_RAM_BASE..=AICA_RAM_END).contains(&p) {
-            let off = (p - AICA_RAM_BASE) as usize;
+        if (AICA_RAM_BASE..=0x00FF_FFFF).contains(&p) {
+            let off = ((p - AICA_RAM_BASE) as usize) & (AICA_RAM_SIZE - 1);
             return read_slice_le(self.aica.wave_ram(), off, size);
         }
         if (HOLLY_BASE..=HOLLY_END).contains(&p)
             || (MAPLE_BASE..=MAPLE_END).contains(&p)
             || (G1_DMA_BASE..=G1_DMA_END).contains(&p)
+            || (G2_DMA_BASE..=G2_DMA_END).contains(&p)
+            || (PVR_DMA_BASE..=PVR_DMA_END).contains(&p)
         {
-            return self.holly.read_u32(p);
+            return self.holly.read_u32(p & !3);
         }
         if (GDROM_BASE..=GDROM_END).contains(&p) {
-            return self.gdrom.read_reg(p - GDROM_BASE, size, at);
+            let off = p - GDROM_BASE;
+            let val = self.gdrom.read_reg(off, size, at);
+            if off == 0x9C {
+                self.gdrom.sync_irq(&mut self.holly.irq);
+            }
+            return val;
         }
         if (PVR_REG_BASE..=PVR_REG_END).contains(&p) {
             return self.pvr.read_reg(p - PVR_REG_BASE);
         }
         if (PVR_PALETTE_BASE..=PVR_PALETTE_END).contains(&p) {
             let idx = ((p - PVR_PALETTE_BASE) as usize) >> 2;
-            return self.pvr.palette[idx & 0x3FF];
+            return self.pvr.read_palette(idx);
         }
         if (AICA_REG_BASE..=AICA_REG_END).contains(&p) {
             return self.aica.read_reg(p - AICA_REG_BASE, size, at);
@@ -328,32 +742,42 @@ impl SystemBus<'_> {
             write_slice_le(self.ram, off, size, val);
             return;
         }
-        if (VRAM_32_BASE..=VRAM_32_END).contains(&p) {
-            let off = (p as usize) & (VRAM_SIZE - 1);
-            write_slice_le(&mut self.pvr.vram, off, size, val);
-            self.pvr.backend.on_vram_write(off as u32, size);
+        if (FLASH_BASE..=FLASH_END).contains(&p) {
+            if size == 1 {
+                self.holly.write_flash_u8(p - FLASH_BASE, val as u8);
+            }
             return;
         }
-        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) {
-            let off = vram_64_to_32_offset(p - VRAM_64_BASE);
-            write_slice_le(&mut self.pvr.vram, off, size, val);
-            self.pvr.backend.on_vram_write(off as u32, size);
+        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
+            match size {
+                1 => vram_write_u8_64(&mut self.pvr.vram, p, val as u8),
+                2 => vram_write_u16_64(&mut self.pvr.vram, p, val as u16),
+                _ => vram_write_u32_64(&mut self.pvr.vram, p, val),
+            }
+            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, size);
             return;
         }
-        if (AICA_RAM_BASE..=AICA_RAM_END).contains(&p) {
-            let off = (p - AICA_RAM_BASE) as usize;
+        if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
+            match size {
+                1 => vram_write_u8_32(&mut self.pvr.vram, p, val as u8),
+                2 => vram_write_u16_32(&mut self.pvr.vram, p, val as u16),
+                _ => vram_write_u32_32(&mut self.pvr.vram, p, val),
+            }
+            self.pvr.backend.on_vram_write(p & 0x007F_FFFF, size);
+            return;
+        }
+        if (AICA_RAM_BASE..=0x00FF_FFFF).contains(&p) {
+            let off = ((p - AICA_RAM_BASE) as usize) & (AICA_RAM_SIZE - 1);
             write_slice_le(self.aica.wave_ram_mut(), off, size, val);
             return;
         }
         if (HOLLY_BASE..=HOLLY_END).contains(&p)
             || (MAPLE_BASE..=MAPLE_END).contains(&p)
             || (G1_DMA_BASE..=G1_DMA_END).contains(&p)
+            || (G2_DMA_BASE..=G2_DMA_END).contains(&p)
+            || (PVR_DMA_BASE..=PVR_DMA_END).contains(&p)
         {
-            self.holly.write_u32(p, val);
-            if p == 0x005F_6C18 && (val & 1) != 0 && self.holly.sb_mden != 0 {
-                self.maple.process_dma(self.holly.sb_mdstar, self.ram, &mut self.holly.irq);
-                self.holly.sb_mdst = 0;
-            }
+            self.holly.write_u32(p & !3, val);
             return;
         }
         if (GDROM_BASE..=GDROM_END).contains(&p) {
@@ -361,12 +785,16 @@ impl SystemBus<'_> {
             return;
         }
         if (PVR_REG_BASE..=PVR_REG_END).contains(&p) {
-            self.pvr.write_reg(p - PVR_REG_BASE, val, &mut self.holly.irq);
+            let off = p - PVR_REG_BASE;
+            if off == reg_offset::STARTRENDER {
+                self.telemetry.start_renders += 1;
+            }
+            self.pvr.write_reg(off, val, &mut self.holly.irq);
             return;
         }
         if (PVR_PALETTE_BASE..=PVR_PALETTE_END).contains(&p) {
             let idx = ((p - PVR_PALETTE_BASE) as usize) >> 2;
-            self.pvr.palette[idx & 0x3FF] = val;
+            self.pvr.write_palette(idx, val);
             return;
         }
         if (AICA_REG_BASE..=AICA_REG_END).contains(&p) {
@@ -375,11 +803,42 @@ impl SystemBus<'_> {
         }
         if (AICA_RTC_BASE..=AICA_RTC_END).contains(&p) {
             self.aica.write_rtc(p - AICA_RTC_BASE, val);
+            return;
+        }
+        // Area 4 direct CPU writes into TA Polygon FIFO (32-bit streaming fallback).
+        if (0x1000_0000..=0x13FF_FFFF).contains(&p) {
+            let a4 = p & !0x0200_0000;
+            if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&a4) && size == 4 {
+                let pos = *self.ta_word_len;
+                self.ta_word_buf[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
+                *self.ta_word_len = pos + 4;
+                if *self.ta_word_len >= 32 {
+                    let pkt = *self.ta_word_buf;
+                    *self.ta_word_len = 0;
+                    self.pvr.submit_ta_packet(&pkt, &mut self.holly.irq);
+                    self.telemetry.ta_packets += 1;
+                }
+            }
         }
     }
 }
 
 impl forge_sh4::Bus for SystemBus<'_> {
+    #[inline]
+    fn ram_base(&self) -> u32 {
+        MAIN_RAM_BASE
+    }
+
+    #[inline]
+    fn ram(&self) -> &[u8] {
+        self.ram
+    }
+
+    #[inline]
+    fn ram_mut(&mut self) -> &mut [u8] {
+        self.ram
+    }
+
     fn read_u8(&mut self, addr: u32, at: u64) -> u8 {
         self.read_le(addr, 1, at) as u8
     }
@@ -406,9 +865,34 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     fn store_queue_burst(&mut self, addr: u32, data: &[u8; 32], at: u64) {
         let p = addr & PHYS_MASK;
-        if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&p) {
-            self.pvr.submit_ta_packet(data, &mut self.holly.irq);
-            return;
+        if (0x1000_0000..=0x13FF_FFFF).contains(&p) {
+            let a4 = p & !0x0200_0000;
+            if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&a4) {
+                self.pvr.submit_ta_packet(data, &mut self.holly.irq);
+                self.telemetry.ta_packets += 1;
+                return;
+            }
+            if (TA_YUV_FIFO_BASE..=TA_YUV_FIFO_END).contains(&a4) {
+                self.pvr.submit_yuv_packet(data, &mut self.holly.irq);
+                self.telemetry.yuv_packets += 1;
+                return;
+            }
+            if (TA_TEX_BASE..=0x117F_FFFF).contains(&a4) {
+                self.pvr.write_ta_texture_burst(a4 - TA_TEX_BASE, data, self.holly.sb_lmmode0);
+                return;
+            }
+            if (0x1180_0000..=TA_TEX_END).contains(&a4) {
+                self.pvr.write_ta_texture_burst(a4 - 0x1180_0000, data, self.holly.sb_lmmode1);
+                return;
+            }
+        }
+        if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
+            let off = (p as usize) & (MAIN_RAM_SIZE - 1);
+            if off + 32 <= MAIN_RAM_SIZE {
+                self.ram[off..off + 32].copy_from_slice(data);
+                *self.need_drop_code = true;
+                return;
+            }
         }
         for (idx, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
             let word = u32::from_le_bytes(*chunk);
@@ -416,17 +900,41 @@ impl forge_sh4::Bus for SystemBus<'_> {
         }
     }
 
+    #[inline]
     fn irl_level(&self) -> u8 {
         self.holly.irq.sh4_irl()
     }
 
+    #[inline]
+    fn has_pc_hooks(&self) -> bool {
+        self.external_bios.is_none()
+    }
+
     fn on_pc_hook(&mut self, pc: u32, cpu: &mut Sh4) -> bool {
-        if let Some(_syscall) = self.bios.match_syscall(pc) {
-            self.bios.syscalls_handled = self.bios.syscalls_handled.wrapping_add(1);
+        if self.external_bios.is_some() {
+            return false;
+        }
+        if let Some(syscall) = self.bios.match_syscall(pc) {
+            let mut ctx = SyscallContext {
+                r: &mut cpu.r,
+                pc,
+                pr: cpu.pr,
+                ram: self.ram,
+                flash: &mut self.holly.flash,
+                disc: self.gdrom.disc_mut(),
+            };
+            self.bios.handle_syscall(syscall, &mut ctx);
             cpu.pc = cpu.pr;
+            *self.need_drop_code = true;
             return true;
         }
         false
+    }
+
+    fn scif_tx(&mut self, byte: u8) {
+        if self.telemetry.scif_output.len() < 4096 {
+            self.telemetry.scif_output.push(byte as char);
+        }
     }
 }
 
@@ -483,9 +991,11 @@ mod tests {
         let mut machine = Machine::new_software(PowerOn::default());
         let id =
             DiscIdentity { id: "test".into(), title: "Test".into(), ..DiscIdentity::default() };
-        machine.load_binary(&[0x09, 0x00, 0x09, 0x00], id).expect("load");
+        // Tiny SH-4 loop: BRA -2; NOP (0xAFFE, 0x0009)
+        machine.load_binary(&[0xFE, 0xAF, 0x09, 0x00], id).expect("load");
         machine.run_frame();
         assert_eq!(machine.frame_count, 1);
+        assert!(machine.telemetry.vblanks >= 1);
 
         let state = machine.save_state();
         machine.run_frame();

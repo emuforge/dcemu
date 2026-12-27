@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use dc_bus::traits::{DiscFormat, DiscIdentity};
-use dc_gdrom::detect_format;
+use dc_gdrom::{ForgeDiscSource, detect_format, iso9660::identify_disc};
 use sha1::{Digest, Sha1};
 
 /// Computes a lowercase 40-character SHA-1 hex digest over `bytes`.
@@ -24,13 +24,17 @@ pub fn identify_binary_bytes(bytes: &[u8], name: &str, format: DiscFormat) -> Di
     }
 }
 
-/// Identifies a Sega Dreamcast disc image or executable at `path` (read-only).
+/// Identifies a Sega Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`,
+/// `.iso`, `.zip`) or executable (`.elf`, `.bin`) at `path` strictly read-only.
 ///
 /// # Errors
-/// Returns an error if `path` cannot be opened or has an unsupported extension.
+/// Returns an error if `path` cannot be opened or has an unsupported format.
 pub fn identify_path(path: &Path) -> Result<DiscIdentity, String> {
-    let format = detect_format(path)
-        .ok_or_else(|| format!("unsupported Dreamcast media file: {}", path.display()))?;
+    let is_zip =
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let format = detect_format(path).or_else(|| is_zip.then_some(DiscFormat::Cue));
+    let format =
+        format.ok_or_else(|| format!("unsupported Dreamcast media file: {}", path.display()))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Dreamcast").to_owned();
     match format {
         DiscFormat::Elf | DiscFormat::Bin => {
@@ -39,22 +43,15 @@ pub fn identify_path(path: &Path) -> Result<DiscIdentity, String> {
             Ok(identify_binary_bytes(&data, &stem, format))
         }
         DiscFormat::Gdi | DiscFormat::Cdi | DiscFormat::Chd | DiscFormat::Cue | DiscFormat::Iso => {
-            // Milestone 1 scaffold: hash the first 64 KiB until Milestone 3 GD-ROM TOC/IP.BIN
-            // sector readers land, preserving strict read-only access.
-            use std::io::Read;
-            let mut file = std::fs::File::open(path)
-                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-            let mut buf = vec![0u8; 64 * 1024];
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            buf.truncate(n);
-            Ok(DiscIdentity {
-                id: sha1_hex(&buf),
-                title: stem,
-                format: Some(format),
-                ..DiscIdentity::default()
-            })
+            let mut disc = ForgeDiscSource::open_start(path)?;
+            let mut id = identify_disc(&mut disc, Some(format))?;
+            if id.title.is_empty() {
+                id.title = stem;
+            }
+            if id.id.is_empty() {
+                id.id = sha1_hex(id.title.as_bytes());
+            }
+            Ok(id)
         }
     }
 }

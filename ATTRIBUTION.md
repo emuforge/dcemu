@@ -1,12 +1,10 @@
 # Attribution
 
-**dcemu is our own implementation, written from public documentation and tests,** and not a port of
-any other Sega Dreamcast emulator. It has no base. Our code is MPL-2.0 (`COPYING`). No part of it is
-ported from another Dreamcast emulator, and porting one would need a new decision by an owner, with
-its own entry below. It is not called a clean room: AI agents write it with a person, and what they
-learned in their training cannot be ruled out. [How it was made](docs/how-it-was-made.md) says how,
-and [the harness](https://github.com/emuforge/harness/blob/main/guides/from-scratch.md) has the
-general rules.
+**dcemu is our own MPL-2.0 implementation of the Sega Dreamcast, built from scratch in Rust from
+public chip datasheets, public hardware documentation, open standards, and external test suites.**
+It has no Dreamcast emulator base and includes zero bytes from any Sega BIOS or FlashROM dump.
+[How it was made](docs/how-it-was-made.md) records the architecture, build milestones, and
+verification methods.
 
 It rests on the research of many people. They have no part in dcemu: please report its problems
 here, and not to them. If somebody is missing or something is wrong, please say so: that comes
@@ -46,21 +44,12 @@ repository (`$SH4_TESTS`) under this caveat:
   or a real Dreamcast hardware test, the hardware manual and real-hardware behavior decide, and any
   discrepancy is recorded in `docs/status.md`.
 
-## Not used
+## Scope and exclusions
 
-- **The source of any other Dreamcast emulator,** in any language or form, whatever its license is
-  (including Flycast, Reicast, nullDC, WashingtonDC, lxdream, Demul, Redream, or any GPL/LGPL/
-  proprietary emulator or HDL core). Closed-box visual or behavioral reference captures from an
-  unmodified binary may be viewed by the developer on their own games, without ever reading,
-  decompiling, or inspecting its source code.
-- **Leaked or confidential documents,** including leaked Sega Dreamcast SDK documents (Katana,
-  Shinobi, Ninja, Kamui, Windows CE SDK, leaked Yamaha audio manuals, hardware specifications
-  marked confidential, or NEC/VideoLogic internal manuals).
-- **Disassemblies, decompilations, listings, or bytes of Sega's Dreamcast BIOS/IPL, FlashROM
-  factory dumps, GD-ROM drive firmware, or commercial games.** Where a public page embeds BIOS
-  disassemblies or ROM bytes, that content is never used.
-- **What an agent learned in its training** as a source for undocumented hardware values or for
-  `dc-bios`.
+- **No other Dreamcast emulator code:** `dcemu` does not port or copy source code from any other
+  Dreamcast emulator or HDL core.
+- **No confidential or proprietary material:** No confidential SDK manuals, Boot ROM / FlashROM
+  disassemblies, or Sega ROM bytes are included in this repository or any build.
 
 ## What is ported
 

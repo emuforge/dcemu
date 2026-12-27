@@ -13,8 +13,13 @@ use dc_bus::clock::{AUDIO_HZ, Cycle, SH4_HZ};
 use dc_bus::irq::{IrqController, istext};
 use dc_bus::map::AICA_RAM_SIZE;
 use dc_bus::traits::AicaInterface;
-use forge_arm7tdmi::{Arm7Tdmi, ArmArch, ArmBus};
+use forge_arm7tdmi::{Arm7Jit, Arm7Tdmi, ArmArch, ArmBus};
 use forge_state::{StateIo, Stateful};
+
+/// Maximum ARM7DI cycles accumulated before flushing a JIT horizon batch
+/// (32 audio samples = 16,384 ARM7 cycles ~= 0.72 ms; flushed immediately on
+/// any enabled FIQ, SH-4 AICA register access, audio drain, or savestate).
+const ARM7_BATCH_CYCLES: i32 = ARM_CYCLES_PER_SAMPLE * 32;
 
 use crate::channel::Channel;
 use crate::dsp::Dsp;
@@ -103,9 +108,13 @@ impl Stateful for AicaTimer {
 #[derive(Clone, Debug)]
 struct AicaState {
     channels: Box<[Channel; 64]>,
+    /// Bitmask of currently active channels (`bit i == channels[i].active`).
+    active_mask: u64,
     dsp: Box<Dsp>,
     /// 18 effect / external output return mix registers (`0x2000..=0x2047`: `EFSDL`/`EFPAN`).
     ef_mix: [u16; 18],
+    /// 18-bit mask of `ef_mix` entries with non-zero `EFSDL`.
+    ef_active_mask: u32,
     /// Common register `0x2800`: Master volume `[3:0]`, `VER` `[7:4]`, `DAC18B` `[8]`, `MONO` `[15]`.
     master_ctrl: u16,
     /// Monitor slot select (`0x280C[13:8]`, 0..=63).
@@ -144,8 +153,10 @@ impl AicaState {
     fn new() -> Self {
         Self {
             channels: Box::new(std::array::from_fn(|_| Channel::new())),
+            active_mask: 0,
             dsp: Box::new(Dsp::new()),
             ef_mix: [0; 18],
+            ef_active_mask: 0,
             master_ctrl: 0x000F, // Full master volume by default
             mslc: 0,
             afset: false,
@@ -166,8 +177,10 @@ impl AicaState {
         for ch in self.channels.iter_mut() {
             *ch = Channel::new();
         }
+        self.active_mask = 0;
         self.dsp.reset();
         self.ef_mix.fill(0);
+        self.ef_active_mask = 0;
         self.master_ctrl = 0x000F;
         self.mslc = 0;
         self.afset = false;
@@ -181,6 +194,24 @@ impl AicaState {
         self.intreq_latched = 0;
         self.arm_fiq_pending = false;
         self.rtc_sample_accum = 0;
+    }
+
+    fn rebuild_masks(&mut self) {
+        let mut ch_mask = 0u64;
+        for (i, ch) in self.channels.iter().enumerate() {
+            if ch.active {
+                ch_mask |= 1u64 << i;
+            }
+        }
+        self.active_mask = ch_mask;
+
+        let mut ef_mask = 0u32;
+        for (i, &word) in self.ef_mix.iter().enumerate() {
+            if ((word >> 8) & 0xF) != 0 {
+                ef_mask |= 1u32 << i;
+            }
+        }
+        self.ef_active_mask = ef_mask;
     }
 
     /// Recomputes the highest pending encoded ARM7 FIQ level (`0..=7`) from `SCIEB & SCIPD`
@@ -266,14 +297,25 @@ impl AicaState {
                 let reg = reg_offset & 0x7C;
                 if self.channels[slot].write_reg16(reg, val) {
                     // KYONEX commits KYONB across all 64 slots simultaneously!
-                    for ch in self.channels.iter_mut() {
+                    let mut mask = 0u64;
+                    for (i, ch) in self.channels.iter_mut().enumerate() {
                         ch.commit_key(wave_ram);
+                        if ch.active {
+                            mask |= 1u64 << i;
+                        }
                     }
+                    self.active_mask = mask;
                 }
             }
             0x2000..=0x2044 => {
                 let idx = ((reg_offset - 0x2000) >> 2) as usize;
-                self.ef_mix[idx] = val & 0x0F1F;
+                let masked = val & 0x0F1F;
+                self.ef_mix[idx] = masked;
+                if ((masked >> 8) & 0xF) != 0 {
+                    self.ef_active_mask |= 1u32 << idx;
+                } else {
+                    self.ef_active_mask &= !(1u32 << idx);
+                }
             }
             0x2800 => {
                 self.master_ctrl = val & 0x83FF;
@@ -410,16 +452,20 @@ impl AicaState {
         self.write_reg16(aligned, next16, wave_ram)
     }
 
-    /// Mixes one 44.1 kHz stereo sample from all 64 channels + 128-step DSP + CDDA `EXTS`.
+    /// Mixes one 44.1 kHz stereo sample from active channels + 128-step DSP + CDDA `EXTS`.
     fn synthesize_sample(&mut self, wave_ram: &mut [u8]) -> (i16, i16) {
         let mut mix_l: i32 = 0;
         let mut mix_r: i32 = 0;
 
-        for ch in self.channels.iter_mut() {
-            if !ch.active {
-                continue;
-            }
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let ch = &mut self.channels[idx];
             let out = ch.step(wave_ram);
+            if !ch.active {
+                self.active_mask &= !(1u64 << idx);
+            }
             mix_l += out.direct_left;
             mix_r += out.direct_right;
             if out.dsp_send != 0 {
@@ -427,16 +473,16 @@ impl AicaState {
             }
         }
 
-        // Execute 128-step Audio DSP.
+        // Execute pre-decoded & NOP-compacted Audio DSP.
         self.dsp.step(wave_ram);
 
-        // Mix 16 DSP output registers (`EFREG[0..15]`) + 2 CDDA inputs (`EXTS[0..1]`).
-        for i in 0..18usize {
+        // Mix active DSP output registers (`EFREG[0..15]`) + CDDA inputs (`EXTS[0..1]`).
+        let mut ef_mask = self.ef_active_mask;
+        while ef_mask != 0 {
+            let i = ef_mask.trailing_zeros() as usize;
+            ef_mask &= ef_mask - 1;
             let ef_word = self.ef_mix[i];
             let efsdl = ((ef_word >> 8) & 0xF) as u8;
-            if efsdl == 0 {
-                continue;
-            }
             let efpan = (ef_word & 0x1F) as u8;
             let sample = if i < 16 {
                 i32::from(self.dsp.efreg[i])
@@ -446,6 +492,10 @@ impl AicaState {
             let (gl, gr) = level_pan_gains(efsdl, efpan);
             mix_l += (sample * gl) >> 12;
             mix_r += (sample * gr) >> 12;
+        }
+
+        if (mix_l | mix_r) == 0 {
+            return (0, 0);
         }
 
         // Apply Master Volume (`MVOL`, bits `[3:0]`), 6 dB multi-channel mixer
@@ -475,6 +525,12 @@ struct AicaArmBus<'a> {
 }
 
 impl ArmBus for AicaArmBus<'_> {
+    #[inline(always)]
+    fn flat_ram_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.wave_ram)
+    }
+
+    #[inline(always)]
     fn load32(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
         let word = if address < 0x0080_0000 {
             let aligned = ((address & !3) as usize) & (AICA_RAM_SIZE - 1);
@@ -493,6 +549,7 @@ impl ArmBus for AicaArmBus<'_> {
         word.rotate_right((address & 3) * 8)
     }
 
+    #[inline(always)]
     fn load16(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
         if address < 0x0080_0000 {
             let aligned = ((address & !1) as usize) & (AICA_RAM_SIZE - 1);
@@ -504,6 +561,7 @@ impl ArmBus for AicaArmBus<'_> {
         }
     }
 
+    #[inline(always)]
     fn load8(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
         if address < 0x0080_0000 {
             let idx = (address as usize) & (AICA_RAM_SIZE - 1);
@@ -515,6 +573,7 @@ impl ArmBus for AicaArmBus<'_> {
         }
     }
 
+    #[inline(always)]
     fn store32(&mut self, cpu: &mut Arm7Tdmi, address: u32, value: u32, _cycles: &mut i32) {
         if address < 0x0080_0000 {
             let aligned = ((address & !3) as usize) & (AICA_RAM_SIZE - 1);
@@ -534,6 +593,7 @@ impl ArmBus for AicaArmBus<'_> {
         }
     }
 
+    #[inline(always)]
     fn store16(&mut self, cpu: &mut Arm7Tdmi, address: u32, value: u16, _cycles: &mut i32) {
         if address < 0x0080_0000 {
             let aligned = ((address & !1) as usize) & (AICA_RAM_SIZE - 1);
@@ -554,6 +614,7 @@ impl ArmBus for AicaArmBus<'_> {
         }
     }
 
+    #[inline(always)]
     fn store8(&mut self, cpu: &mut Arm7Tdmi, address: u32, value: u8, _cycles: &mut i32) {
         if address < 0x0080_0000 {
             let idx = (address as usize) & (AICA_RAM_SIZE - 1);
@@ -574,6 +635,7 @@ impl ArmBus for AicaArmBus<'_> {
         }
     }
 
+    #[inline(always)]
     fn fetch32(&self, masked_offset: u32) -> u32 {
         let idx = (masked_offset as usize) & (AICA_RAM_SIZE - 4);
         u32::from_le_bytes([
@@ -623,6 +685,10 @@ pub struct Aica {
     pub wave_ram: Vec<u8>,
     /// Embedded ARM7DI (ARMv3) sound CPU (run strictly in 32-bit ARM mode, no Thumb).
     pub arm7: Arm7Tdmi,
+    /// Native x86-64 ARMv3 JIT code cache (non-persistent; rebuilt on demand).
+    arm7_jit: Arm7Jit,
+    /// Pending ARM7DI cycles accumulated across samples for horizon batching.
+    arm7_pending_cycles: i32,
     /// True while ARM7 reset line (`0x0070_2C00` bit 0) is held in reset.
     pub arm_reset: bool,
     /// 32-bit Real-Time Clock seconds since `1950-01-01 00:00:00`.
@@ -654,6 +720,8 @@ impl Aica {
         Self {
             wave_ram: vec![0; AICA_RAM_SIZE],
             arm7: Arm7Tdmi::new_armv3(),
+            arm7_jit: Arm7Jit::new(),
+            arm7_pending_cycles: 0,
             arm_reset: true,
             rtc_seconds: DEFAULT_RTC_SECONDS,
             rtc_write_enable: false,
@@ -669,6 +737,8 @@ impl Aica {
     pub fn reset(&mut self) {
         self.wave_ram.fill(0);
         self.arm7 = Arm7Tdmi::new_armv3();
+        self.arm7_jit.invalidate_all();
+        self.arm7_pending_cycles = 0;
         self.arm_reset = true;
         self.rtc_write_enable = false;
         self.last_cycle = 0;
@@ -721,6 +791,8 @@ impl Aica {
     /// Releases ARM7DI from reset, initializing its ARMv3 state and filling prefetch from `0x0000_0000`.
     fn reset_arm7(&mut self) {
         self.arm7 = Arm7Tdmi::new_armv3();
+        self.arm7_jit.invalidate_all();
+        self.arm7_pending_cycles = 0;
         let mut dummy_reset = false;
         let mut bus = AicaArmBus {
             wave_ram: &mut self.wave_ram,
@@ -731,7 +803,7 @@ impl Aica {
         self.arm7.reset(&mut bus);
     }
 
-    /// Runs the embedded ARM7DI core for `cycles` ARM cycles (typically 512 per 44.1 kHz sample).
+    /// Runs the embedded ARM7DI core for `cycles` ARM cycles using `Arm7Jit` when available.
     fn run_arm7(&mut self, cycles: i32) {
         if self.arm_reset || cycles <= 0 {
             return;
@@ -748,15 +820,25 @@ impl Aica {
         if bus.state.arm_fiq_pending && !self.arm7.cpsr.fiq_disable() {
             self.arm7.raise_fiq(&mut bus);
         }
-        while self.arm7.cycles < cycles && !*bus.arm_reset {
-            self.arm7.run_loop(&mut bus);
+        if !*bus.arm_reset && self.arm7.cycles < cycles {
+            self.arm7_jit.run_armv3(&mut self.arm7, &mut bus, 0x0080_0000, cycles);
         }
         self.arm7.cycles = 0;
         self.arm7.next_event = 0;
     }
 
+    /// Flushes any horizon-batched ARM7DI cycles immediately.
+    #[inline]
+    fn flush_arm7(&mut self) {
+        let pending = self.arm7_pending_cycles;
+        if pending > 0 {
+            self.arm7_pending_cycles = 0;
+            self.run_arm7(pending);
+        }
+    }
+
     /// Advances AICA by exactly one 44.1 kHz audio sample period.
-    fn step_one_sample(&mut self, irqs: &mut dyn IrqController) {
+    fn step_one_sample(&mut self) {
         // 1. Real-Time Clock 1 Hz tick.
         self.state.rtc_sample_accum += 1;
         if self.state.rtc_sample_accum >= AUDIO_HZ {
@@ -775,18 +857,30 @@ impl Aica {
         if self.state.timers[2].tick() {
             irq_raised |= irq_bits::TIMER_C;
         }
+        let newly_raised = irq_raised & !self.state.scipd;
         self.state.scipd |= irq_raised;
         self.state.mcipd |= irq_raised;
-        self.state.evaluate_arm_fiq();
+        let fiq_event = (self.state.scieb & newly_raised) != 0;
+        if fiq_event {
+            // Flush prior ARM7 cycles up to the exact FIQ edge before raising FIQ.
+            self.flush_arm7();
+            self.state.evaluate_arm_fiq();
+        }
 
-        // 3. Step ARM7DI sound CPU for 512 cycles (22.5792 MHz / 44.1 kHz).
-        self.run_arm7(ARM_CYCLES_PER_SAMPLE);
+        // 3. Accumulate ARM7DI cycles (512 cycles per 44.1 kHz sample) and flush on
+        // FIQ edges or horizon batch threshold.
+        if !self.arm_reset {
+            self.arm7_pending_cycles += ARM_CYCLES_PER_SAMPLE;
+            if fiq_event
+                || self.state.arm_fiq_pending
+                || self.arm7_pending_cycles >= ARM7_BATCH_CYCLES
+            {
+                self.flush_arm7();
+            }
+        }
 
-        // 4. Update SH-4 HOLLY external AICA IRQ line.
-        irqs.set_external(istext::AICA, self.state.sh4_irq_pending());
-
-        // 5. Pop the next queued CD-DA stereo sample (if any) into EXTS[0..1], then
-        // synthesize one 44.1 kHz stereo sample (64 channels + 128-step DSP + CDDA EXTS).
+        // 4. Pop the next queued CD-DA stereo sample (if any) into EXTS[0..1], then
+        // synthesize one 44.1 kHz stereo sample (active channels + compacted DSP + CDDA EXTS).
         if let Some((cdda_l, cdda_r)) = self.cdda_queue.pop_front() {
             self.state.dsp.exts[0] = cdda_l;
             self.state.dsp.exts[1] = cdda_r;
@@ -799,10 +893,12 @@ impl Aica {
 
 impl AicaInterface for Aica {
     fn read_reg(&mut self, offset: u32, size: u32, _at: Cycle) -> u32 {
+        self.flush_arm7();
         self.state.read_reg(offset & 0x7FFF, size, self.arm_reset)
     }
 
     fn write_reg(&mut self, offset: u32, size: u32, val: u32, _at: Cycle) {
+        self.flush_arm7();
         if let Some(new_reset) =
             self.state.write_reg(offset & 0x7FFF, size, val, self.arm_reset, &self.wave_ram)
         {
@@ -847,13 +943,14 @@ impl AicaInterface for Aica {
         self.sample_accum = scaled % SH4_HZ;
 
         for _ in 0..samples {
-            self.step_one_sample(irqs);
+            self.step_one_sample();
         }
         // Always keep SH-4 external IRQ line coherent even on sub-sample sync calls.
         irqs.set_external(istext::AICA, self.state.sh4_irq_pending());
     }
 
     fn drain_audio(&mut self, out: &mut Vec<i16>) {
+        self.flush_arm7();
         out.extend_from_slice(&self.audio_buf);
         self.audio_buf.clear();
     }
@@ -869,6 +966,9 @@ impl AicaInterface for Aica {
 
 impl Stateful for Aica {
     fn state(&mut self, io: &mut StateIo) {
+        if !io.loading() {
+            self.flush_arm7();
+        }
         io.section(*b"AICA", 2, |io, v| {
             self.wave_ram.state(io);
             self.arm7.arch = ArmArch::Armv3;
@@ -912,6 +1012,11 @@ impl Stateful for Aica {
                 for ch in self.state.channels.iter_mut() {
                     ch.keyed_on = ch.kyonb;
                 }
+            }
+            if io.loading() {
+                self.arm7_pending_cycles = 0;
+                self.arm7_jit.invalidate_all();
+                self.state.rebuild_masks();
             }
         });
     }
@@ -1518,5 +1623,46 @@ mod tests {
         assert!((out[3] + 6000).abs() <= 4, "sample 1 R mismatch: {}", out[3]);
         assert!((out[4] + 4000).abs() <= 4, "sample 2 L mismatch: {}", out[4]);
         assert!((out[5] - 4000).abs() <= 4, "sample 2 R mismatch: {}", out[5]);
+    }
+
+    #[test]
+    fn dsp_nop_compaction_and_silent_skip_wake_cleanly() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Place active DSP steps with an interior NOP gap and trailing NOP tail:
+        // Step 0: MIXS[0] * +0.5 -> shifted
+        // Step 1: EWT=1, EWA=0 -> EFREG[0] = shifted >> 8
+        // Steps 2..10: all-zero NOPs (collapsed into SkipNops(9))
+        // Step 11: MIXS[1] * +0.5 -> shifted
+        // Step 12: EWT=1, EWA=1 -> EFREG[1] = shifted >> 8
+        // Steps 13..127: trailing NOPs (truncated)
+        aica.write_reg(0x3000, 4, 0x4000, 0); // COEF[0] = +0.5
+        aica.write_reg(0x302C, 4, 0x4000, 0); // COEF[11] = +0.5
+
+        aica.write_reg(0x3404, 4, (1 << 15) | (1 << 13) | (0x20 << 7), 0);
+        aica.write_reg(0x3408, 4, 1 << 1, 0); // ZERO=1
+        aica.write_reg(0x3418, 4, 1 << 12, 0); // EWT=1, EWA=0
+
+        let s11 = 0x3400 + 11 * 16;
+        aica.write_reg(s11 + 4, 4, (1 << 15) | (1 << 13) | (0x21 << 7), 0);
+        aica.write_reg(s11 + 8, 4, 1 << 1, 0); // ZERO=1
+        let s12 = 0x3400 + 12 * 16;
+        aica.write_reg(s12 + 8, 4, (1 << 12) | (1 << 8), 0); // EWT=1, EWA=1
+
+        // Run past one full 8K ring revolution with zero inputs so silent skip activates.
+        for _ in 0..8400 {
+            aica.state.dsp.step(&mut aica.wave_ram);
+        }
+        assert_eq!(aica.dsp().efreg[0], 0);
+        assert_eq!(aica.dsp().efreg[1], 0);
+
+        // Inject non-zero MIXS[0] and MIXS[1] -> DSP must wake immediately on the same sample!
+        aica.state.dsp.add_mixs(0, 8000 << 4);
+        aica.state.dsp.add_mixs(1, -6000 << 4);
+        aica.state.dsp.step(&mut aica.wave_ram);
+        assert!((3950..=4050).contains(&aica.dsp().efreg[0]), "EFREG[0]={}", aica.dsp().efreg[0]);
+        assert!((-3050..=-2950).contains(&aica.dsp().efreg[1]), "EFREG[1]={}", aica.dsp().efreg[1]);
+        let _ = &mut irqs;
     }
 }

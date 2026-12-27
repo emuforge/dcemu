@@ -14,5 +14,5 @@ workspace = true
 
 [dependencies]
 dc-bus.workspace = true
-forge-arm7tdmi.workspace = true
+forge-arm7tdmi = { workspace = true, features = ["jit"] }
 forge-state.workspace = true

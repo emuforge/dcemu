@@ -10,8 +10,8 @@ group = "dpad"
 default_pad = "up"
 shape = "dpad_arm"
 x = 0.2900
-y = 0.5615
-r = 0.0220
+y = 0.5769
+r = 0.0250
 analog = false
 
 [[control]]
@@ -21,8 +21,8 @@ group = "dpad"
 default_pad = "down"
 shape = "dpad_arm"
 x = 0.2900
-y = 0.6846
-r = 0.0220
+y = 0.7000
+r = 0.0250
 analog = false
 
 [[control]]
@@ -32,8 +32,8 @@ group = "dpad"
 default_pad = "left"
 shape = "dpad_arm"
 x = 0.2500
-y = 0.6231
-r = 0.0220
+y = 0.6385
+r = 0.0250
 analog = false
 
 [[control]]
@@ -43,29 +43,57 @@ group = "dpad"
 default_pad = "right"
 shape = "dpad_arm"
 x = 0.3300
-y = 0.6231
-r = 0.0220
+y = 0.6385
+r = 0.0250
 analog = false
 
 [[control]]
-id = "a"
-label = "A"
-group = "face"
-default_pad = "south"
-shape = "circle"
-x = 0.7100
-y = 0.5538
+id = "l"
+label = "L"
+group = "trigger"
+default_pad = "l2"
+shape = "trigger"
+x = 0.2400
+y = 0.1000
+r = 0.0450
+w = 0.1600
+h = 0.0923
+analog = true
+
+[[control]]
+id = "r"
+label = "R"
+group = "trigger"
+default_pad = "r2"
+shape = "trigger"
+x = 0.7600
+y = 0.1000
+r = 0.0450
+w = 0.1600
+h = 0.0923
+analog = true
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+default_pad = "start"
+shape = "pill"
+x = 0.5000
+y = 0.6385
 r = 0.0300
+w = 0.0650
+h = 0.0808
 analog = false
 
 [[control]]
-id = "b"
-label = "B"
+id = "y"
+label = "Y"
 group = "face"
-default_pad = "east"
+default_pad = "north"
 shape = "circle"
-x = 0.7800
-y = 0.4615
+x = 0.7200
+y = 0.4000
 r = 0.0300
 analog = false
 
@@ -75,55 +103,94 @@ label = "X"
 group = "face"
 default_pad = "west"
 shape = "circle"
-x = 0.6400
-y = 0.4615
+x = 0.6550
+y = 0.4923
 r = 0.0300
 analog = false
 
 [[control]]
-id = "y"
-label = "Y"
+id = "b"
+label = "B"
 group = "face"
-default_pad = "north"
+default_pad = "east"
 shape = "circle"
-x = 0.7100
-y = 0.3692
+x = 0.7850
+y = 0.4923
 r = 0.0300
 analog = false
 
 [[control]]
-id = "start"
-label = "Start"
-group = "system"
-default_pad = "start"
-shape = "triangle"
-x = 0.5000
-y = 0.6462
-r = 0.0280
+id = "a"
+label = "A"
+group = "face"
+default_pad = "south"
+shape = "circle"
+x = 0.7200
+y = 0.5846
+r = 0.0300
 analog = false
 
 [[control]]
+id = "stick_up"
+label = "Stick Up"
+group = "left_stick"
+default_pad = "left_up"
+shape = "stick"
+x = 0.2700
+y = 0.3462
+r = 0.0200
+analog = true
+
+[[control]]
+id = "stick_down"
+label = "Stick Down"
+group = "left_stick"
+default_pad = "left_down"
+shape = "stick"
+x = 0.2700
+y = 0.4846
+r = 0.0200
+analog = true
+
+[[control]]
+id = "stick_left"
+label = "Stick Left"
+group = "left_stick"
+default_pad = "left_left"
+shape = "stick"
+x = 0.2250
+y = 0.4154
+r = 0.0200
+analog = true
+
+[[control]]
+id = "stick_right"
+label = "Stick Right"
+group = "left_stick"
+default_pad = "left_right"
+shape = "stick"
+x = 0.3150
+y = 0.4154
+r = 0.0200
+analog = true
+
+[[stick]]
+id = "left"
+label = "Analog Stick"
+x_axis = ["stick_left", "stick_right"]
+y_axis = ["stick_down", "stick_up"]
+press = ""
+x = 0.2700
+y = 0.4154
+r = 0.0550
+gate = "circle"
+
+[[trigger]]
 id = "l"
 label = "L"
-group = "trigger"
-default_pad = "l2"
-shape = "trigger"
-x = 0.2600
-y = 0.1462
-r = 0.0450
-w = 0.1800
-h = 0.1200
-analog = true
+trigger_idx = 0
 
-[[control]]
+[[trigger]]
 id = "r"
 label = "R"
-group = "trigger"
-default_pad = "r2"
-shape = "trigger"
-x = 0.7400
-y = 0.1462
-r = 0.0450
-w = 0.1800
-h = 0.1200
-analog = true
+trigger_idx = 1

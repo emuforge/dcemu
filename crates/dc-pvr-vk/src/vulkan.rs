@@ -197,16 +197,34 @@ pub(crate) struct ComputeDimsPush {
 }
 
 fn load_entry() -> Result<ash::Entry, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        for path in [
-            "libvulkan.1.dylib",
-            "libvulkan.dylib",
-            "/opt/homebrew/lib/libvulkan.1.dylib",
-            "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
-            "/usr/local/lib/libvulkan.1.dylib",
-            "/usr/local/lib/libMoltenVK.dylib",
-        ] {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = exe.parent().and_then(std::path::Path::parent) {
+                candidates.push(contents.join("Frameworks/libMoltenVK.dylib"));
+                candidates.push(contents.join("Frameworks/MoltenVK.framework/MoltenVK"));
+            }
+            #[cfg(target_os = "ios")]
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+                candidates.push(dir.join("Frameworks/libMoltenVK.dylib"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        candidates.extend(
+            [
+                "libvulkan.1.dylib",
+                "libvulkan.dylib",
+                "/opt/homebrew/lib/libvulkan.1.dylib",
+                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                "/usr/local/lib/libvulkan.1.dylib",
+                "/usr/local/lib/libMoltenVK.dylib",
+            ]
+            .map(std::path::PathBuf::from),
+        );
+        for path in &candidates {
             // SAFETY: Loading a platform Vulkan / MoltenVK loader shared library.
             if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
                 return Ok(entry);

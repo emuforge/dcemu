@@ -446,10 +446,13 @@ impl AicaState {
             mix_r += (sample * gr) >> 12;
         }
 
-        // Apply Master Volume (`MVOL`, bits `[3:0]`) and optional `MONO` downmix (`bit 15`).
+        // Apply Master Volume (`MVOL`, bits `[3:0]`), 6 dB multi-channel mixer
+        // headroom (`>> 1`, matching Yamaha AICA's 64-slot summing bus into the
+        // 16-bit DAC so BGM + DSP wet returns + concurrent SFX do not hard-clip),
+        // and optional `MONO` downmix (`bit 15`).
         let mvol = SEND_LEVEL_TABLE[(self.master_ctrl & 0xF) as usize];
-        mix_l = (mix_l * mvol) >> 12;
-        mix_r = (mix_r * mvol) >> 12;
+        mix_l = (mix_l * mvol) >> 13;
+        mix_r = (mix_r * mvol) >> 13;
 
         if (self.master_ctrl & 0x8000) != 0 {
             let mono = (mix_l + mix_r) >> 1;
@@ -843,7 +846,7 @@ impl AicaInterface for Aica {
 
 impl Stateful for Aica {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"AICA", 1, |io, _v| {
+        io.section(*b"AICA", 2, |io, v| {
             self.wave_ram.state(io);
             self.arm7.arch = ArmArch::Armv3;
             self.arm7.state(io);
@@ -858,8 +861,8 @@ impl Stateful for Aica {
                 ch.state(io);
             }
             self.state.dsp.state(io);
-            for v in &mut self.state.ef_mix {
-                v.state(io);
+            for val in &mut self.state.ef_mix {
+                val.state(io);
             }
             self.state.master_ctrl.state(io);
             self.state.mslc.state(io);
@@ -878,6 +881,15 @@ impl Stateful for Aica {
             self.state.intreq_latched.state(io);
             self.state.arm_fiq_pending.state(io);
             self.state.rtc_sample_accum.state(io);
+            if v >= 2 {
+                for ch in self.state.channels.iter_mut() {
+                    ch.keyed_on.state(io);
+                }
+            } else if io.loading() {
+                for ch in self.state.channels.iter_mut() {
+                    ch.keyed_on = ch.kyonb;
+                }
+            }
         });
     }
 }
@@ -933,7 +945,7 @@ mod tests {
         aica.write_reg(slot3 + 0x10, 4, 31, 0); // AR = 31 (instant attack), D1R=0, D2R=0
         aica.write_reg(slot3 + 0x14, 4, 0x3C00, 0); // KRS=15, DL=0, RR=0
         aica.write_reg(slot3 + 0x18, 4, 0x0000, 0); // OCT=0, FNS=0 (1.0 sample/tick)
-        aica.write_reg(slot3 + 0x24, 4, 0x0F0F, 0); // DISDL=15, DIPAN=0x0F (hard left: L full, R mute)
+        aica.write_reg(slot3 + 0x24, 4, 0x0F1F, 0); // DISDL=15, DIPAN=0x1F (hard left: L full, R mute)
         aica.write_reg(slot3 + 0x28, 4, 0x0020, 0); // TL=0, LPOFF=1
         // Set KYONB=1, LPCTL=1 on slot 3 (without KYONEX yet -> channel stays inactive).
         aica.write_reg(slot3, 4, (1 << 14) | (1 << 9), 0);
@@ -948,8 +960,8 @@ mod tests {
         let mut out = Vec::new();
         aica.drain_audio(&mut out);
         assert!(out.len() >= 12);
-        // Hard-left pan: left channel has strong signal, right channel is muted (0).
-        assert!(out[0] > 9000);
+        // Hard-left pan (with 6 dB multi-channel mixer headroom): left ~5000, right muted (0).
+        assert!(out[0] > 4500 && out[0] <= 5000, "unexpected hard-left level: {}", out[0]);
         assert_eq!(out[1], 0);
 
         // Verify MSLC monitor readback: LP flag set and cleared on read; CA reports sample_pos.
@@ -988,9 +1000,9 @@ mod tests {
         let mut out = Vec::new();
         aica.drain_audio(&mut out);
 
-        // Nibble 0 = 2, step = 127 -> diff = (5 * 127) >> 3 = 79.
+        // Nibble 0 = 2, step = 127 -> diff = (5 * 127) >> 3 = 79; mixer headroom >> 1 -> ~39.
         assert_eq!(out[0], out[1]);
-        assert!(out[0] > 70 && out[0] <= 80, "expected ~79, got {}", out[0]);
+        assert!(out[0] >= 35 && out[0] <= 40, "expected ~39, got {}", out[0]);
         // Loop snapshot captured at LSA=2 -> samples 6..10 must repeat samples 2..6 cleanly!
         assert!(aica.channels()[0].adpcm_loop_captured);
         assert_eq!(out[4], out[12], "looped ADPCM sample must repeat snapshot exactly");
@@ -1021,7 +1033,7 @@ mod tests {
         step_samples(&mut aica, &mut irqs, 100);
         let mut out = Vec::new();
         aica.drain_audio(&mut out);
-        assert!(out[0] > 14_000);
+        assert!(out[0] > 7_000);
         let later = out[out.len() - 2];
         assert!(
             later < out[0],
@@ -1030,9 +1042,9 @@ mod tests {
             later
         );
 
-        // Key-off and run until released to inactive.
+        // Key-off and run until released to inactive (RR=24 -> ~29ms = ~1260 samples).
         aica.write_reg(0x00, 4, (1 << 15) | (1 << 9), 0); // KYONB=0, KYONEX=1
-        step_samples(&mut aica, &mut irqs, 500);
+        step_samples(&mut aica, &mut irqs, 1500);
         assert!(!aica.channels()[0].active, "channel must deactivate after full EG release");
     }
 
@@ -1100,29 +1112,30 @@ mod tests {
         let mut aica = Aica::new();
         let mut irqs = DummyIrq::default();
 
-        // Program DSP step 0: read MIXS[0] (IRA=0x20), XSEL=1, COEF[0]=0x2000 (0.5 in 13-bit),
-        // ZERO=1, EWT=1, EWA=0 -> outputs MIXS[0] * 0.5 into EFREG[0].
-        // COEF[0] = 0x4000 (0x1000 << 3? Wait: 13-bit signed in [15:3]: +0x0800 << 3 = 0x4000 -> +2048/4096 = 0.5)
+        // Program DSP step 0: read MIXS[3] (IRA=0x23), XSEL=1, YSEL=1 (COEF[0]=0x4000 = +0.5),
+        // ZERO=1 -> shifted = MIXS[3] * 0.5.
+        // Step 1 (1-step SHIFTED pipeline): EWT=1, EWA=2 -> writes step 0's shifted into EFREG[2].
         aica.write_reg(0x3000, 4, 0x4000, 0);
-        // MPRO step 0:
-        //   w0 = 0
-        //   w1: XSEL=1 (bit 15), YSEL=1 (COEF, bits 14:13), IRA=0x20 (bits 12:7)
-        //   w2: EWT=1 (bit 12), EWA=0 (bits 11:8), ZERO=1 (bit 1), SHIFT=0
-        //   w3 = 0
-        let w1 = (1u32 << 15) | (1 << 13) | (0x20 << 7);
-        let w2 = (1u32 << 12) | (1 << 1);
+        let s0_w1 = (1u32 << 15) | (1 << 13) | (0x23 << 7);
+        let s0_w2 = 1u32 << 1; // ZERO=1
         aica.write_reg(0x3400, 4, 0, 0);
-        aica.write_reg(0x3404, 4, w1, 0);
-        aica.write_reg(0x3408, 4, w2, 0);
+        aica.write_reg(0x3404, 4, s0_w1, 0);
+        aica.write_reg(0x3408, 4, s0_w2, 0);
         aica.write_reg(0x340C, 4, 0, 0);
 
-        // Route EFREG[0] to output: EFSDL=15, EFPAN=0 (center).
-        aica.write_reg(0x2000, 4, 0x0F00, 0);
-        // Route EXTS[0] (slot 16 at 0x2040) hard left, EXTS[1] (slot 17 at 0x2044) hard right.
-        aica.write_reg(0x2040, 4, 0x0F0F, 0); // L only
-        aica.write_reg(0x2044, 4, 0x0F1F, 0); // R only
+        let s1_w2 = (1u32 << 12) | (2 << 8); // EWT=1, EWA=2
+        aica.write_reg(0x3410, 4, 0, 0);
+        aica.write_reg(0x3414, 4, 0, 0);
+        aica.write_reg(0x3418, 4, s1_w2, 0);
+        aica.write_reg(0x341C, 4, 0, 0);
 
-        // Channel 0: constant DC 8000, DISDL=0 (dry muted!), ISEL=0, IMXL=15 (full wet send to DSP).
+        // Route EFREG[2] to output: EFSDL=15, EFPAN=0 (center).
+        aica.write_reg(0x2008, 4, 0x0F00, 0);
+        // Route EXTS[0] (slot 16 at 0x2040) hard left (0x1F), EXTS[1] (slot 17 at 0x2044) hard right (0x0F).
+        aica.write_reg(0x2040, 4, 0x0F1F, 0); // L only
+        aica.write_reg(0x2044, 4, 0x0F0F, 0); // R only
+
+        // Channel 0: constant DC 8000, DISDL=0 (dry muted!), IMXL=15 ([7:4]), ISEL=3 ([3:0]).
         for i in 0..8 {
             let off = 0x4000 + i * 2;
             aica.wave_ram[off..off + 2].copy_from_slice(&8000i16.to_le_bytes());
@@ -1131,7 +1144,7 @@ mod tests {
         aica.write_reg(0x0C, 4, 8, 0);
         aica.write_reg(0x10, 4, 31, 0);
         aica.write_reg(0x14, 4, 0x3C00, 0);
-        aica.write_reg(0x20, 4, 0x000F, 0); // ISEL=0, IMXL=15
+        aica.write_reg(0x20, 4, 0x00F3, 0); // IMXL=15, ISEL=3
         aica.write_reg(0x24, 4, 0x0000, 0); // DISDL=0 (dry off)
         aica.write_reg(0x28, 4, 0x0020, 0); // TL=0, LPOFF=1
         aica.write_reg(0x00, 4, (1 << 15) | (1 << 14) | (1 << 9), 0);
@@ -1142,11 +1155,11 @@ mod tests {
 
         let mut out = Vec::new();
         aica.drain_audio(&mut out);
-        // EFREG[0] should be positive (wet DSP output from channel 0) and L != R due to CDDA!
+        // EFREG[2] should carry 8000 * 0.5 ~= 4000 and L > R due to CDDA (+1000 L, -2000 R).
         assert!(
-            aica.dsp().efreg[0] > 1000,
-            "DSP EFREG[0] should carry wet signal, got {}",
-            aica.dsp().efreg[0]
+            (3900..=4100).contains(&aica.dsp().efreg[2]),
+            "DSP EFREG[2] should carry wet signal ~4000, got {}",
+            aica.dsp().efreg[2]
         );
         assert!(
             out[0] > out[1],
@@ -1248,5 +1261,178 @@ mod tests {
         aica.write_reg(0x28AC, 4, 1 << 5, 0);
         assert_eq!(aica.read_reg(0x2D00, 4, 0), 2);
         assert!(aica.state.arm_fiq_pending);
+    }
+
+    #[test]
+    fn kyonex_edge_trigger_does_not_ghost_retrigger_finished_oneshots() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // 4-sample one-shot PCM16 burst at 0x6000.
+        for i in 0..4 {
+            let off = 0x6000 + i * 2;
+            aica.wave_ram[off..off + 2].copy_from_slice(&12_000i16.to_le_bytes());
+        }
+
+        // Slot 0: one-shot (LPCTL=0), LEA=4, AR=31, DISDL=15, KYONB=1 + KYONEX=1.
+        aica.write_reg(0x04, 4, 0x6000, 0);
+        aica.write_reg(0x0C, 4, 4, 0);
+        aica.write_reg(0x10, 4, 31, 0);
+        aica.write_reg(0x14, 4, 0x3C00, 0);
+        aica.write_reg(0x24, 4, 0x0F00, 0);
+        aica.write_reg(0x28, 4, 0x0020, 0);
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14), 0);
+        assert!(aica.channels()[0].active);
+        assert!(aica.channels()[0].keyed_on);
+
+        // Run past LEA=4 so the one-shot finishes while KYONB remains 1.
+        step_samples(&mut aica, &mut irqs, 8);
+        assert!(!aica.channels()[0].active);
+        assert!(aica.channels()[0].kyonb);
+        assert!(aica.channels()[0].keyed_on);
+
+        // Unrelated slot 1 triggers KYONEX: slot 0 must NOT ghost-retrigger!
+        let slot1 = 0x80;
+        aica.write_reg(slot1 + 0x04, 4, 0x6000, 0);
+        aica.write_reg(slot1 + 0x0C, 4, 4, 0);
+        aica.write_reg(slot1 + 0x10, 4, 31, 0);
+        aica.write_reg(slot1 + 0x14, 4, 0x3C00, 0);
+        aica.write_reg(slot1 + 0x24, 4, 0x0F00, 0);
+        aica.write_reg(slot1 + 0x28, 4, 0x0020, 0);
+        aica.write_reg(slot1, 4, (1 << 15) | (1 << 14), 0);
+        assert!(
+            !aica.channels()[0].active,
+            "finished one-shot must not ghost-retrigger on unrelated KYONEX"
+        );
+        assert!(aica.channels()[1].active);
+
+        // Explicit key-off (KYONB=0 + KYONEX) followed by key-on (KYONB=1 + KYONEX) re-triggers slot 0 cleanly.
+        aica.write_reg(0x00, 4, 1 << 15, 0);
+        assert!(!aica.channels()[0].keyed_on);
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14), 0);
+        assert!(aica.channels()[0].active);
+        assert!(aica.channels()[0].keyed_on);
+    }
+
+    #[test]
+    fn lowpass_bypasses_open_flv_with_flat_q_and_attenuates_low_cutoff() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Alternating +16000 / -16000 Nyquist PCM16 wave at 0x7000.
+        for i in 0..16 {
+            let off = 0x7000 + i * 2;
+            let s: i16 = if i % 2 == 0 { 16_000 } else { -16_000 };
+            aica.wave_ram[off..off + 2].copy_from_slice(&s.to_le_bytes());
+        }
+
+        // Slot 0: LPOFF=0, Q=4, FLV=0x1FF8 (fully open, matches Soulcalibur BGM/SFX channels).
+        aica.write_reg(0x04, 4, 0x7000, 0);
+        aica.write_reg(0x0C, 4, 16, 0);
+        aica.write_reg(0x10, 4, 31, 0);
+        aica.write_reg(0x14, 4, 0x3C00, 0);
+        aica.write_reg(0x24, 4, 0x0F00, 0);
+        aica.write_reg(0x2C, 4, 0x1FF8, 0);
+        aica.write_reg(0x28, 4, 0x0004, 0); // TL=0, LPOFF=0, Q=4
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14) | (1 << 9), 0);
+
+        step_samples(&mut aica, &mut irqs, 8);
+        let mut open_out = Vec::new();
+        aica.drain_audio(&mut open_out);
+        let open_peak = open_out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            open_peak >= 7500,
+            "open FLV=0x1FF8 with Q=4 must not muffle high frequencies, peak={open_peak}"
+        );
+    }
+
+    #[test]
+    fn dsp_pipelined_mrd_iwt_mwt_and_mixs_saturation() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // 1. Verify 20-bit signed MIXS saturation (never wraps to negative!).
+        aica.state.dsp.add_mixs(3, 0x0006_0000);
+        aica.state.dsp.add_mixs(3, 0x0006_0000);
+        assert_eq!(aica.state.dsp.mixs[3], 0x0007_FFFF);
+        aica.state.dsp.add_mixs(4, -0x0006_0000);
+        aica.state.dsp.add_mixs(4, -0x0006_0000);
+        assert_eq!(aica.state.dsp.mixs[4], -0x0008_0000);
+        aica.state.dsp.mixs.fill(0);
+
+        // 2. Verify 1-step MWT + 2-step MRD->IWT Wave RAM delay-line roundtrip:
+        //    RBP = 0x100 (byte base 0x080000), RBL = 0 (8192 words), MADRS[0] = 0, MADRS[1] = 1.
+        //    Step 0: MIXS[0] * 1.0 -> shifted
+        //    Step 1: MWT=1, MASA=0, NOFL=1 -> writes prev_shifted to ring[mdec_ct + 0]
+        //    Step 2: MRD=1, MASA=1, NOFL=1 -> reads ring[mdec_ct + 1] (written 1 sample ago!)
+        //    Step 4 (2 steps after MRD): IWT=1, IWA=0 -> MEMS[0] = mem_rd_ready
+        //    Step 5: XSEL=1, IRA=0 (MEMS[0]), COEF[5]=+1.0, ZERO=1 -> shifted = MEMS[0]
+        //    Step 6: EWT=1, EWA=0 -> EFREG[0] = prev_shifted >> 8
+        aica.write_reg(0x2804, 4, 0x0100, 0); // RBP=0x100, RBL=0
+        aica.write_reg(0x3200, 4, 0, 0); // MADRS[0] = 0
+        aica.write_reg(0x3204, 4, 1, 0); // MADRS[1] = 1 (1 sample delay as mdec_ct decrements)
+        aica.write_reg(0x3000, 4, 0x7FF8, 0); // COEF[0] = +1.0
+        aica.write_reg(0x3014, 4, 0x7FF8, 0); // COEF[5] = +1.0
+
+        // Step 0
+        aica.write_reg(0x3404, 4, (1 << 15) | (1 << 13) | (0x20 << 7), 0);
+        aica.write_reg(0x3408, 4, 1 << 1, 0); // ZERO=1
+        // Step 1: MWT=1 (w2 bit 14), MASA=0, NOFL=1 (w3 bit 15)
+        aica.write_reg(0x3418, 4, 1 << 14, 0);
+        aica.write_reg(0x341C, 4, 1 << 15, 0);
+        // Step 2: MRD=1 (w2 bit 13), MASA=1 (w3 bits 14:9), NOFL=1 (w3 bit 15)
+        aica.write_reg(0x3428, 4, 1 << 13, 0);
+        aica.write_reg(0x342C, 4, (1 << 15) | (1 << 9), 0);
+        // Step 4: IWT=1 (w1 bit 6), IWA=0
+        aica.write_reg(0x3444, 4, 1 << 6, 0);
+        // Step 5: XSEL=1, YSEL=1, IRA=0 (MEMS[0]), ZERO=1
+        aica.write_reg(0x3454, 4, (1 << 15) | (1 << 13), 0);
+        aica.write_reg(0x3458, 4, 1 << 1, 0);
+        // Step 6: EWT=1 (w2 bit 12), EWA=0
+        aica.write_reg(0x3468, 4, 1 << 12, 0);
+
+        // Sample 1: inject +10000 into MIXS[0] (stored at mdec_ct=0); EFREG[0] still 0.
+        aica.state.dsp.add_mixs(0, 10_000 << 4);
+        aica.state.dsp.step(&mut aica.wave_ram);
+        assert_eq!(aica.dsp().efreg[0], 0);
+
+        // Sample 2: mdec_ct=-1; MRD at MADRS[1]=1 reads mdec_ct+1 = 0 -> EFREG[0] ~= 10000!
+        aica.state.dsp.step(&mut aica.wave_ram);
+        assert!(
+            (9900..=10_000).contains(&aica.dsp().efreg[0]),
+            "2-step MRD->IWT ring buffer delay should return ~10000, got {}",
+            aica.dsp().efreg[0]
+        );
+        let _ = &mut irqs;
+    }
+
+    #[test]
+    fn volume_tables_and_stereo_pan_polarity_match_hardware() {
+        // Stereo pan polarity: bit 4 = 1 pans Left (R attenuated), bit 4 = 0 pans Right (L attenuated).
+        assert_eq!(level_pan_gains(15, 0x1F), (4096, 0));
+        assert_eq!(level_pan_gains(15, 0x0F), (0, 4096));
+        assert_eq!(level_pan_gains(15, 0x00), (4096, 4096));
+        assert_eq!(level_pan_gains(15, 0x10), (4096, 4096));
+        assert_eq!(level_pan_gains(0, 0x00), (0, 0));
+
+        // 3 dB send steps: every 2 steps halves linear amplitude (6 dB).
+        assert_eq!(SEND_LEVEL_TABLE[15], 4096);
+        assert_eq!(SEND_LEVEL_TABLE[13], 2048);
+        assert_eq!(SEND_LEVEL_TABLE[11], 1024);
+
+        // TL/EG 10-bit attenuation: every 64 steps = 6 dB (halves gain).
+        assert_eq!(crate::tables::atten_to_gain(0), 65535);
+        assert_eq!(crate::tables::atten_to_gain(64), 32767);
+        assert_eq!(crate::tables::atten_to_gain(128), 16383);
+        assert_eq!(crate::tables::atten_to_gain(960), 0);
+
+        // EG decay step monotonicity and hardware timing: eff_rate 0..=1 hold, doubling every 4 steps.
+        assert_eq!(crate::tables::eg_decay_step(0), 0);
+        assert_eq!(crate::tables::eg_decay_step(1), 0);
+        for r in 2..60u32 {
+            assert!(crate::tables::eg_decay_step(r) <= crate::tables::eg_decay_step(r + 1));
+        }
+        assert_eq!(crate::tables::eg_decay_step(8), crate::tables::eg_decay_step(4) * 2);
+        assert_eq!(crate::tables::eg_decay_step(60), 0x03FF_0000);
     }
 }

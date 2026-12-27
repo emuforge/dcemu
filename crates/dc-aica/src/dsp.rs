@@ -98,11 +98,11 @@ impl Dsp {
         self.has_program = false;
     }
 
-    /// Accumulates a channel's DSP send into `MIXS[isel]`.
+    /// Accumulates a channel's DSP send into `MIXS[isel]` with 20-bit signed saturation.
     #[inline]
     pub fn add_mixs(&mut self, isel: usize, sample: i32) {
         let idx = isel & 0xF;
-        self.mixs[idx] = sext20(self.mixs[idx].wrapping_add(sample));
+        self.mixs[idx] = self.mixs[idx].saturating_add(sample).clamp(-0x0008_0000, 0x0007_FFFF);
     }
 
     /// Reads a 16-bit register from the DSP memory window (`0x3000..=0x45FF`, 32-bit aligned).
@@ -233,9 +233,8 @@ impl Dsp {
         let mut frc_reg: i32 = 0;
         let mut adrs_reg: i32 = 0;
 
-        // 1-step pipelined Wave RAM read register (`MEMS` writeback from previous MRD).
-        let mut mem_rd_val: i32 = 0;
-        let mut mem_rd_valid = false;
+        // 2-step pipelined Wave RAM read shift register (`MRD` at step s feeds `IWT` at step s+2).
+        let mut mem_rd_pipe: [i32; 2] = [0; 2];
 
         for step in 0..128usize {
             let w0 = u32::from(self.mpro[step][0]);
@@ -243,7 +242,16 @@ impl Dsp {
             let w2 = u32::from(self.mpro[step][2]);
             let w3 = u32::from(self.mpro[step][3]);
 
+            // Value ready for `IWT` this step (from `MRD` issued 2 steps ago).
+            let mem_rd_ready = mem_rd_pipe[1];
+            mem_rd_pipe[1] = mem_rd_pipe[0];
+            mem_rd_pipe[0] = 0;
+
+            // `TWT`, `EWT`, and `MWT` write the `shifted` value computed on the previous step.
+            let prev_shifted = shifted;
+
             if (w0 | w1 | w2 | w3) == 0 {
+                shifted = 0;
                 continue;
             }
 
@@ -260,7 +268,11 @@ impl Dsp {
             let iwt = (w1 & (1 << 6)) != 0;
             let iwa = ((w1 >> 1) & 0x1F) as usize;
 
-            // Word 2: [12] EWT, [11:8] EWA, [7] ADRL, [6] FRCL, [5:4] SHIFT, [3] YRL, [2] NEGB, [1] ZERO, [0] BSEL
+            // Word 2: [15] TABLE, [14] MWT, [13] MRD, [12] EWT, [11:8] EWA,
+            //         [7] ADRL, [6] FRCL, [5:4] SHIFT, [3] YRL, [2] NEGB, [1] ZERO, [0] BSEL
+            let table = (w2 & (1 << 15)) != 0;
+            let mwt = (w2 & (1 << 14)) != 0;
+            let mrd = (w2 & (1 << 13)) != 0;
             let ewt = (w2 & (1 << 12)) != 0;
             let ewa = ((w2 >> 8) & 0xF) as usize;
             let adrl = (w2 & (1 << 7)) != 0;
@@ -271,14 +283,11 @@ impl Dsp {
             let zero = (w2 & (1 << 1)) != 0;
             let bsel = (w2 & 1) != 0;
 
-            // Word 3: [15] NOFL, [14] TABLE, [13] MWT, [12] MRD, [11:6] MASA, [5] ADREB, [4] NXADR
+            // Word 3: [15] NOFL, [14:9] MASA, [8] ADREB, [7] NXADR
             let nofl = (w3 & (1 << 15)) != 0;
-            let table = (w3 & (1 << 14)) != 0;
-            let mwt = (w3 & (1 << 13)) != 0;
-            let mrd = (w3 & (1 << 12)) != 0;
-            let masa = ((w3 >> 6) & 0x3F) as usize;
-            let adreb = (w3 & (1 << 5)) != 0;
-            let nxadr = (w3 & (1 << 4)) != 0;
+            let masa = ((w3 >> 9) & 0x3F) as usize;
+            let adreb = (w3 & (1 << 8)) != 0;
+            let nxadr = (w3 & (1 << 7)) != 0;
 
             // 1. Read INPUTS (`IRA`): 0x00..=0x1F = MEMS, 0x20..=0x2F = MIXS<<4, 0x30..=0x31 = EXTS<<8
             let inputs: i32 = if ira < 0x20 {
@@ -291,32 +300,22 @@ impl Dsp {
                 0
             };
 
-            // 2. Writeback previous Wave RAM read into `MEMS[IWA]` when `IWT=1`.
-            if iwt && mem_rd_valid {
-                self.mems[iwa] = mem_rd_val;
+            // 2. Writeback Wave RAM read from 2 steps ago into `MEMS[IWA]` when `IWT=1`.
+            if iwt {
+                self.mems[iwa] = mem_rd_ready;
             }
 
-            // 3. Read `TEMP[(TRA + mdec_ct) & 0x7F]`
+            // 3. Read `TEMP[(TRA + mdec_ct) & 0x7F]` before `TWT` updates `TEMP`.
             let temp_read_idx = (tra.wrapping_add(self.mdec_ct as usize)) & 0x7F;
             let temp_val = self.temp[temp_read_idx];
 
-            // 4. Latch `Y_REG` / `ADRS_REG` / `FRC_REG`
-            if yrl {
-                y_reg = inputs;
+            // 4. Write `TEMP` and `EFREG` using the pipelined `prev_shifted` result.
+            if twt {
+                let temp_write_idx = (twa.wrapping_add(self.mdec_ct as usize)) & 0x7F;
+                self.temp[temp_write_idx] = prev_shifted;
             }
-            if adrl {
-                if shift_mode == 3 {
-                    adrs_reg = (shifted >> 12) & 0xFFF;
-                } else {
-                    adrs_reg = (inputs >> 16) & 0xFFF;
-                }
-            }
-            if frcl {
-                if shift_mode == 3 {
-                    frc_reg = shifted & 0x0FFF;
-                } else {
-                    frc_reg = (shifted >> 11) & 0x1FFF;
-                }
+            if ewt {
+                self.efreg[ewa] = (prev_shifted >> 8).clamp(-32_768, 32_767) as i16;
             }
 
             // 5. Select MAC operands X (24-bit), Y (13-bit signed), B (24-bit)
@@ -340,27 +339,36 @@ impl Dsp {
                 b_op = -b_op;
             }
 
-            // 6. Multiply-Accumulate: `acc = ((x * y) >> 12) + b`
+            // 6. Latch `Y_REG` / `ADRS_REG` / `FRC_REG` for subsequent steps.
+            if yrl {
+                y_reg = inputs;
+            }
+            if adrl {
+                if shift_mode == 3 {
+                    adrs_reg = (prev_shifted >> 12) & 0xFFF;
+                } else {
+                    adrs_reg = (inputs >> 16) & 0xFFF;
+                }
+            }
+            if frcl {
+                if shift_mode == 3 {
+                    frc_reg = prev_shifted & 0x0FFF;
+                } else {
+                    frc_reg = (prev_shifted >> 11) & 0x1FFF;
+                }
+            }
+
+            // 7. Multiply-Accumulate: `acc = ((x * y) >> 12) + b`
             let prod = (x_op * y_op) >> 12;
             acc = prod + b_op;
 
-            // 7. Barrel shifter + saturation (`SHIFT`)
-            let acc_24 = acc as i32;
+            // 8. Barrel shifter + 24-bit saturation (`SHIFT`) latched for next step's `TWT`/`EWT`/`MWT`.
             shifted = match shift_mode {
-                0 => acc_24.clamp(-0x0080_0000, 0x007F_FFFF),
-                1 => (acc_24 << 1).clamp(-0x0080_0000, 0x007F_FFFF),
-                2 => sext24(acc_24 << 1),
-                _ => sext24(acc_24),
+                0 => acc.clamp(-0x0080_0000, 0x007F_FFFF) as i32,
+                1 => (acc << 1).clamp(-0x0080_0000, 0x007F_FFFF) as i32,
+                2 => sext24((acc << 1) as i32),
+                _ => sext24(acc as i32),
             };
-
-            // 8. Write `TEMP` and `EFREG`
-            if twt {
-                let temp_write_idx = (twa.wrapping_add(self.mdec_ct as usize)) & 0x7F;
-                self.temp[temp_write_idx] = shifted;
-            }
-            if ewt {
-                self.efreg[ewa] = (shifted >> 8).clamp(-32_768, 32_767) as i16;
-            }
 
             // 9. Wave RAM ring-buffer memory read/write (`MRD` / `MWT`)
             if mrd || mwt {
@@ -384,15 +392,14 @@ impl Dsp {
                         wave_ram[byte_addr],
                         wave_ram[(byte_addr + 1) & ram_mask],
                     ]);
-                    mem_rd_val =
+                    mem_rd_pipe[0] =
                         if nofl { i32::from(raw16 as i16) << 8 } else { dsp_unpack_float16(raw16) };
-                    mem_rd_valid = true;
                 }
                 if mwt {
                     let out16 = if nofl {
-                        ((shifted >> 8).clamp(-32_768, 32_767) as i16) as u16
+                        ((prev_shifted >> 8).clamp(-32_768, 32_767) as i16) as u16
                     } else {
-                        dsp_pack_float16(shifted)
+                        dsp_pack_float16(prev_shifted)
                     };
                     let bytes = out16.to_le_bytes();
                     wave_ram[byte_addr] = bytes[0];

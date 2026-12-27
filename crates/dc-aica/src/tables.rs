@@ -48,6 +48,10 @@ pub const fn atten_to_gain(atten: u32) -> i32 {
 
 /// Computes stereo left/right fixed-point gain multipliers (`0..=4096` each) from
 /// a 4-bit send level (`0..=15`) and a 5-bit pan register (`DIPAN` / `EFPAN`).
+///
+/// On Yamaha AICA, `pan[4] == 1` (`0x10..=0x1F`) attenuates the right channel
+/// (panning left), and `pan[4] == 0` (`0x00..=0x0F`) attenuates the left channel
+/// (panning right). `pan[3:0] == 0` (`0x00` or `0x10`) is dead center.
 #[inline]
 #[must_use]
 pub const fn level_pan_gains(level: u8, pan: u8) -> (i32, i32) {
@@ -57,11 +61,11 @@ pub const fn level_pan_gains(level: u8, pan: u8) -> (i32, i32) {
     }
     let atten = PAN_ATTEN_TABLE[(pan & 0xF) as usize];
     let reduced = (base * atten) >> 12;
-    if (pan & 0x10) == 0 {
-        // Bit 4 = 0: pan left (right attenuated)
+    if (pan & 0x10) != 0 {
+        // Bit 4 = 1: pan left (right attenuated; 0x1F = hard left)
         (base, reduced)
     } else {
-        // Bit 4 = 1: pan right (left attenuated)
+        // Bit 4 = 0: pan right (left attenuated; 0x0F = hard right)
         (reduced, base)
     }
 }
@@ -69,24 +73,23 @@ pub const fn level_pan_gains(level: u8, pan: u8) -> (i32, i32) {
 /// Effective envelope rate (`0..=63`) to per-sample step in 10.16 fixed-point attenuation
 /// (`0x03FF_0000` = full 10-bit span).
 ///
-/// Effective rate 0 = frozen (0 step). Higher rates double approximately every 4 steps,
-/// reaching instant full-span completion at rates >= 60.
+/// Effective rates `0..=1` hold (0 step). Higher rates double every 4 steps, matching
+/// Yamaha SCSP/AICA hardware decay times at 44.1 kHz (`eff_rate=4` ~59s, `eff_rate=16` ~7.3s,
+/// `eff_rate=32` ~457ms, `eff_rate=48` ~29ms, `eff_rate>=60` instant).
 #[inline]
 #[must_use]
 pub const fn eg_decay_step(eff_rate: u32) -> u32 {
-    if eff_rate == 0 {
+    if eff_rate < 2 {
         return 0;
     }
     if eff_rate >= 60 {
         return 0x03FF_0000;
     }
     // Base mantissas for eff_rate % 4 = [0, 1, 2, 3], doubling every 4 steps.
-    const MANT: [u32; 4] = [8, 9, 10, 11];
+    const MANT: [u32; 4] = [13, 15, 18, 22];
     let shift = eff_rate >> 2;
     let base = MANT[(eff_rate & 3) as usize];
-    // In 10.16 fixed-point attenuation (full 1024-step span = 0x03FF_0000):
-    // eff_rate=4 -> ~24s, eff_rate=20 -> ~1.5s, eff_rate=40 -> ~46ms, eff_rate>=60 -> instant.
-    let step = base << (shift + 2);
+    let step = base << shift;
     if step > 0x03FF_0000 { 0x03FF_0000 } else { step }
 }
 
@@ -94,14 +97,14 @@ pub const fn eg_decay_step(eff_rate: u32) -> u32 {
 #[inline]
 #[must_use]
 pub const fn eg_attack_step(eff_rate: u32) -> u32 {
-    if eff_rate == 0 {
+    if eff_rate < 2 {
         return 0;
     }
     if eff_rate >= 60 {
         return 0x03FF_0000;
     }
-    // Attack curves on Yamaha SCSP/AICA are roughly 4x steeper than decay for the same rate index.
-    let step = eg_decay_step(eff_rate).saturating_mul(4);
+    // Attack curves on Yamaha SCSP/AICA complete roughly 7x faster than decay for the same rate index.
+    let step = eg_decay_step(eff_rate).saturating_mul(7);
     if step > 0x03FF_0000 { 0x03FF_0000 } else { step }
 }
 

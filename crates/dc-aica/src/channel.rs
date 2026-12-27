@@ -100,10 +100,10 @@ pub struct Channel {
     pub alfows: u8,
     /// Amplitude LFO Depth (`+0x1C[2:0]`).
     pub alfos: u8,
-    /// DSP Input Select (`+0x20[7:4]`, 0..=15).
-    pub isel: u8,
-    /// DSP Send Level (`+0x20[3:0]`, 0..=15).
+    /// DSP Send Level (`+0x20[7:4]`, 0..=15).
     pub imxl: u8,
+    /// DSP Input Select (`+0x20[3:0]`, 0..=15).
+    pub isel: u8,
     /// Direct Send Level (`+0x24[11:8]`, 0..=15).
     pub disdl: u8,
     /// Direct Pan (`+0x24[4:0]`).
@@ -126,6 +126,11 @@ pub struct Channel {
     pub fd2r: u8,
 
     // --- Runtime synthesis state ---
+    /// Latched key-on state from the last `KYONEX` commit (real AICA hardware
+    /// triggers key-on only on a `0 -> 1` edge of `KYONB` at `KYONEX`, so
+    /// finished one-shot slots with `KYONB=1` never ghost-retrigger on unrelated
+    /// `KYONEX` writes).
+    pub keyed_on: bool,
     /// True while the channel is actively generating audio.
     pub active: bool,
     /// Sticky loop flag cleared when read through `MSLC` monitor (`0x2810` bit 15).
@@ -213,6 +218,7 @@ impl Channel {
             far: 0,
             frr: 0,
             fd2r: 0,
+            keyed_on: false,
             active: false,
             looped: false,
             sample_pos: 0,
@@ -270,7 +276,7 @@ impl Channel {
                     | (u16::from(self.alfows & 3) << 3)
                     | u16::from(self.alfos & 7)
             }
-            0x20 => (u16::from(self.isel & 0xF) << 4) | u16::from(self.imxl & 0xF),
+            0x20 => (u16::from(self.imxl & 0xF) << 4) | u16::from(self.isel & 0xF),
             0x24 => (u16::from(self.disdl & 0xF) << 8) | u16::from(self.dipan & 0x1F),
             0x28 => {
                 (u16::from(self.tl) << 8) | (u16::from(self.lpoff) << 5) | u16::from(self.q & 0x1F)
@@ -341,8 +347,8 @@ impl Channel {
                 false
             }
             0x20 => {
-                self.isel = ((val >> 4) & 0xF) as u8;
-                self.imxl = (val & 0xF) as u8;
+                self.imxl = ((val >> 4) & 0xF) as u8;
+                self.isel = (val & 0xF) as u8;
                 false
             }
             0x24 => {
@@ -390,15 +396,17 @@ impl Channel {
         }
     }
 
-    /// Commits `KYONB` on a global `KYONEX` event.
+    /// Commits `KYONB` on a global `KYONEX` event (edge-triggered on `keyed_on`).
     pub fn commit_key(&mut self, wave_ram: &[u8]) {
-        if self.kyonb {
-            if !self.active || self.eg_state == EgState::Release {
-                self.key_on(wave_ram);
+        if self.kyonb && !self.keyed_on {
+            self.keyed_on = true;
+            self.key_on(wave_ram);
+        } else if !self.kyonb && self.keyed_on {
+            self.keyed_on = false;
+            if self.active && self.eg_state != EgState::Release {
+                self.eg_state = EgState::Release;
+                self.fe_state = EgState::Release;
             }
-        } else if self.active && self.eg_state != EgState::Release {
-            self.eg_state = EgState::Release;
-            self.fe_state = EgState::Release;
         }
     }
 
@@ -707,17 +715,29 @@ impl Channel {
         }
 
         let flv = (self.fe_level >> 12).min(0x1FFF) as i32;
-        if flv >= 0x1FF0 && self.q == 0 {
+        // On Yamaha AICA, FLV >= 0x1FF0 is fully open (~Nyquist) and Q <= 4 is
+        // flat/damped (<= 0 dB resonance); bypass cleanly so dry/BGM channels
+        // configured with LPOFF=0, FLV=0x1FF8, Q=4 are never muffled.
+        if flv >= 0x1FF0 && self.q <= 4 {
+            self.lp_low = sample;
+            self.lp_band = 0;
             return sample;
         }
 
-        // State-variable 2-pole low-pass filter in Q12 fixed point:
-        // f in (0 .. 0.9), damping q_damp in (0.15 .. 1.0)
-        let f = ((flv * 3600) >> 13).clamp(16, 3600);
-        let damp = (4096 - i32::from(self.q) * 112).max(512);
-        let high = sample - self.lp_low - ((damp * self.lp_band) >> 12);
-        self.lp_band = (self.lp_band + ((f * high) >> 12)).clamp(-65_536, 65_535);
-        self.lp_low = (self.lp_low + ((f * self.lp_band) >> 12)).clamp(-32_768, 32_767);
+        // 2x-oversampled state-variable 2-pole low-pass filter in Q12 fixed point:
+        // Exponential-like FLV cutoff mapping (0x0000 -> ~35 Hz, 0x1FF8 -> ~18 kHz)
+        // with Q=0..=4 damped/flat and Q=5..=31 smooth resonance without blowup.
+        let oct = (flv >> 10).clamp(0, 7) as u32;
+        let frac = flv & 0x3FF;
+        let f_exp = ((1024 + frac) << oct) >> 7; // ~8..2048 in Q12 (at 2x Fs = 88.2 kHz)
+        let f = f_exp.clamp(8, 2200);
+        let q_excess = i32::from(self.q.saturating_sub(4));
+        let damp = (5792 - q_excess * 185).clamp(768, 5792); // sqrt(2) Q12 down to ~0.187
+        for _ in 0..2 {
+            let high = sample - self.lp_low - ((damp * self.lp_band) >> 12);
+            self.lp_band = (self.lp_band + ((f * high) >> 12)).clamp(-65_536, 65_535);
+            self.lp_low = (self.lp_low + ((f * self.lp_band) >> 12)).clamp(-32_768, 32_767);
+        }
         self.lp_low
     }
 

@@ -204,9 +204,12 @@ impl AicaState {
                 }
             }
         }
-        // Even if SCILV is 0, an enabled SCIPD source latches FIQ when best_level > 0,
-        // or if any enabled bit is pending (driver may read SCIPD directly).
-        self.intreq_latched = if best_level > 0 { best_level } else { 1 };
+        if best_level == 0 {
+            self.arm_fiq_pending = false;
+            self.intreq_latched = 0;
+            return;
+        }
+        self.intreq_latched = best_level;
         self.arm_fiq_pending = true;
     }
 
@@ -1229,5 +1232,21 @@ mod tests {
                 "float16 round-trip error too large: {val} -> {unpacked}"
             );
         }
+    }
+
+    #[test]
+    fn arm7_fiq_level_zero_does_not_assert() {
+        let mut aica = Aica::new();
+        // Enable Sample Interval (bit 10) and CPU_INT (bit 5), raise CPU_INT,
+        // but keep SCILV0..2 == 0 so encoded level is 0 (masked).
+        aica.write_reg(0x289C, 4, u32::from(irq_bits::SAMPLE | irq_bits::CPU_INT), 0);
+        aica.write_reg(0x28A0, 4, u32::from(irq_bits::CPU_INT), 0);
+        assert_eq!(aica.read_reg(0x2D00, 4, 0), 0);
+        assert!(!aica.state.arm_fiq_pending);
+
+        // Assign non-zero level (level 2) to bit 5 via SCILV1 -> FIQ now asserts at level 2.
+        aica.write_reg(0x28AC, 4, 1 << 5, 0);
+        assert_eq!(aica.read_reg(0x2D00, 4, 0), 2);
+        assert!(aica.state.arm_fiq_pending);
     }
 }

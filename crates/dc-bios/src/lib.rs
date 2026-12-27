@@ -228,10 +228,12 @@ mod tests {
         dir[33..33 + iso_name.len()].copy_from_slice(iso_name.as_bytes());
         sectors.insert(root_lba + 150, dir);
 
-        // Boot file data at FAD 45180
-        let mut file_sec = [0u8; 2048];
-        file_sec[..bin.len()].copy_from_slice(bin);
-        sectors.insert(45_030 + 150, file_sec);
+        // Boot file data starting at FAD 45180 (spans multiple sectors if > 2048 bytes)
+        for (i, chunk) in bin.chunks(2048).enumerate() {
+            let mut file_sec = [0u8; 2048];
+            file_sec[..chunk.len()].copy_from_slice(chunk);
+            sectors.insert(45_030 + 150 + i as u32, file_sec);
+        }
 
         SyntheticDisc {
             kind: DiscKind::GdRom,
@@ -259,10 +261,12 @@ mod tests {
         assert_eq!(&ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()], &payload);
         assert_eq!(booted.identity.as_ref().expect("id").boot_filename, "0.BIN");
 
-        // Test Windows CE ("0WINCEOS.BIN" + peripherals bit 0)
+        // Test Windows CE ("0WINCEOS.BIN" + peripherals bit 0) boots via IP.BIN Bootstrap 1.
         let mut ce_disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &payload);
         let ce = boot_disc(&mut ce_disc, &mut ram).expect("boot WinCE");
         assert!(ce.is_wince);
+        assert_eq!(ce.pc, boot::IP_BIN_BOOTSTRAP1_PC);
+        assert_eq!(ce.sp, BOOT_INITIAL_SP);
     }
 
     #[test]
@@ -281,6 +285,7 @@ mod tests {
         // Verify Partition 0 factory bytes and Partition 2 block 0x0005 inverted CRC-16
         assert_eq!(&flash[0x1A000..0x1A005], b"00110");
         assert_eq!(&flash[0x1C000..0x1C010], KATANA_FLASH_MAGIC);
+        assert_eq!(flash[0x1FFC0], 0x7F); // MSB-first logical block 1 allocated
         let blk1 = &flash[0x1C040..0x1C080];
         let stored_crc = u16::from_le_bytes([blk1[62], blk1[63]]);
         assert_eq!(stored_crc, flash_crc16(&blk1[0..62]));
@@ -476,5 +481,96 @@ mod tests {
         dc_bus::state::load_bytes(&mut restored, saved).expect("load bios state");
         assert_eq!(restored.gdc.last_cmd_id, 1);
         assert_eq!(restored.gdc.last_bytes_transferred, 408);
+    }
+
+    #[test]
+    fn wince_header_strip_vbr_sp_trampolines_and_gdc_retirement() {
+        // Build a WinCE 0WINCEOS.BIN with the standard 2048-byte loader header.
+        let mut wince = vec![0u8; 0x800 + 0x100];
+        wince[0x00..0x04].copy_from_slice(&0x0000_1AD6u32.to_le_bytes());
+        wince[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // section count
+        wince[0x14..0x18].copy_from_slice(&0x0C01_0000u32.to_le_bytes()); // load phys addr
+        wince[0x18..0x1C].copy_from_slice(&0x0000_0800u32.to_le_bytes()); // payload offset
+        wince[0x1C..0x20].copy_from_slice(&0x0000_0100u32.to_le_bytes()); // payload len
+        wince[0x20..0x24].copy_from_slice(&0x0C01_0000u32.to_le_bytes()); // entry phys addr
+        wince[0x800..0x808].copy_from_slice(&[0x09, 0x00, 0x09, 0x00, 0x01, 0xD0, 0x09, 0x00]);
+        wince[0x840..0x844].copy_from_slice(b"ECEC");
+
+        let mut disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &wince);
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let booted = boot_disc(&mut disc, &mut ram).expect("boot WinCE headered");
+        assert!(booted.is_wince);
+        assert_eq!(booted.pc, boot::IP_BIN_BOOTSTRAP1_PC);
+        assert_eq!(booted.sp, BOOT_INITIAL_SP);
+        assert_eq!(booted.vbr, boot::BOOT_INITIAL_VBR);
+        assert_eq!(booted.sp, 0x8C00_F400);
+        assert_eq!(booted.vbr, 0x8C00_F400);
+        assert_eq!(booted.binary_len, 0x100);
+        assert_eq!(&ram[BOOT_BIN_RAM_OFFSET + 0x40..BOOT_BIN_RAM_OFFSET + 0x44], b"ECEC");
+
+        // Verify HLE RAM vectors: RTE;NOP trampolines, boot-mode word, and 0x8C00_10F0 GDC stub.
+        let mut bios = Bios::new();
+        let mut flash = vec![0u8; FLASH_SIZE];
+        bios.init_flash(
+            &mut flash,
+            Region::Usa,
+            Broadcast::Ntsc,
+            CableType::Vga,
+            Language::English,
+        );
+        install_hle_ram_vectors(&mut ram, &flash);
+        assert_eq!(stubs::GDROM_MISC, 0x8C00_10F0);
+        assert_eq!(&ram[0x0000..0x0004], &[0x2B, 0x00, 0x09, 0x00]);
+        assert_eq!(&ram[0x0010..0x0014], &[0x2B, 0x00, 0x09, 0x00]);
+        assert_eq!(u32::from_le_bytes([ram[0x48], ram[0x49], ram[0x4A], ram[0x4B]]), 6);
+
+        // Verify GDC GET_VERS and GET_CMD_STAT retiring completed commands from 2 -> 0.
+        let p_off = 0x24000usize;
+        ram[p_off..p_off + 4].copy_from_slice(&0x8C02_5000u32.to_le_bytes());
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::GET_VERS;
+        r[5] = 0x8C02_4000;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0040,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        let cmd_id = r[0];
+        assert!(ram[0x25000..0x25020].starts_with(b"GDC Version "));
+
+        // First CHECK_CMD returns 2 (completed); second poll returns 0 (retired/idle).
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x8C02_6000;
+        r[7] = 1;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0044,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        assert_eq!(r[0], 2);
+
+        r = [0u32; 16];
+        r[4] = cmd_id;
+        r[5] = 0x8C02_6000;
+        r[7] = 1;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0048,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        assert_eq!(r[0], 0);
     }
 }

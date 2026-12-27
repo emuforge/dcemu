@@ -75,8 +75,10 @@ pub fn init_clean_flash(
 
     let p0 = 0x1A000usize;
     flash[p0..p0 + 5].copy_from_slice(&[b'0', b'0', region_ascii, lang_ascii, broadcast_ascii]);
-    // Clean deterministic 8-byte console ID at P0 + 0x56 (used by SYSINFO_INIT).
+    // Clean deterministic 8-byte console ID at P0 + 0x56 (used by SYSINFO_INIT)
+    // and zeroed 2-byte suffix at P0 + 0x5E.
     flash[p0 + 0x56..p0 + 0x5E].copy_from_slice(&[0x00, 0x00, 0x44, 0x43, 0x45, 0x4D, 0x55, 0x01]);
+    flash[p0 + 0x5E..p0 + 0x60].copy_from_slice(&[0x00, 0x00]);
     // Secondary factory copy at P0 + 0xA0.
     flash[p0 + 0xA0..p0 + 0xA5].copy_from_slice(&[
         b'0',
@@ -114,8 +116,8 @@ pub fn init_clean_flash(
     blk[62..64].copy_from_slice(&crc.to_le_bytes());
     flash[p2_blk1..p2_blk1 + 64].copy_from_slice(&blk);
 
-    // Mark logical block 1 (bitmap index 0) as allocated (bit 0 = 0) in P2's allocation
-    // bitmap at the last 64-byte block of P2 (0x1FFC0).
+    // Mark logical block 1 (bitmap index 0) as allocated (MSB bit 7 = 0, i.e., 0x7F)
+    // in P2's allocation bitmap at the last 64-byte block of P2 (0x1FFC0).
     let p2_bitmap = 0x1C000 + 0x4000 - 64;
-    flash[p2_bitmap] = 0xFE;
+    flash[p2_bitmap] = 0x7F;
 }

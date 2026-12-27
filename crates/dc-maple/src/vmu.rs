@@ -133,11 +133,14 @@ impl Vmu {
     #[must_use]
     pub const fn device_info() -> DeviceInfo {
         // Functions: Clock (0x08) | LCD (0x04) | Memcard (0x02) = 0x0E BE.
-        // `function_data` is ordered MSB-to-LSB of BE function bits:
-        // [0] Clock, [1] LCD (48x32), [2] Memcard (256 blocks, 512B, 4 write phases).
+        // `function_data` is ordered MSB-to-LSB of BE function bits, each stored as
+        // a big-endian 32-bit word on the Maple wire (`.to_be()` converts BE value to LE u32):
+        // [0] Clock:   0x7E7E_0000 BE
+        // [1] LCD:     0x0005_1000 BE (PT=0, BB=5 -> 192B = 48x32/8, WA=1, RA=0)
+        // [2] Memcard: 0x000F_4100 BE (PT=0, BB=15 -> 512B/block, WA=4, RA=1)
         DeviceInfo {
             functions: func::MEMCARD | func::LCD | func::CLOCK,
-            function_data: [0x0000_7E7Eu32.to_be(), 0x0005_0000u32.to_be(), 0x0041_0F00u32.to_be()],
+            function_data: [0x7E7E_0000u32.to_be(), 0x0005_1000u32.to_be(), 0x000F_4100u32.to_be()],
             area_code: 0xFF,
             connector_direction: 0,
             product_name: "Visual Memory",

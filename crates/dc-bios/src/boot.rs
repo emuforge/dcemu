@@ -17,8 +17,17 @@ pub const IP_BIN_SIZE: usize = 16 * 2048;
 pub const BOOT_BIN_RAM_OFFSET: usize = 0x0001_0000;
 /// Default SH-4 entry point (`0x8C01_0000`).
 pub const BOOT_BIN_ENTRY_PC: u32 = 0x8C01_0000;
-/// Default initial SH-4 stack pointer (`0x8D00_0000` top of 16 MiB RAM, or `0x8CFF_FF00`).
-pub const BOOT_INITIAL_SP: u32 = 0x8CFF_FF00;
+/// Default initial SH-4 stack pointer (`0x8C00_F400`, matching Dreamcast IP.BIN
+/// bootstrap so games using `0x8CFF_C000..0x8D00_0000` for FlashROM buffers do
+/// not collide with the boot stack).
+pub const BOOT_INITIAL_SP: u32 = 0x8C00_F400;
+/// Default initial SH-4 `VBR` (`0x8C00_F400`, matching Dreamcast IP.BIN
+/// Bootstrap 2 so Katana/Shinobi `syIntrInit` places vectors in
+/// `0x8C00_F400..0x8C00_FBFF` instead of overwriting `0x8C00_0000..0x8C00_06FF`).
+pub const BOOT_INITIAL_VBR: u32 = 0x8C00_F400;
+/// `IP.BIN` Bootstrap 1 entry point (`0x8C00_B800`, used to boot Windows CE
+/// `0WINCEOS.BIN` images cleanly).
+pub const IP_BIN_BOOTSTRAP1_PC: u32 = 0x8C00_B800;
 /// Default initial SH-4 status register (`MD=1, IMASK=15, BL=0, RB=0`).
 pub const BOOT_INITIAL_SR: u32 = 0x4000_00F0;
 /// Default initial SH-4 `FPSCR` (`DN=1, RM=01`).
@@ -291,19 +300,44 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
     let descrambled = !is_gdrom_hd;
     let bin = if descrambled { descramble_1st_read(&raw_bin) } else { raw_bin };
 
-    if BOOT_BIN_RAM_OFFSET + bin.len() > ram.len() {
+    let is_wince = ip.is_wince();
+    // Windows CE GD-ROM images (`0WINCEOS.BIN`) prepend a 2048-byte loader
+    // header: +0x10 section count, +0x14 physical load address (0x0C01_0000),
+    // +0x18 payload offset (0x800), +0x1C payload length, +0x20 entry address.
+    // Strip the header so the SH-4 entry stub and `ECEC` ROMHDR land at
+    // `0x8C01_0000`, where `IP.BIN` Bootstrap 2 (`0x8C00_E000`) jumps.
+    let payload: &[u8] = if is_wince && bin.len() > 0x800 {
+        let sec_count = u32::from_le_bytes([bin[0x10], bin[0x11], bin[0x12], bin[0x13]]);
+        let load_addr = u32::from_le_bytes([bin[0x14], bin[0x15], bin[0x16], bin[0x17]]);
+        let src_off = u32::from_le_bytes([bin[0x18], bin[0x19], bin[0x1A], bin[0x1B]]) as usize;
+        let seg_len = u32::from_le_bytes([bin[0x1C], bin[0x1D], bin[0x1E], bin[0x1F]]) as usize;
+        if sec_count >= 1
+            && (load_addr & 0x1FFF_FFFF) == BOOT_BIN_RAM_OFFSET as u32 + 0x0C00_0000
+            && src_off == 0x800
+            && seg_len > 0
+            && src_off.saturating_add(seg_len) <= bin.len()
+        {
+            &bin[src_off..src_off + seg_len]
+        } else {
+            &bin
+        }
+    } else {
+        &bin
+    };
+
+    if BOOT_BIN_RAM_OFFSET + payload.len() > ram.len() {
         return Err("boot binary exceeds 16 MiB Dreamcast Main RAM".into());
     }
-    ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + bin.len()].copy_from_slice(&bin);
+    ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()].copy_from_slice(payload);
 
     Ok(BootResult {
-        pc: BOOT_BIN_ENTRY_PC,
+        pc: if is_wince { IP_BIN_BOOTSTRAP1_PC } else { BOOT_BIN_ENTRY_PC },
         sp: BOOT_INITIAL_SP,
         sr: BOOT_INITIAL_SR,
         fpscr: BOOT_INITIAL_FPSCR,
-        vbr: 0x8C00_0000,
-        binary_len: bin.len(),
-        is_wince: ip.is_wince(),
+        vbr: BOOT_INITIAL_VBR,
+        binary_len: payload.len(),
+        is_wince,
         descrambled,
         identity: Some(ip.to_identity()),
     })

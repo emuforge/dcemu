@@ -38,8 +38,10 @@ pub mod stubs {
     pub const FONT: u32 = 0x8C00_1010;
     /// Stub for `FLASHROM` (`0x8C00_00B8`).
     pub const FLASHROM: u32 = 0x8C00_1020;
-    /// Stub for `GDROM` / `MISC` (`0x8C00_00BC`).
-    pub const GDROM_MISC: u32 = 0x8C00_1030;
+    /// Stub for `GDROM` / `MISC` (`0x8C00_00BC`). Placed at `0x8C00_10F0`,
+    /// matching the standard Dreamcast Boot ROM RAM entry point that Shinobi
+    /// `gdFs` v1.11+ (e.g. Quake III) also invokes directly.
+    pub const GDROM_MISC: u32 = 0x8C00_10F0;
     /// Stub for `GDROM_WAIT` / `MENU` (`0x8C00_00C0`).
     pub const MISC: u32 = 0x8C00_1040;
     /// Stub for `SYSTEM_RESET` / `MENU` (`0x8C00_00E0`).
@@ -82,6 +84,8 @@ pub mod gdc_cmd {
     pub const PIOREAD_STREAM: u32 = 37;
     /// Streaming DMA read.
     pub const DMAREAD_STREAM: u32 = 38;
+    /// Query GD-ROM BIOS / GDC firmware version string (`0x28`).
+    pub const GET_VERS: u32 = 40;
 }
 
 /// GD-ROM BIOS HLE command server state (`0x8C00_00BC`, `r6 == 0`).
@@ -160,6 +164,13 @@ pub fn install_hle_ram_vectors(ram: &mut [u8], flash: &[u8]) {
     if ram.len() < 0x2000 {
         return;
     }
+    // Install standard Dreamcast BIOS `RTE; NOP` (0x002B, 0x0009) trampolines
+    // at 0x8C00_0000 (VBR+0x000) and 0x8C00_0010 (P2 0xAC00_0010 return stub)
+    // used by Katana/Shinobi interrupt epilogues (e.g. Quake III / Ginsu).
+    for stub_off in [0x0000usize, 0x0010usize] {
+        ram[stub_off..stub_off + 2].copy_from_slice(&0x002Bu16.to_le_bytes());
+        ram[stub_off + 2..stub_off + 4].copy_from_slice(&0x0009u16.to_le_bytes());
+    }
     let pairs = [
         (vectors::SYSINFO, stubs::SYSINFO),
         (vectors::FONT, stubs::FONT),
@@ -182,6 +193,9 @@ pub fn install_hle_ram_vectors(ram: &mut [u8], flash: &[u8]) {
 
 fn copy_sysinfo_to_ram(ram: &mut [u8], flash: &[u8]) {
     if ram.len() >= 0x80 && flash.len() >= 0x1A060 {
+        // 0x8C00_0048: Boot ROM boot-type status word (6 = GD-ROM boot, checked
+        // by IP.BIN Bootstrap 1 at 0x8C00_D888).
+        ram[0x48..0x4C].copy_from_slice(&6u32.to_le_bytes());
         // 0x8C00_0068: 8-byte console ID, 0x8C00_0070: 5-byte region/lang/broadcast string.
         ram[0x68..0x70].copy_from_slice(&flash[0x1A056..0x1A05E]);
         ram[0x70..0x75].copy_from_slice(&flash[0x1A000..0x1A005]);
@@ -403,7 +417,11 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             bios.gdc.last_bytes_transferred = 0;
 
             match cmd {
-                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ => {
+                gdc_cmd::PIOREAD
+                | gdc_cmd::DMAREAD
+                | gdc_cmd::READ
+                | gdc_cmd::PIOREAD_STREAM
+                | gdc_cmd::DMAREAD_STREAM => {
                     let fad = p0;
                     let count = p1;
                     let dst_va = p2;
@@ -469,7 +487,93 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     bios.gdc.current_fad = p0;
                     bios.gdc.last_cmd_status = 2;
                 }
-                gdc_cmd::INIT | gdc_cmd::REQSTAT | gdc_cmd::GETSES | gdc_cmd::GETSCD => {
+                gdc_cmd::GET_VERS => {
+                    const GDC_VER: &[u8] = b"GDC Version 1.10 1999-03-31\0\0\0\0\0";
+                    if let Some(dst) = ram_off(p0)
+                        && dst + GDC_VER.len() <= ctx.ram.len()
+                    {
+                        ctx.ram[dst..dst + GDC_VER.len()].copy_from_slice(GDC_VER);
+                        bios.gdc.last_bytes_transferred = GDC_VER.len() as u32;
+                    }
+                    bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::REQSTAT => {
+                    // Output 4 u32 words to p0: [drive_state, disc_type, fad, track/flags]
+                    if p0 != 0 {
+                        let disc_type = match ctx.disc.as_deref().map(|d| d.kind()) {
+                            Some(DiscKind::GdRom) => 0x80u32,
+                            Some(DiscKind::CdRom) => 0x10u32,
+                            _ => 0x00u32,
+                        };
+                        ram_write_u32(ctx.ram, p0, bios.gdc.drive_state);
+                        ram_write_u32(ctx.ram, p0.wrapping_add(4), disc_type);
+                        ram_write_u32(ctx.ram, p0.wrapping_add(8), bios.gdc.current_fad);
+                        ram_write_u32(ctx.ram, p0.wrapping_add(12), 0);
+                        bios.gdc.last_bytes_transferred = 16;
+                    }
+                    bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::GETSES => {
+                    // params: [session, out_buf] -> write 6 bytes: [status, 0, track/sessions, fad_hi, fad_mid, fad_lo]
+                    let session = p0;
+                    if let (Some(disc), Some(dst)) = (ctx.disc.as_deref(), ram_off(p1))
+                        && dst + 8 <= ctx.ram.len()
+                    {
+                        let tracks = disc.tracks();
+                        let (track_or_cnt, fad) = if session == 0 {
+                            let sessions = if disc.kind() == DiscKind::GdRom { 2u8 } else { 1u8 };
+                            let lead_out = tracks.last().map_or(549_300, |t| t.end_fad);
+                            (sessions, lead_out)
+                        } else if session == 2 && disc.kind() == DiscKind::GdRom {
+                            let hd = tracks.iter().find(|t| t.high_density);
+                            (hd.map_or(3, |t| t.number), hd.map_or(45_150, |t| t.start_fad))
+                        } else {
+                            let first = tracks.first();
+                            (first.map_or(1, |t| t.number), first.map_or(150, |t| t.start_fad))
+                        };
+                        let buf = [
+                            bios.gdc.drive_state as u8,
+                            0,
+                            track_or_cnt,
+                            ((fad >> 16) & 0xFF) as u8,
+                            ((fad >> 8) & 0xFF) as u8,
+                            (fad & 0xFF) as u8,
+                            0,
+                            0,
+                        ];
+                        ctx.ram[dst..dst + 8].copy_from_slice(&buf);
+                        bios.gdc.last_bytes_transferred = 6;
+                    }
+                    bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::GETSCD => {
+                    // params: [format, size, out_buf]
+                    let sz = (p1 as usize).min(100);
+                    if let Some(dst) = ram_off(p2)
+                        && dst + sz <= ctx.ram.len()
+                    {
+                        ctx.ram[dst..dst + sz].fill(0);
+                        if sz >= 14 {
+                            let audio_st = match bios.gdc.drive_state {
+                                3 => 0x11, // playing
+                                1 => 0x12, // paused
+                                _ => 0x15, // no audio status / idle
+                            };
+                            ctx.ram[dst + 1] = audio_st;
+                            ctx.ram[dst + 3] = 14; // length
+                            ctx.ram[dst + 4] = 0x41; // ctrl=data, adr=1
+                            ctx.ram[dst + 5] = 0x03; // track
+                            ctx.ram[dst + 6] = 0x01; // index
+                            let fad = bios.gdc.current_fad;
+                            ctx.ram[dst + 8] = ((fad >> 16) & 0xFF) as u8;
+                            ctx.ram[dst + 9] = ((fad >> 8) & 0xFF) as u8;
+                            ctx.ram[dst + 10] = (fad & 0xFF) as u8;
+                        }
+                        bios.gdc.last_bytes_transferred = sz as u32;
+                    }
+                    bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::INIT => {
                     bios.gdc.last_cmd_status = 2;
                 }
                 _ => {
@@ -480,7 +584,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         }
         1 => {
             // GDCCMD_GET_CMD_STAT(cmd_id=r4, status_buf=r5) -> 0 idle, 1 busy, 2 done, -1 err
-            if ctx.r[4] == bios.gdc.last_cmd_id {
+            if ctx.r[4] == bios.gdc.last_cmd_id && bios.gdc.last_cmd_status != 0 {
                 let st = ctx.r[5];
                 if st != 0 {
                     ram_write_u32(ctx.ram, st, 0);
@@ -488,7 +592,13 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     ram_write_u32(ctx.ram, st.wrapping_add(8), bios.gdc.last_bytes_transferred);
                     ram_write_u32(ctx.ram, st.wrapping_add(12), 0);
                 }
-                bios.gdc.last_cmd_status as u32
+                let res = bios.gdc.last_cmd_status as u32;
+                // Retire completed/errored command slots once reported so callers
+                // polling `while (check_cmd(id) > 0)` (e.g. Quake III) see 0 next.
+                if bios.gdc.last_cmd_status == 2 || bios.gdc.last_cmd_status < 0 {
+                    bios.gdc.last_cmd_status = 0;
+                }
+                res
             } else {
                 0
             }

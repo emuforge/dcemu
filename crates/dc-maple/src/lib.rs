@@ -377,6 +377,16 @@ mod tests {
         assert_eq!(hdr0 >> 24, 28);
         assert_eq!(read_u32(&ram, 0x404), func::CONTROLLER);
 
+        // Verify VMU sub-slot 1 DEVINFO wire bytes (BE function_data for Clock, LCD, Memcard).
+        let vmu_info = vmu::Vmu::device_info();
+        let mut vmu_words = Vec::new();
+        vmu_info.write_words(&mut vmu_words);
+        assert_eq!(vmu_words.len(), 28);
+        assert_eq!(vmu_words[0].to_le_bytes(), [0x00, 0x00, 0x00, 0x0E]); // Clock|LCD|Memcard BE
+        assert_eq!(vmu_words[1].to_le_bytes(), [0x7E, 0x7E, 0x00, 0x00]); // Clock BE
+        assert_eq!(vmu_words[2].to_le_bytes(), [0x00, 0x05, 0x10, 0x00]); // LCD 192B BE
+        assert_eq!(vmu_words[3].to_le_bytes(), [0x00, 0x0F, 0x41, 0x00]); // Memcard 512B/4W/1R BE
+
         // Verify GETCOND response: active-low A + START cleared
         let hdr1 = read_u32(&ram, 0x600);
         assert_eq!(hdr1 & 0xFF, u32::from(cmd::DATA_TRANSFER));

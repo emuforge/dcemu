@@ -1,0 +1,25 @@
+[package]
+name = "dc-core"
+description = "Sega Dreamcast full machine core: SH-4, HOLLY, PowerVR2, AICA, Maple Bus, GD-ROM, built-in HLE BIOS, savestates, and extra plug points."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-aica.workspace = true
+dc-bios.workspace = true
+dc-bus.workspace = true
+dc-gdrom.workspace = true
+dc-holly.workspace = true
+dc-maple.workspace = true
+dc-pvr.workspace = true
+forge-sh4.workspace = true
+forge-state.workspace = true
+sha1.workspace = true

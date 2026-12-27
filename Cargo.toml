@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "extras/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/dcemu"
+homepage = "https://emuforge.org/emulators/dcemu/"
+# Released as binaries from GitHub, not as crates.
+publish = false
+
+[workspace.dependencies]
+# Isolated local copy of emuforge/forge so repos/forge stays untouched during bring-up.
+forge-app = { path = "../dcemu-forge/crates/forge-app" }
+forge-arm7tdmi = { path = "../dcemu-forge/crates/forge-arm7tdmi" }
+forge-c = { path = "../dcemu-forge/crates/forge-c" }
+forge-disc = { path = "../dcemu-forge/crates/forge-disc" }
+forge-firmware = { path = "../dcemu-forge/crates/forge-firmware" }
+forge-lab = { path = "../dcemu-forge" }
+forge-libretro = { path = "../dcemu-forge/crates/forge-libretro" }
+forge-sh4 = { path = "../dcemu-forge/crates/forge-sh4" }
+forge-state = { path = "../dcemu-forge/crates/forge-state" }
+forge-sweep = { path = "../dcemu-forge/crates/forge-sweep" }
+
+ash = "0.38.0"
+log = "0.4.29"
+serde_json = "1"
+sha1 = "0.10"
+
+dc-bus = { path = "crates/dc-bus" }
+dc-holly = { path = "crates/dc-holly" }
+dc-pvr = { path = "crates/dc-pvr" }
+dc-pvr-vk = { path = "crates/dc-pvr-vk" }
+dc-aica = { path = "crates/dc-aica" }
+dc-maple = { path = "crates/dc-maple" }
+dc-gdrom = { path = "crates/dc-gdrom" }
+dc-bios = { path = "crates/dc-bios" }
+dc-core = { path = "crates/dc-core" }
+
+dc-widescreen = { path = "extras/dc-widescreen" }
+dc-vmu-overlay = { path = "extras/dc-vmu-overlay" }
+dc-texupscale = { path = "extras/dc-texupscale" }
+dc-hdpacks = { path = "extras/dc-hdpacks" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

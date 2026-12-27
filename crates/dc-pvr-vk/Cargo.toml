@@ -1,0 +1,18 @@
+[package]
+name = "dc-pvr-vk"
+description = "Vulkan 1.1 hardware PowerVR2 CLX2 renderer with per-pixel OIT, 1x-8x render scale, FXAA, anisotropic filtering, and zero-copy DMA-BUF presentation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+dc-bus.workspace = true
+dc-pvr.workspace = true

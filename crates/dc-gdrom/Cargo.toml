@@ -1,0 +1,18 @@
+[package]
+name = "dc-gdrom"
+description = "Sega Dreamcast G1 Bus GD-ROM optical drive: ATA/SPI packet interface, GD-DMA, and GDI/CDI/CHD/CUE/ISO media readers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-bus.workspace = true
+forge-disc.workspace = true
+forge-state.workspace = true

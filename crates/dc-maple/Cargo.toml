@@ -1,0 +1,17 @@
+[package]
+name = "dc-maple"
+description = "Sega Dreamcast Maple Bus: controller, VMU (48x32 LCD + 128 KiB flash), Puru Puru rumble, light gun, keyboard, and mouse."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-bus.workspace = true
+forge-state.workspace = true

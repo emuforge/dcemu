@@ -1,0 +1,25 @@
+[package]
+name = "dcemu-dev"
+description = "Headless Sega Dreamcast developer CLI: run, trace, reload-check, and opt-in forge-firmware boundary comparison."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Developer-only boundary comparison against an owner's own local Dreamcast BIOS dump
+# (`guides/firmware.md`). Off by default; never enabled on core crates, CI, or releases.
+firmware = ["dep:forge-firmware", "dep:dc-bios"]
+
+[dependencies]
+dc-bus.workspace = true
+dc-core.workspace = true
+dc-bios = { workspace = true, optional = true }
+forge-firmware = { workspace = true, optional = true }

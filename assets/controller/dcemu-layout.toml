@@ -1,0 +1,129 @@
+version = 1
+emulator = "dcemu"
+viewbox = [400, 260]
+title = "Dreamcast Controller"
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+default_pad = "up"
+shape = "dpad_arm"
+x = 0.2900
+y = 0.5615
+r = 0.0220
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+default_pad = "down"
+shape = "dpad_arm"
+x = 0.2900
+y = 0.6846
+r = 0.0220
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+default_pad = "left"
+shape = "dpad_arm"
+x = 0.2500
+y = 0.6231
+r = 0.0220
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+default_pad = "right"
+shape = "dpad_arm"
+x = 0.3300
+y = 0.6231
+r = 0.0220
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+default_pad = "south"
+shape = "circle"
+x = 0.7100
+y = 0.5538
+r = 0.0300
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+default_pad = "east"
+shape = "circle"
+x = 0.7800
+y = 0.4615
+r = 0.0300
+analog = false
+
+[[control]]
+id = "x"
+label = "X"
+group = "face"
+default_pad = "west"
+shape = "circle"
+x = 0.6400
+y = 0.4615
+r = 0.0300
+analog = false
+
+[[control]]
+id = "y"
+label = "Y"
+group = "face"
+default_pad = "north"
+shape = "circle"
+x = 0.7100
+y = 0.3692
+r = 0.0300
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "system"
+default_pad = "start"
+shape = "triangle"
+x = 0.5000
+y = 0.6462
+r = 0.0280
+analog = false
+
+[[control]]
+id = "l"
+label = "L"
+group = "trigger"
+default_pad = "l2"
+shape = "trigger"
+x = 0.2600
+y = 0.1462
+r = 0.0450
+w = 0.1800
+h = 0.1200
+analog = true
+
+[[control]]
+id = "r"
+label = "R"
+group = "trigger"
+default_pad = "r2"
+shape = "trigger"
+x = 0.7400
+y = 0.1462
+r = 0.0450
+w = 0.1800
+h = 0.1200
+analog = true

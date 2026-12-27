@@ -1,0 +1,16 @@
+[package]
+name = "dc-texupscale"
+description = "Optional runtime texture upscaling extra for dcemu (disabled by default, zero cost when off)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-bus.workspace = true

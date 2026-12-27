@@ -1,0 +1,37 @@
+[package]
+name = "dcemu"
+description = "Sega Dreamcast emulator standalone app and forge-app live core (Pace::Own) adapter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["activity", "widescreen", "vmu_overlay", "texupscale", "hdpacks"]
+# Exports `android_main` for standalone Android NativeActivity builds.
+# Disabled when embedded inside another library (such as `apps/dcemu-core` or `apps/dcemu-libretro`).
+activity = []
+# Default-built optional extras (each is disabled by default at runtime with zero cost when off).
+widescreen = ["dep:dc-widescreen"]
+vmu_overlay = ["dep:dc-vmu-overlay"]
+texupscale = ["dep:dc-texupscale"]
+hdpacks = ["dep:dc-hdpacks"]
+
+[dependencies]
+dc-bus.workspace = true
+dc-core.workspace = true
+dc-pvr.workspace = true
+dc-pvr-vk.workspace = true
+dc-widescreen = { workspace = true, optional = true }
+dc-vmu-overlay = { workspace = true, optional = true }
+dc-texupscale = { workspace = true, optional = true }
+dc-hdpacks = { workspace = true, optional = true }
+forge-app.workspace = true
+forge-c.workspace = true
+log.workspace = true

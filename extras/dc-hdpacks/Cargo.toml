@@ -1,0 +1,16 @@
+[package]
+name = "dc-hdpacks"
+description = "Optional player-supplied HD texture replacement pack extra for dcemu (disabled by default, zero cost when off)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-bus.workspace = true

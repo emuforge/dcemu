@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=dcemu
+Comment=Sega Dreamcast emulator
+Exec=dcemu %f
+Icon=dcemu
+Categories=Game;Emulator;
+Terminal=false
+StartupWMClass=dcemu

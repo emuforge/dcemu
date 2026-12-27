@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -437,7 +437,12 @@ fn setting_index_by_name(name: &str) -> Option<usize> {
     SETTINGS.iter().position(|s| s.name == name)
 }
 
-fn apply_extra_setting(machine: &mut Machine, setting: usize, value: i32) {
+fn apply_extra_setting(
+    machine: &mut Machine,
+    setting: usize,
+    value: i32,
+    hdpacks_dir: Option<&Path>,
+) {
     if setting < BASE_SETTINGS_COUNT {
         return;
     }
@@ -467,11 +472,14 @@ fn apply_extra_setting(machine: &mut Machine, setting: usize, value: i32) {
     }
     #[cfg(feature = "hdpacks")]
     if meta.name == dc_hdpacks::SETTING_NAME {
-        machine.extras.hd_packs =
-            if value == 0 { None } else { Some(Box::new(HdPacks::new(true, None))) };
+        machine.extras.hd_packs = if value == 0 {
+            None
+        } else {
+            Some(Box::new(HdPacks::new(true, hdpacks_dir.map(Path::to_path_buf))))
+        };
         return;
     }
-    let _ = (machine, meta, value);
+    let _ = (machine, meta, value, hdpacks_dir);
 }
 
 fn input_to_controller(input: Input) -> ControllerInput {
@@ -540,14 +548,15 @@ fn input_to_controller(input: Input) -> ControllerInput {
 pub fn load_bytes(bytes: &[u8], start: &Start) -> Result<Box<dyn Console>, String> {
     let id = identify_binary_bytes(bytes, "Dreamcast", DiscFormat::Bin);
     let power_on = power_on_from_start(start);
+    let hdpacks_dir = start.data_dir().join("hdpacks").join(&id.id);
     let mut machine = Machine::new(power_on, build_backend(power_on));
     for idx in BASE_SETTINGS_COUNT..SETTINGS.len() {
         if let Some(&val) = start.settings().get(idx) {
-            apply_extra_setting(&mut machine, idx, val);
+            apply_extra_setting(&mut machine, idx, val, Some(&hdpacks_dir));
         }
     }
     machine.load_binary(bytes, id.clone())?;
-    Ok(Box::new(DcConsole::spawn(machine, id, start)))
+    Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir)))
 }
 
 /// Loads a Dreamcast disc image or binary from `path` (`Opens::Paths`).
@@ -558,20 +567,27 @@ pub fn load_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String>
     let id = identify_path(path)?;
     let power_on = power_on_from_start(start);
     let mut machine = Machine::new(power_on, build_backend(power_on));
-    for idx in BASE_SETTINGS_COUNT..SETTINGS.len() {
-        if let Some(&val) = start.settings().get(idx) {
-            apply_extra_setting(&mut machine, idx, val);
-        }
-    }
     if matches!(id.format, Some(DiscFormat::Elf | DiscFormat::Bin)) {
+        let hdpacks_dir = start.data_dir().join("hdpacks").join(&id.id);
+        for idx in BASE_SETTINGS_COUNT..SETTINGS.len() {
+            if let Some(&val) = start.settings().get(idx) {
+                apply_extra_setting(&mut machine, idx, val, Some(&hdpacks_dir));
+            }
+        }
         let bytes =
             std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         machine.load_binary(&bytes, id.clone())?;
+        Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir)))
     } else {
         let disc_id = machine.load_disc_path(path)?;
-        return Ok(Box::new(DcConsole::spawn(machine, disc_id, start)));
+        let hdpacks_dir = start.data_dir().join("hdpacks").join(&disc_id.id);
+        for idx in BASE_SETTINGS_COUNT..SETTINGS.len() {
+            if let Some(&val) = start.settings().get(idx) {
+                apply_extra_setting(&mut machine, idx, val, Some(&hdpacks_dir));
+            }
+        }
+        Ok(Box::new(DcConsole::spawn(machine, disc_id, start, hdpacks_dir)))
     }
-    Ok(Box::new(DcConsole::spawn(machine, id, start)))
 }
 
 struct GateState {
@@ -617,6 +633,7 @@ struct SharedState {
 /// `forge-c`, and `forge-libretro`.
 pub struct DcConsole {
     identity: DiscIdentity,
+    hdpacks_dir: PathBuf,
     frame_rate: f64,
     preferred_aspect: Option<f64>,
     last_size: (u32, u32),
@@ -638,7 +655,12 @@ pub struct DcConsole {
 }
 
 impl DcConsole {
-    fn spawn(mut machine: Machine, identity: DiscIdentity, start: &Start) -> Self {
+    fn spawn(
+        mut machine: Machine,
+        identity: DiscIdentity,
+        start: &Start,
+        hdpacks_dir: PathBuf,
+    ) -> Self {
         let frame_rate = machine.frame_rate();
         let preferred_aspect = machine.preferred_aspect();
         #[cfg(unix)]
@@ -696,6 +718,7 @@ impl DcConsole {
 
         Self {
             identity,
+            hdpacks_dir,
             frame_rate,
             preferred_aspect,
             last_size: (640, 480),
@@ -825,10 +848,13 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             feed.push(&audio_buf);
         }
 
-        // Publish display frame (DMA-BUF / SharedBuffer on Unix when enabled, else RGBA CPU copy).
+        // Publish display frame (DMA-BUF / SharedBuffer on Unix when enabled and
+        // no CPU-side VMU LCD overlay needs compositing; else RGBA CPU copy).
+        let needs_cpu_overlay =
+            machine.extras.vmu_overlay.as_ref().is_some_and(|overlay| overlay.enabled());
         let mut used_shared = false;
         #[cfg(unix)]
-        {
+        if !needs_cpu_overlay {
             if shared.dmabuf_enabled.load(Ordering::Acquire) {
                 let released = {
                     let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -836,11 +862,15 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                 };
                 if let Some(vk) =
                     machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>()
-                    && let Ok(Some(dmabuf)) = vk.present_dmabuf(released)
                 {
-                    let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    f.pending_dmabuf.push(dmabuf);
-                    used_shared = true;
+                    if !vk.has_3d_frame() {
+                        let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
+                    }
+                    if let Ok(Some(dmabuf)) = vk.present_dmabuf(released) {
+                        let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                        f.pending_dmabuf.push(dmabuf);
+                        used_shared = true;
+                    }
                 }
             } else if shared.sharing_enabled.load(Ordering::Acquire) {
                 let released = {
@@ -849,15 +879,20 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                 };
                 if let Some(vk) =
                     machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>()
-                    && let Ok(Some(present)) = vk.present_shared(released)
                 {
-                    let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    f.new_buffers.extend(present.new_buffers);
-                    f.pending_shared.push(present.frame);
-                    used_shared = true;
+                    if !vk.has_3d_frame() {
+                        let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
+                    }
+                    if let Ok(Some(present)) = vk.present_shared(released) {
+                        let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                        f.new_buffers.extend(present.new_buffers);
+                        f.pending_shared.push(present.frame);
+                        used_shared = true;
+                    }
                 }
             }
         }
+        let _ = needs_cpu_overlay;
         if !used_shared {
             machine.capture_frame(&mut frame_buf);
             let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1194,8 +1229,9 @@ impl Console for DcConsole {
             return;
         }
         if setting >= BASE_SETTINGS_COUNT {
+            let hdpacks_dir = self.hdpacks_dir.clone();
             self.preferred_aspect = self.with_machine(move |m| {
-                apply_extra_setting(m, setting, value);
+                apply_extra_setting(m, setting, value, Some(&hdpacks_dir));
                 m.preferred_aspect()
             });
         }

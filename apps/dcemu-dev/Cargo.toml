@@ -21,5 +21,11 @@ firmware = ["dep:forge-firmware", "dep:dc-bios"]
 [dependencies]
 dc-bus.workspace = true
 dc-core.workspace = true
+dc-pvr.workspace = true
+dc-pvr-vk.workspace = true
+dc-widescreen.workspace = true
+dc-vmu-overlay.workspace = true
+dc-texupscale.workspace = true
+dc-hdpacks.workspace = true
 dc-bios = { workspace = true, optional = true }
 forge-firmware = { workspace = true, optional = true }

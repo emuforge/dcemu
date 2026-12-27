@@ -54,6 +54,17 @@ fn cmd_identify(paths: &[String]) -> Result<(), String> {
 
 fn cmd_sweep(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("sweep requires at least one GAME path")?;
+    let mut frames: u64 = 60;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--frames" {
+            let val = args.get(i + 1).ok_or("--frames requires a value")?;
+            frames = val.parse().map_err(|_| format!("invalid --frames '{val}'"))?;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
     let p = Path::new(path);
     let id = identify_path(p)?;
     let mut machine = Machine::new_software(PowerOn::default());
@@ -63,7 +74,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     } else {
         machine.load_disc_path(p)?;
     }
-    for _ in 0..60 {
+    for _ in 0..frames {
         machine.run_frame();
     }
     let mut frame = PvrFrame::default();

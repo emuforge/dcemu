@@ -13,16 +13,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dc_bus::IrqController;
-use dc_bus::config::PowerOn;
-use dc_bus::traits::{DiscFormat, PvrFrame};
+use dc_bus::config::{CpuMode, GpuMode, PowerOn};
+use dc_bus::traits::{DiscFormat, PvrBackend, PvrFrame};
 use dc_core::Machine;
 use dc_core::identify::identify_path;
+use dc_hdpacks::HdPacks;
+use dc_pvr::SoftwarePvrBackend;
+use dc_pvr_vk::VulkanPvrBackend;
+use dc_texupscale::{TexUpscaleMode, TexUpscaler};
+use dc_vmu_overlay::{VmuOverlay, VmuOverlayMode};
+use dc_widescreen::{Widescreen, WidescreenMode};
 
 const USAGE: &str = "\
 usage:
   dcemu-dev info GAME
-  dcemu-dev run GAME [--frames N] [--screenshot-at F] [--screenshot-dir DIR] [--trace-syscalls] [--firmware PATH]
-  dcemu-dev reload GAME [--frames N]
+  dcemu-dev run GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
+                     [--scale 1|2|3|4|6|8] [--fxaa] [--af 1|2|4|8|16]
+                     [--widescreen off|16:9|21:9]
+                     [--vmu-overlay off|top-right|bottom-right|top-left|bottom-left]
+                     [--texupscale off|2x|4x]
+                     [--hdpacks DIR] [--dump-textures DIR]
+                     [--screenshot-at F] [--screenshot-dir DIR]
+                     [--trace-syscalls] [--firmware PATH]
+  dcemu-dev reload GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
 ";
 
 fn main() -> ExitCode {
@@ -50,6 +63,16 @@ fn main() -> ExitCode {
 
 struct RunOpts {
     frames: u64,
+    cpu: CpuMode,
+    gpu: GpuMode,
+    scale: u8,
+    fxaa: bool,
+    anisotropy: u8,
+    widescreen: WidescreenMode,
+    vmu_overlay: VmuOverlayMode,
+    texupscale: TexUpscaleMode,
+    hdpacks_dir: Option<PathBuf>,
+    dump_textures_dir: Option<PathBuf>,
     screenshot_at: Vec<u64>,
     screenshot_dir: Option<PathBuf>,
     trace_syscalls: bool,
@@ -59,6 +82,16 @@ struct RunOpts {
 fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, String> {
     let mut opts = RunOpts {
         frames: default_frames,
+        cpu: CpuMode::Automatic,
+        gpu: GpuMode::Automatic,
+        scale: 1,
+        fxaa: false,
+        anisotropy: 1,
+        widescreen: WidescreenMode::Off,
+        vmu_overlay: VmuOverlayMode::Off,
+        texupscale: TexUpscaleMode::Off,
+        hdpacks_dir: None,
+        dump_textures_dir: None,
         screenshot_at: Vec::new(),
         screenshot_dir: None,
         trace_syscalls: false,
@@ -70,6 +103,92 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
             "--frames" => {
                 let val = rest.get(i + 1).ok_or("--frames requires a value")?;
                 opts.frames = val.parse().map_err(|_| format!("invalid --frames '{val}'"))?;
+                i += 2;
+            }
+            "--cpu" => {
+                let val = rest.get(i + 1).ok_or("--cpu requires a value")?;
+                opts.cpu = match val.as_str() {
+                    "auto" => CpuMode::Automatic,
+                    "jit" => CpuMode::Jit,
+                    "interp" | "interpreter" => CpuMode::Interpreter,
+                    _ => return Err(format!("invalid --cpu '{val}' (expected auto|jit|interp)")),
+                };
+                i += 2;
+            }
+            "--gpu" => {
+                let val = rest.get(i + 1).ok_or("--gpu requires a value")?;
+                opts.gpu = match val.as_str() {
+                    "auto" => GpuMode::Automatic,
+                    "vk" | "vulkan" => GpuMode::Vulkan,
+                    "sw" | "software" => GpuMode::Software,
+                    _ => return Err(format!("invalid --gpu '{val}' (expected auto|vk|sw)")),
+                };
+                i += 2;
+            }
+            "--scale" => {
+                let val = rest.get(i + 1).ok_or("--scale requires a value")?;
+                let s: u8 = val.parse().map_err(|_| format!("invalid --scale '{val}'"))?;
+                if !matches!(s, 1 | 2 | 3 | 4 | 6 | 8) {
+                    return Err(format!("invalid --scale '{val}' (expected 1|2|3|4|6|8)"));
+                }
+                opts.scale = s;
+                i += 2;
+            }
+            "--fxaa" => {
+                opts.fxaa = true;
+                i += 1;
+            }
+            "--af" => {
+                let val = rest.get(i + 1).ok_or("--af requires a value")?;
+                let a: u8 = val.parse().map_err(|_| format!("invalid --af '{val}'"))?;
+                if !matches!(a, 1 | 2 | 4 | 8 | 16) {
+                    return Err(format!("invalid --af '{val}' (expected 1|2|4|8|16)"));
+                }
+                opts.anisotropy = a;
+                i += 2;
+            }
+            "--widescreen" => {
+                let val = rest.get(i + 1).ok_or("--widescreen requires a value")?;
+                opts.widescreen = match val.as_str() {
+                    "off" => WidescreenMode::Off,
+                    "16:9" | "16x9" => WidescreenMode::Aspect16x9,
+                    "21:9" | "21x9" => WidescreenMode::Aspect21x9,
+                    _ => return Err(format!("invalid --widescreen '{val}' (off|16:9|21:9)")),
+                };
+                i += 2;
+            }
+            "--vmu-overlay" => {
+                let val = rest.get(i + 1).ok_or("--vmu-overlay requires a value")?;
+                opts.vmu_overlay = match val.as_str() {
+                    "off" => VmuOverlayMode::Off,
+                    "top-right" => VmuOverlayMode::TopRight,
+                    "bottom-right" => VmuOverlayMode::BottomRight,
+                    "top-left" => VmuOverlayMode::TopLeft,
+                    "bottom-left" => VmuOverlayMode::BottomLeft,
+                    _ => return Err(format!("invalid --vmu-overlay '{val}'")),
+                };
+                i += 2;
+            }
+            "--texupscale" => {
+                let val = rest.get(i + 1).ok_or("--texupscale requires a value")?;
+                opts.texupscale = match val.as_str() {
+                    "off" => TexUpscaleMode::Off,
+                    "2x" | "epx2x" => TexUpscaleMode::Scale2x,
+                    "4x" | "epx4x" => TexUpscaleMode::Scale4x,
+                    _ => {
+                        return Err(format!("invalid --texupscale '{val}' (off|2x|4x)"));
+                    }
+                };
+                i += 2;
+            }
+            "--hdpacks" => {
+                let val = rest.get(i + 1).ok_or("--hdpacks requires a directory")?;
+                opts.hdpacks_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--dump-textures" => {
+                let val = rest.get(i + 1).ok_or("--dump-textures requires a directory")?;
+                opts.dump_textures_dir = Some(PathBuf::from(val));
                 i += 2;
             }
             "--screenshot-at" => {
@@ -103,10 +222,42 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
     Ok(opts)
 }
 
-fn open_machine(path: &Path, firmware_path: Option<&Path>) -> Result<Machine, String> {
+fn open_machine(path: &Path, opts: &RunOpts) -> Result<Machine, String> {
     let id = identify_path(path)?;
-    let mut machine = Machine::new_software(PowerOn::default());
-    if let Some(fw) = firmware_path {
+    let mut power_on = PowerOn { cpu: opts.cpu, gpu: opts.gpu, ..PowerOn::default() };
+    power_on.render.render_scale = opts.scale;
+    power_on.render.fxaa = opts.fxaa;
+    power_on.render.anisotropy = opts.anisotropy;
+
+    let backend: Box<dyn PvrBackend> = match opts.gpu {
+        GpuMode::Software => Box::new(SoftwarePvrBackend::new()),
+        GpuMode::Vulkan => Box::new(VulkanPvrBackend::try_new(power_on.render)?),
+        GpuMode::Automatic => match VulkanPvrBackend::try_new(power_on.render) {
+            Ok(vk) => Box::new(vk),
+            Err(err) => {
+                eprintln!("dcemu-dev: Vulkan unavailable ({err}), using software renderer");
+                Box::new(SoftwarePvrBackend::new())
+            }
+        },
+    };
+
+    let mut machine = Machine::new(power_on, backend);
+    if opts.widescreen != WidescreenMode::Off {
+        machine.extras.widescreen = Some(Box::new(Widescreen::new(opts.widescreen)));
+    }
+    if opts.vmu_overlay != VmuOverlayMode::Off {
+        machine.extras.vmu_overlay = Some(Box::new(VmuOverlay::new(opts.vmu_overlay)));
+    }
+    if opts.texupscale != TexUpscaleMode::Off {
+        machine.extras.tex_upscale = Some(Box::new(TexUpscaler::new(opts.texupscale)));
+    }
+    if opts.hdpacks_dir.is_some() || opts.dump_textures_dir.is_some() {
+        let packs = HdPacks::new(true, opts.hdpacks_dir.clone())
+            .with_dump_dir(opts.dump_textures_dir.clone());
+        machine.extras.hd_packs = Some(Box::new(packs));
+    }
+
+    if let Some(fw) = opts.firmware_path.as_deref() {
         let dump = std::fs::read(fw)
             .map_err(|e| format!("failed to read firmware {}: {e}", fw.display()))?;
         machine.set_external_bios(Some(dump))?;
@@ -160,7 +311,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let path_str = args.first().ok_or("run requires a GAME path")?;
     let path = Path::new(path_str);
     let opts = parse_run_opts(&args[1..], 60)?;
-    let mut machine = open_machine(path, opts.firmware_path.as_deref())?;
+    let mut machine = open_machine(path, &opts)?;
     machine.bios.record_boundary_events = opts.trace_syscalls;
 
     if let Some(dir) = opts.screenshot_dir.as_ref() {
@@ -193,14 +344,29 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let elapsed = start_t.elapsed().as_secs_f64();
     let ratio = non_black_ratio(&frame) * 100.0;
     println!(
-        "ran {} frames in {:.2}s ({:.1} fps) | res={}x{} non_black={:.2}%",
+        "ran {} frames in {:.2}s ({:.1} fps) | cpu={} gpu={} res={}x{} non_black={:.2}%",
         machine.frame_count,
         elapsed,
         (machine.frame_count as f64) / elapsed.max(1e-6),
+        machine.cpu_backend_name(),
+        machine.gpu_backend_name(),
         frame.width,
         frame.height,
         ratio
     );
+    if let Some(js) = machine.jit_stats() {
+        println!(
+            "jit: blocks={} live={} hits={} misses={} fallbacks={} smc={} dma_inv={} evictions={}",
+            js.blocks_compiled,
+            js.blocks_live,
+            js.cache_hits,
+            js.cache_misses,
+            js.interp_fallbacks,
+            js.smc_invalidations,
+            js.dma_invalidations,
+            js.part_evictions
+        );
+    }
     println!(
         "cpu: pc=0x{:08X} sr=0x{:08X} pr=0x{:08X} sp=0x{:08X} cycles={} halted={} mmu={}",
         machine.cpu.pc,
@@ -257,8 +423,8 @@ fn cmd_reload(args: &[String]) -> Result<(), String> {
     let frames = opts.frames;
     let half = frames / 2;
 
-    let mut a = open_machine(Path::new(path), opts.firmware_path.as_deref())?;
-    let mut b = open_machine(Path::new(path), opts.firmware_path.as_deref())?;
+    let mut a = open_machine(Path::new(path), &opts)?;
+    let mut b = open_machine(Path::new(path), &opts)?;
     for _ in 0..half {
         a.run_frame();
     }

@@ -15,23 +15,26 @@ first.
 ## The people whose research it rests on
 
 - **Hitachi / Renesas Electronics,** for the public *SH-4 CPU Core Architecture* programming manual
-  and *SH7750 Series Hardware Manual* that `forge-sh4` rests on.
+  and *SH7750 / SH7750S / SH7750R Hardware Manual* that `forge-sh4` and `forge-sh4-jit` rest on.
 - **ARM Limited,** for the public *ARM7DI Data Sheet* and *ARM Architecture Reference Manual* that
   the AICA sound CPU integration rests on.
 - **Marcus Comstedt (`mc.pp.se/dc`),** for the public Sega Dreamcast hardware documentation covering
-  the SH-4 memory map, Maple Bus protocol, VMU storage/LCD, PowerVR2 / Tile Accelerator, AICA,
-  GD-ROM, BIOS syscall vectors, and IP.BIN / 1ST_READ.BIN bootstrap format.
+  the SH-4 memory map, HOLLY registers, Maple Bus protocol, VMU storage and LCD, PowerVR2 / Tile
+  Accelerator, AICA, GD-ROM, FlashROM layout and CRC, BIOS syscall vectors, and `IP.BIN` /
+  `1ST_READ.BIN` descrambling.
 - **The KallistiOS (KOS) contributors,** for public Dreamcast hardware register definitions and
-  technical notes under the Modified BSD license (facts only; no code copied into dcemu).
-- **SingleStepTests contributors,** for public SH-4 processor test vectors (used strictly as
-  external test data with the caveat below).
-- **The standards bodies** whose public standards for ATA/ATAPI-4, CD-ROM, ISO 9660, and TBDR
-  graphics architecture are listed below.
+  technical notes under the Modified BSD license (facts only; no code copied into `dcemu`).
+- **The Dreamcast.wiki contributors,** for public hardware reference summaries covering PowerVR2,
+  AICA, Maple, GD-ROM, and KallistiOS syscall conventions (facts only; no code copied).
+- **SingleStepTests contributors,** for public `SingleStepTests/sh4` processor test vectors (MIT
+  license, used strictly as external test data with the caveat below).
+- **The standards bodies** whose public standards for ATA/ATAPI-4, CD-ROM, ISO 9660, ELF32, and
+  Tile-Based Deferred Rendering (TBDR) graphics architecture are listed below.
 
 ## Caveat about SingleStepTests/sh4
 
-`SingleStepTests/sh4` test vectors are allowed as an external test harness outside the repository
-(`$SH4_TESTS`) under this caveat:
+`SingleStepTests/sh4` (MIT license) test vectors are allowed as an external test harness outside the
+repository (`$SH4_TESTS`) under this caveat:
 
 - **External data only:** test files are never committed into this repository.
 - **Hardware manual decides:** `SingleStepTests/sh4` vectors are generated against reference models
@@ -44,10 +47,12 @@ first.
 
 - **The source of any other Dreamcast emulator,** in any language or form, whatever its license is
   (including Flycast, Reicast, nullDC, WashingtonDC, lxdream, Demul, Redream, or any GPL/LGPL/
-  proprietary emulator or HDL core).
+  proprietary emulator or HDL core). Closed-box visual or behavioral reference captures from an
+  unmodified binary may be viewed by the developer on their own games, without ever reading,
+  decompiling, or inspecting its source code.
 - **Leaked or confidential documents,** including leaked Sega Dreamcast SDK documents (Katana,
-  Shinobi, Ninja, Kamui, Windows CE SDK, hardware specifications marked confidential, or NEC/
-  VideoLogic internal manuals).
+  Shinobi, Ninja, Kamui, Windows CE SDK, leaked Yamaha audio manuals, hardware specifications
+  marked confidential, or NEC/VideoLogic internal manuals).
 - **Disassemblies, decompilations, listings, or bytes of Sega's Dreamcast BIOS/IPL, FlashROM
   factory dumps, GD-ROM drive firmware, or commercial games.** Where a public page embeds BIOS
   disassemblies or ROM bytes, that content is never used.
@@ -65,30 +70,33 @@ Facts only are taken from documents. A test that is committed has a license that
 
 | What | By | License | Used for |
 |---|---|---|---|
-| *SH-4 CPU Core Architecture* Programming Manual & *SH7750 Series Hardware Manual* | Hitachi / Renesas | public chip maker manuals | SH-4 instruction set, FPU, MMU, caches, Store Queues, OCRAM, TMU, DMAC, INTC, SCIF (`forge-sh4`) |
-| *ARM7DI Data Sheet* & *ARM Architecture Reference Manual* | ARM Limited | public chip maker manuals | ARM7DI 32-bit sound CPU behavior and FIQ handling (`dc-aica`) |
-| [Sega Dreamcast Programming (`mc.pp.se/dc`)](https://mc.pp.se/dc/) | Marcus Comstedt | public hardware documentation | Dreamcast physical memory map, HOLLY registers, Maple Bus, VMU, PowerVR2 TA, AICA, GD-ROM SPI packets, BIOS syscall entry vectors, IP.BIN/1ST_READ.BIN descrambling. Facts only |
-| [KallistiOS (KOS)](https://github.com/KallistiOS/KallistiOS) hardware docs and register references | KallistiOS contributors | Modified BSD / KOS license | Hardware register bitfields, SPG video timings, Maple/VMU/Puru Puru protocols, PVR2 TA headers, and GD-ROM commands. Facts only |
+| *SH-4 CPU Core Architecture* Programming Manual & *SH7750 Series Hardware Manual* | Hitachi / Renesas | public chip maker manuals | SH-4 instruction set, FPU, MMU, caches, Store Queues, OCRAM, TMU, DMAC, INTC, SCIF (`forge-sh4`, `forge-sh4-jit`) |
+| *ARM7DI Data Sheet* & *ARM Architecture Reference Manual* | ARM Limited | public chip maker manuals | ARM7DI 32-bit sound CPU behavior and FIQ handling (`dc-aica`, `forge-arm7tdmi`) |
+| [Sega Dreamcast Programming (`mc.pp.se/dc`)](https://mc.pp.se/dc/) | Marcus Comstedt | public hardware documentation | Dreamcast physical memory map, HOLLY registers, Maple Bus, VMU, PowerVR2 TA, AICA, GD-ROM SPI packets, FlashROM partitions/CRC, BIOS syscall entry vectors, `IP.BIN`/`1ST_READ.BIN` descrambling. Facts only |
+| [KallistiOS (KOS)](https://github.com/KallistiOS/KallistiOS) hardware docs and register references | KallistiOS contributors | Modified BSD / KOS license | Hardware register bitfields, SPG video timings, Maple/VMU/Puru Puru protocols, PVR2 TA headers, FlashROM `SYSCONFIG` block, and GD-ROM commands. Facts only |
+| [Dreamcast.wiki](https://dreamcast.wiki/) hardware notes | Dreamcast.wiki contributors | public documentation | Cross-checking hardware register definitions and KallistiOS syscall signatures. Facts only |
 | ANSI NCITS 317-1998 (ATA/ATAPI-4) | T13 / ANSI | public standard | GD-ROM G1 ATA task file registers and ATAPI packet protocol (`dc-gdrom`) |
-| ECMA-119 (ISO 9660) and ECMA-130 (CD-ROM) | Ecma International | public standards | Disc sector formats, CD-DA, and ISO 9660 filesystem parsing (`forge-disc`, `dc-gdrom`) |
+| ECMA-119 (ISO 9660) and ECMA-130 (CD-ROM) | Ecma International | public standards | Disc sector formats, CD-DA, and ISO 9660 filesystem parsing (`forge-disc`, `dc-gdrom`, `dc-bios`) |
+| Tool Interface Standard (TIS) ELF32 Specification | TIS Committee | public standard | Standalone SH-4 `.elf` executable sideloading (`dc-bios`) |
 | Public Tile-Based Deferred Rendering (TBDR) patents (e.g. US 5,651,104; US 5,936,629; US 6,160,558; VideoLogic / Imagination Technologies) | Imagination Technologies / VideoLogic | public patents | Public architectural concepts for PowerVR2 tile binning, ISP hidden-surface removal, and per-pixel translucency sorting (`dc-pvr`, `dc-pvr-vk`). Facts only |
-| `SingleStepTests/sh4` | SingleStepTests contributors | external test data (see caveat above) | Local offline SH-4 instruction verification (`$SH4_TESTS`, never committed to the repository) |
+| `SingleStepTests/sh4` | SingleStepTests contributors | MIT (external test data; see caveat above) | Local offline SH-4 instruction verification for both `forge-sh4` and `forge-sh4-jit` (`$SH4_TESTS`, never committed to the repository) |
 | The console's own BIOS, from a dump that an owner made of their own console | | | **Local comparison only,** through `forge-firmware` behind `dcemu-dev --features firmware`, watched only at the syscall boundary and never disassembled; none of its bytes are in this repository |
 | Owners' own game discs | | | Local checks and sweeps only, on the owners' machines. No game is in the repository or any build |
 
 ## What the BIOS rests on
 
-`dc-bios` is our own MPL-2.0 implementation of the Dreamcast boot loader (IP.BIN / 1ST_READ.BIN
-descrambling), syscall vectors (`0x8C00_00B0..0x8C00_00E0`), FlashROM factory partition
-initialization, and a clean-room bitmap font. It rests on public documentation (above) and what
-games and homebrew tests are seen to do at the syscall boundary. The original BIOS is watched only
-at its boundary from owners' own dumps via `forge-firmware`, and is never disassembled or included.
+`dc-bios` is our own MPL-2.0 implementation of the Dreamcast boot loader (`IP.BIN` / `1ST_READ.BIN`
+descrambling and Windows CE `0WINCEOS.BIN` loader header stripping), syscall vectors
+(`0x8C00_00B0..=0x8C00_00E0`), FlashROM factory and `0x0005` `SYSCONFIG` partition initialization,
+and a clean-room 12x24 bitmap font. It rests on public documentation (above) and what games and
+homebrew tests are seen to do at the syscall boundary. The original BIOS is watched only at its
+boundary from owners' own dumps via `forge-firmware`, and is never disassembled or included.
 
 ## emuforge's own code that it reuses
 
 | What | From | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-sh4`, `forge-arm7tdmi`, `forge-app`, `forge-c`, `forge-libretro`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-lab`, `forge-sweep`) | emuforge | MPL-2.0 | Shared SH-4 CPU (`forge-sh4`), ARM7 sound CPU (`forge-arm7tdmi`), standalone app, `forge-c` v0.2 C API, libretro adapter, disc readers, versioned savestates, opt-in firmware boundary watch, JIT memory, and compatibility lab |
+| [forge](https://github.com/emuforge/forge) (`forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi`, `forge-app`, `forge-c`, `forge-libretro`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-lab`, `forge-sweep`) | emuforge | MPL-2.0 | Shared SH-4 CPU and x86-64 JIT, ARM7DI sound CPU, standalone app, `forge-c` v0.2/v0.5 C API, libretro `Pace::Own` adapter, GD-ROM/CD-ROM disc readers, versioned savestates, opt-in firmware boundary watch, JIT memory, and compatibility lab |
 
 ## Crates that it is built with
 

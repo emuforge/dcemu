@@ -4,14 +4,16 @@
 //! while disabled. Reads texture data files only from the player's data folder;
 //! never loads executable code.
 //!
-//! Supports content-hash keyed lookup (`<hash:016x>.bmp` uncompressed 24/32-bit
-//! BMP and `<hash:016x>.rgba` `"DCHD"` raw RGBA8888 containers) with an LRU
-//! memory cache, negative-lookup cache (preventing repeated disk probes), and
-//! an optional dump-on-miss helper for texture pack authors.
+//! Supports content-hash keyed lookup (`<hash:016x>.png`, `<hash:016x>.bmp`
+//! uncompressed 24/32-bit BMP, and `<hash:016x>.rgba` `"DCHD"` raw RGBA8888
+//! containers) with an LRU memory cache, negative-lookup cache (preventing
+//! repeated disk probes), and an optional dump-on-miss helper for texture pack
+//! authors.
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use dc_bus::extras::{HdPackHook, TextureKey};
@@ -86,7 +88,7 @@ impl HdPacks {
     }
 
     /// Configures an optional directory for dumping original textures on cache miss
-    /// (writes `<hash:016x>.bmp` once per unique hash).
+    /// (writes `<hash:016x>.png` once per unique hash).
     #[must_use]
     pub fn with_dump_dir(mut self, dump_dir: Option<PathBuf>) -> Self {
         self.dump_dir = dump_dir;
@@ -114,9 +116,8 @@ impl HdPacks {
         self.cached_bytes = 0;
     }
 
-    /// Optionally dumps an original decoded RGBA8888 texture as an uncompressed
-    /// 32-bit BMP into `dump_dir` if dumping is enabled and this hash has not
-    /// been dumped yet.
+    /// Optionally dumps an original decoded RGBA8888 texture as `<hash:016x>.png`
+    /// into `dump_dir` if dumping is enabled and this hash has not been dumped yet.
     pub fn dump_if_configured(&mut self, key: TextureKey, rgba: &[u8]) {
         if !self.enabled {
             return;
@@ -133,9 +134,15 @@ impl HdPacks {
             return;
         }
         let _ = fs::create_dir_all(dir);
-        let path = dir.join(format!("{:016x}.bmp", key.content_hash));
-        let bmp = encode_bmp_rgba(w, h, &rgba[..(w as usize) * (h as usize) * 4]);
-        let _ = fs::write(path, bmp);
+        let slice = &rgba[..(w as usize) * (h as usize) * 4];
+        if let Some(png_bytes) = encode_png_rgba(w, h, slice) {
+            let path = dir.join(format!("{:016x}.png", key.content_hash));
+            let _ = fs::write(path, png_bytes);
+        } else {
+            let path = dir.join(format!("{:016x}.bmp", key.content_hash));
+            let bmp = encode_bmp_rgba(w, h, slice);
+            let _ = fs::write(path, bmp);
+        }
     }
 
     fn insert_cache(&mut self, hash: u64, tex: CachedTexture) {
@@ -157,6 +164,12 @@ impl HdPacks {
     }
 
     fn load_from_disk(dir: &Path, hash: u64) -> Option<CachedTexture> {
+        let png_path = dir.join(format!("{hash:016x}.png"));
+        if let Ok(bytes) = fs::read(&png_path)
+            && let Some((width, height, rgba)) = decode_png_rgba(&bytes)
+        {
+            return Some(CachedTexture { width, height, rgba });
+        }
         let bmp_path = dir.join(format!("{hash:016x}.bmp"));
         if let Ok(bytes) = fs::read(&bmp_path)
             && let Some((width, height, rgba)) = decode_bmp_rgba(&bytes)
@@ -199,6 +212,92 @@ impl HdPackHook for HdPacks {
             None
         }
     }
+
+    fn on_miss(&mut self, key: TextureKey, rgba: &[u8]) {
+        self.dump_if_configured(key, rgba);
+    }
+}
+
+/// Encodes an RGBA8888 texture into a standard PNG byte stream.
+#[must_use]
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_REPLACEMENT_DIM || height > MAX_REPLACEMENT_DIM {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba[..expected]).ok()?;
+    }
+    Some(out)
+}
+
+/// Decodes a standard PNG image into tightly packed top-down RGBA8888 pixels.
+#[must_use]
+pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let w = info.width;
+    let h = info.height;
+    if w == 0 || h == 0 || w > MAX_REPLACEMENT_DIM || h > MAX_REPLACEMENT_DIM {
+        return None;
+    }
+    let buf_size = reader.output_buffer_size()?;
+    let mut raw = vec![0u8; buf_size];
+    let frame = reader.next_frame(&mut raw).ok()?;
+    let src = &raw[..frame.buffer_size()];
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => {
+            if src.len() < pixels * 4 {
+                return None;
+            }
+            src[..pixels * 4].to_vec()
+        }
+        png::ColorType::Rgb => {
+            if src.len() < pixels * 3 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for rgb in src[..pixels * 3].as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xFF]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if src.len() < pixels * 2 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for ga in src[..pixels * 2].as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            if src.len() < pixels {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for &g in &src[..pixels] {
+                out.extend_from_slice(&[g, g, g, 0xFF]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((w, h, rgba))
 }
 
 /// Encodes an RGBA8888 texture into a standard uncompressed 32-bit BGRA BMP
@@ -357,14 +456,24 @@ mod tests {
         assert_eq!((w, h), (4, 4));
         assert_eq!(loaded, hd_rgba);
 
-        // Missing hash populates negative cache and dumps on demand
+        // Missing hash populates negative cache and dumps on demand as PNG
         let miss_key = TextureKey { content_hash: hash ^ 0xFF, ..key };
         assert!(packs.lookup(miss_key).is_none());
         assert!(packs.missing.contains(&miss_key.content_hash));
         packs.dump_if_configured(miss_key, &orig);
-        let dumped_path = dump_dir.join(format!("{:016x}.bmp", miss_key.content_hash));
-        let dumped_bytes = fs::read(&dumped_path).expect("dumped bmp exists");
-        assert_eq!(decode_bmp_rgba(&dumped_bytes), Some((2, 2, orig.to_vec())));
+        let dumped_path = dump_dir.join(format!("{:016x}.png", miss_key.content_hash));
+        let dumped_bytes = fs::read(&dumped_path).expect("dumped png exists");
+        assert_eq!(decode_png_rgba(&dumped_bytes), Some((2, 2, orig.to_vec())));
+
+        // Verify .png HD pack lookup works directly
+        let png_hash = hash ^ 0xAA;
+        let png_key = TextureKey { content_hash: png_hash, ..key };
+        fs::write(
+            pack_dir.join(format!("{png_hash:016x}.png")),
+            encode_png_rgba(4, 4, &hd_rgba).expect("encode png"),
+        )
+        .expect("write png");
+        assert_eq!(packs.lookup(png_key), Some((4, 4, hd_rgba)));
 
         // Verify .rgba container round-trip
         let raw_hash = hash ^ 0x55;

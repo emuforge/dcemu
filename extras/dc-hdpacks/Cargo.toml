@@ -14,3 +14,4 @@ workspace = true
 
 [dependencies]
 dc-bus.workspace = true
+png.workspace = true

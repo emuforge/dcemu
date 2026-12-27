@@ -22,11 +22,13 @@ forge-firmware = { path = "../dcemu-forge/crates/forge-firmware" }
 forge-lab = { path = "../dcemu-forge" }
 forge-libretro = { path = "../dcemu-forge/crates/forge-libretro" }
 forge-sh4 = { path = "../dcemu-forge/crates/forge-sh4" }
+forge-sh4-jit = { path = "../dcemu-forge/crates/forge-sh4-jit" }
 forge-state = { path = "../dcemu-forge/crates/forge-state" }
 forge-sweep = { path = "../dcemu-forge/crates/forge-sweep" }
 
 ash = "0.38.0"
 log = "0.4.29"
+png = "0.18.1"
 serde_json = "1"
 sha1 = "0.10"
 

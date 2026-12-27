@@ -499,7 +499,9 @@ dependencies = [
  "dc-maple",
  "dc-pvr",
  "forge-sh4",
+ "forge-sh4-jit",
  "forge-state",
+ "log",
  "sha1",
 ]
 
@@ -517,6 +519,7 @@ name = "dc-hdpacks"
 version = "0.1.0"
 dependencies = [
  "dc-bus",
+ "png",
 ]
 
 [[package]]
@@ -605,6 +608,12 @@ dependencies = [
  "dc-bios",
  "dc-bus",
  "dc-core",
+ "dc-hdpacks",
+ "dc-pvr",
+ "dc-pvr-vk",
+ "dc-texupscale",
+ "dc-vmu-overlay",
+ "dc-widescreen",
  "forge-firmware",
 ]
 
@@ -856,6 +865,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-jit-memory"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "forge-lab"
 version = "0.1.0"
 dependencies = [
@@ -893,6 +909,14 @@ name = "forge-sh4"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+]
+
+[[package]]
+name = "forge-sh4-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "forge-sh4",
 ]
 
 [[package]]

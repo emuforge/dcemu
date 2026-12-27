@@ -12,7 +12,7 @@ pub mod proto;
 pub mod purupuru;
 pub mod vmu;
 
-pub use controller::{KeyboardInput, MouseInput, PortDeviceKind};
+pub use controller::{KeyboardInput, LightGunInput, MouseInput, PortDeviceKind, mouse_buttons};
 pub use purupuru::PuruPuru;
 pub use vmu::{Vmu, format_vmu_flash, is_vmu_formatted};
 
@@ -28,6 +28,8 @@ pub struct PortState {
     pub device: PortDeviceKind,
     /// Current controller input.
     pub input: ControllerInput,
+    /// Optional light gun state (when `device == PortDeviceKind::LightGun`).
+    pub lightgun: LightGunInput,
     /// Optional keyboard input (when `device == PortDeviceKind::Keyboard`).
     pub keyboard: KeyboardInput,
     /// Optional mouse input (when `device == PortDeviceKind::Mouse`).
@@ -49,6 +51,7 @@ impl PortState {
         Self {
             device: if connected { PortDeviceKind::Controller } else { PortDeviceKind::None },
             input: ControllerInput::default(),
+            lightgun: LightGunInput::default(),
             keyboard: KeyboardInput::default(),
             mouse: MouseInput::default(),
             vmu: Vmu::new(vmu_present),
@@ -78,6 +81,9 @@ impl PortState {
 pub struct MapleBus {
     /// Ports A, B, C, D.
     pub ports: [PortState; 4],
+    /// Port index (`0..=3`) armed for a PowerVR2 `SPG_TRIGGER_POS` light gun latch
+    /// during the most recent Maple DMA (pattern 2 descriptor).
+    pending_gun_latch: Option<u8>,
 }
 
 impl Default for MapleBus {
@@ -97,6 +103,7 @@ impl MapleBus {
                 PortState::new(false, false, rumble_pack),
                 PortState::new(false, false, rumble_pack),
             ],
+            pending_gun_latch: None,
         }
     }
 
@@ -117,15 +124,53 @@ impl MapleBus {
         }
     }
 
-    /// Connects or disconnects a controller on `port`.
+    /// Connects or disconnects a controller on `port` without overriding an
+    /// explicit specialized peripheral (`LightGun`, `Keyboard`, `Mouse`) when plugging in.
     pub fn set_plugged(&mut self, port: MaplePort, plugged: bool) {
-        self.ports[port as usize].device =
-            if plugged { PortDeviceKind::Controller } else { PortDeviceKind::None };
+        let slot = &mut self.ports[port as usize];
+        if plugged {
+            if slot.device == PortDeviceKind::None {
+                slot.device = PortDeviceKind::Controller;
+            }
+        } else {
+            slot.device = PortDeviceKind::None;
+        }
     }
 
     /// Sets the specific main peripheral device kind on `port`.
     pub fn set_device_kind(&mut self, port: MaplePort, kind: PortDeviceKind) {
         self.ports[port as usize].device = kind;
+    }
+
+    /// Returns the main peripheral device kind currently attached to `port`.
+    #[must_use]
+    pub const fn device_kind(&self, port: MaplePort) -> PortDeviceKind {
+        self.ports[port as usize].device
+    }
+
+    /// Updates Dreamcast Light Gun aim and trigger/reload state on `port`.
+    pub fn set_lightgun(&mut self, port: MaplePort, lightgun: LightGunInput) {
+        self.ports[port as usize].lightgun = lightgun;
+    }
+
+    /// Updates Dreamcast Keyboard state on `port`.
+    pub fn set_keyboard(&mut self, port: MaplePort, keyboard: KeyboardInput) {
+        self.ports[port as usize].keyboard = keyboard;
+    }
+
+    /// Updates Dreamcast Mouse buttons and accumulates relative motion deltas on `port`.
+    pub fn push_mouse_input(&mut self, port: MaplePort, buttons: u8, dx: i16, dy: i16, dz: i16) {
+        let m = &mut self.ports[port as usize].mouse;
+        m.buttons = buttons;
+        m.dx = m.dx.saturating_add(dx).clamp(-511, 511);
+        m.dy = m.dy.saturating_add(dy).clamp(-511, 511);
+        m.dz = m.dz.saturating_add(dz).clamp(-511, 511);
+    }
+
+    /// Consumes a pending Maple Light Gun (pattern 2) port index to latch into
+    /// PowerVR2 `SPG_TRIGGER_POS`.
+    pub fn take_gun_latch(&mut self) -> Option<usize> {
+        self.pending_gun_latch.take().map(usize::from)
     }
 
     /// Collects active VMU LCD frames across all ports that have a VMU inserted.
@@ -159,6 +204,7 @@ impl MapleBus {
             let resp_cmd = controller::handle_main_command(
                 port.device,
                 &port.input,
+                &port.lightgun,
                 &port.keyboard,
                 &mut port.mouse,
                 cmd,
@@ -255,8 +301,19 @@ impl MapleBusInterface for MapleBus {
                     }
                     cursor = (cursor + (extra_words + 3) * 4) & ram_mask;
                 }
-                7 | 2 | 3 | 4 => {
-                    // NOP / Light Gun / Reset single-word descriptor.
+                2 => {
+                    // Light Gun mode enable descriptor: arm SPG_TRIGGER_POS latch for `port_idx`.
+                    if self
+                        .ports
+                        .get(port_idx)
+                        .is_some_and(|p| p.device == PortDeviceKind::LightGun)
+                    {
+                        self.pending_gun_latch = Some(port_idx as u8);
+                    }
+                    cursor = (cursor + 4) & ram_mask;
+                }
+                7 | 3 | 4 => {
+                    // NOP / Reset / Light Gun return single-word descriptor.
                     cursor = (cursor + 4) & ram_mask;
                 }
                 _ => {
@@ -485,5 +542,70 @@ mod tests {
         assert_eq!(read_u32(&ram, 0x400) & 0xFF, u32::from(cmd::DATA_TRANSFER));
         assert_eq!(read_u32(&ram, 0x404), func::KEYBOARD);
         assert_eq!((read_u32(&ram, 0x408) >> 16) & 0xFF, 0x04);
+    }
+
+    #[test]
+    fn lightgun_pattern2_latch_trigger_and_mouse_delta_accumulation() {
+        let mut bus = MapleBus::new(false, false, false);
+        let mut ram = vec![0u8; 4096];
+        let mut irq = MockIrq::default();
+
+        // Configure Port A as LightGun and aim on-screen with trigger pulled.
+        bus.set_device_kind(MaplePort::A, PortDeviceKind::LightGun);
+        bus.set_lightgun(
+            MaplePort::A,
+            LightGunInput { x: 0.25, y: 0.75, on_screen: true, trigger: true, reload: false },
+        );
+
+        // Descriptor 0: Pattern 2 (Light Gun arm) on Port A
+        // Descriptor 1: GETCOND(CONTROLLER) on Port A (end_of_list)
+        write_u32(&mut ram, 0x000, 0x0000_0200); // port 0, pattern 2
+        write_u32(&mut ram, 0x004, 0x8000_0001); // end_of_list, port 0, pattern 0, len 1
+        write_u32(&mut ram, 0x008, 0x0400);
+        write_u32(&mut ram, 0x00C, (1 << 24) | (0x20 << 8) | u32::from(cmd::GETCOND));
+        write_u32(&mut ram, 0x010, func::CONTROLLER);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+
+        assert_eq!(bus.take_gun_latch(), Some(0));
+        assert_eq!(bus.take_gun_latch(), None);
+        assert_eq!(read_u32(&ram, 0x400) & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        // Active-low buttons: A (bit 2) must be 0 (pressed).
+        let buttons_lo = read_u32(&ram, 0x408) & 0xFFFF;
+        assert_eq!(buttons_lo & u32::from(controller_buttons::A), 0);
+
+        // Off-screen reload also pulls trigger (button A) for reload shots.
+        bus.set_lightgun(
+            MaplePort::A,
+            LightGunInput { x: 0.5, y: 0.5, on_screen: false, trigger: false, reload: true },
+        );
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(bus.take_gun_latch(), Some(0));
+        let buttons_reload = read_u32(&ram, 0x408) & 0xFFFF;
+        assert_eq!(buttons_reload & u32::from(controller_buttons::A), 0);
+
+        // Configure Port B as Mouse and accumulate two motion deltas before poll.
+        bus.set_device_kind(MaplePort::B, PortDeviceKind::Mouse);
+        bus.push_mouse_input(MaplePort::B, mouse_buttons::LEFT, 10, -5, 0);
+        bus.push_mouse_input(MaplePort::B, mouse_buttons::LEFT, 7, -3, 1);
+        write_u32(&mut ram, 0x000, 0x8001_0001); // end_of_list, port 1, len 1
+        write_u32(&mut ram, 0x004, 0x0500);
+        write_u32(&mut ram, 0x008, (1 << 24) | (0x60 << 8) | u32::from(cmd::GETCOND));
+        write_u32(&mut ram, 0x00C, func::MOUSE);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+
+        assert_eq!(read_u32(&ram, 0x500) & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        assert_eq!(read_u32(&ram, 0x504), func::MOUSE);
+        // Active-low mouse buttons: LEFT (bit 2) is 0, RIGHT (bit 1) is 1.
+        let mbtns = read_u32(&ram, 0x508);
+        assert_eq!(mbtns & u32::from(mouse_buttons::LEFT), 0);
+        assert_ne!(mbtns & u32::from(mouse_buttons::RIGHT), 0);
+        // Axes biased by 0x200: dx = +17 -> 0x211, dy = -8 -> 0x1F8, dz = +1 -> 0x201.
+        let xy = read_u32(&ram, 0x50C);
+        assert_eq!(xy & 0xFFFF, 0x200 + 17);
+        assert_eq!((xy >> 16) & 0xFFFF, 0x200 - 8);
+        assert_eq!(read_u32(&ram, 0x510) & 0xFFFF, 0x201);
+        // Subsequent poll sees deltas reset to 0 (0x200).
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(read_u32(&ram, 0x50C), (0x200 << 16) | 0x200);
     }
 }

@@ -5,7 +5,11 @@
 //! [`identify_for_c`] so the standalone binary (`src/main.rs`), the `forge-c`
 //! shared library (`apps/dcemu-core`), the libretro dual-export library
 //! (`apps/dcemu-libretro`), and multi-core front ends share one implementation.
-#![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", all(target_os = "android", feature = "activity"))),
+    forbid(unsafe_code)
+)]
+#![cfg_attr(target_os = "macos", deny(unsafe_code))]
 
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -36,11 +40,15 @@ use dc_bus::traits::{
     BiosInterface, ControllerInput, DiscFormat, DiscIdentity, GdromDrive, MapleBusInterface,
     MaplePort, PvrBackend, PvrFrame, RumbleState, VMU_FLASH_SIZE, controller_buttons,
 };
-use dc_core::Machine;
 use dc_core::identify::{identify_binary_bytes, identify_path};
+use dc_core::{
+    KeyboardInput, LightGunInput, Machine, PortDeviceKind, mouse_buttons, read_opened_bytes,
+};
 #[cfg(feature = "hdpacks")]
 use dc_hdpacks::HdPacks;
 use dc_pvr::SoftwarePvrBackend;
+#[cfg(target_os = "macos")]
+use dc_pvr_vk::MetalBufferExport;
 use dc_pvr_vk::VulkanPvrBackend;
 #[cfg(unix)]
 use dc_pvr_vk::{DmabufFrame, SharedBufferExport, SharedFrame};
@@ -56,9 +64,11 @@ use forge_app::screen::Screen;
 use forge_app::screen::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
 };
+#[cfg(target_os = "macos")]
+use forge_app::screen::{MetalSharedBuffer, MetalSharedPicture};
 use forge_app::standalone::{
-    Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Setting, SoundFeed,
-    Start, Values, Waker,
+    Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Pointer, Setting,
+    SoundFeed, Start, Values, Waker,
 };
 
 /// Embedded brand-free Dreamcast controller diagram SVG.
@@ -98,9 +108,147 @@ pub const SETTING_CPU: usize = 11;
 pub const SETTING_PORT_A_VMU: usize = 12;
 /// Setting index: Port B VMU presence (`Off`, `On`, default `Off`).
 pub const SETTING_PORT_B_VMU: usize = 13;
+/// Setting index: Port A peripheral device (`Controller`, `Light Gun`, `Keyboard`, `Mouse`).
+pub const SETTING_PORT_A_DEVICE: usize = 14;
+/// Setting index: Port B peripheral device (`Controller`, `Light Gun`, `Keyboard`, `Mouse`).
+pub const SETTING_PORT_B_DEVICE: usize = 15;
 
 /// Base setting count before optional extras.
-const BASE_SETTINGS_COUNT: usize = 14;
+const BASE_SETTINGS_COUNT: usize = 16;
+
+/// Canonical `forge-app` key names forwarded to Maple Keyboard mode (`Console::keys`).
+/// Excludes `F1` / `Escape` so the app menu shortcut stays clean.
+const KEYBOARD_KEYS: &[&str] = &[
+    "KeyA",
+    "KeyB",
+    "KeyC",
+    "KeyD",
+    "KeyE",
+    "KeyF",
+    "KeyG",
+    "KeyH",
+    "KeyI",
+    "KeyJ",
+    "KeyK",
+    "KeyL",
+    "KeyM",
+    "KeyN",
+    "KeyO",
+    "KeyP",
+    "KeyQ",
+    "KeyR",
+    "KeyS",
+    "KeyT",
+    "KeyU",
+    "KeyV",
+    "KeyW",
+    "KeyX",
+    "KeyY",
+    "KeyZ",
+    "Digit1",
+    "Digit2",
+    "Digit3",
+    "Digit4",
+    "Digit5",
+    "Digit6",
+    "Digit7",
+    "Digit8",
+    "Digit9",
+    "Digit0",
+    "Enter",
+    "Backspace",
+    "Space",
+    "Minus",
+    "Equal",
+    "BracketLeft",
+    "BracketRight",
+    "Backslash",
+    "Semicolon",
+    "Quote",
+    "Backquote",
+    "Comma",
+    "Period",
+    "Slash",
+    "Insert",
+    "Home",
+    "PageUp",
+    "Delete",
+    "End",
+    "PageDown",
+    "ArrowRight",
+    "ArrowLeft",
+    "ArrowDown",
+    "ArrowUp",
+    "NumpadDivide",
+    "NumpadMultiply",
+    "NumpadSubtract",
+    "NumpadAdd",
+    "NumpadEnter",
+    "Numpad1",
+    "Numpad2",
+    "Numpad3",
+    "Numpad4",
+    "Numpad5",
+    "Numpad6",
+    "Numpad7",
+    "Numpad8",
+    "Numpad9",
+    "Numpad0",
+    "NumpadDecimal",
+    "ControlLeft",
+    "ShiftLeft",
+    "AltLeft",
+    "ControlRight",
+    "ShiftRight",
+    "AltRight",
+];
+
+/// Dreamcast USB HID scancodes matching [`KEYBOARD_KEYS`] indices `0..76`
+/// (indices `76..82` are modifier bits in `KeyboardInput::modifiers`).
+const KEYBOARD_HID_CODES: [u8; 76] = [
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13,
+    0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, // KeyA..KeyZ
+    0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, // Digit1..Digit0
+    0x28, 0x2A, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x49, 0x4A,
+    0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, // nav + arrows
+    0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63,
+];
+
+/// Modifier bitmasks matching [`KEYBOARD_KEYS`] indices `76..82`.
+const KEYBOARD_MOD_BITS: [u8; 6] = [
+    1 << 0, // ControlLeft
+    1 << 1, // ShiftLeft
+    1 << 2, // AltLeft
+    1 << 4, // ControlRight
+    1 << 5, // ShiftRight
+    1 << 6, // AltRight
+];
+
+fn port_device_from_setting(val: i32) -> PortDeviceKind {
+    match val {
+        1 => PortDeviceKind::LightGun,
+        2 => PortDeviceKind::Keyboard,
+        3 => PortDeviceKind::Mouse,
+        _ => PortDeviceKind::Controller,
+    }
+}
+
+fn held_keys_to_maple(held: u128) -> KeyboardInput {
+    let mut kb = KeyboardInput::default();
+    let mut slot = 0usize;
+    for (idx, &code) in KEYBOARD_HID_CODES.iter().enumerate() {
+        if ((held >> idx) & 1) != 0 && slot < kb.keys.len() {
+            kb.keys[slot] = code;
+            slot += 1;
+        }
+    }
+    for (i, &bit) in KEYBOARD_MOD_BITS.iter().enumerate() {
+        if ((held >> (KEYBOARD_HID_CODES.len() + i)) & 1) != 0 {
+            kb.modifiers |= bit;
+        }
+    }
+    kb
+}
 
 /// Dreamcast standard controller buttons (11 digital controls + analog L/R triggers).
 pub static BUTTONS: [Button; 11] = [
@@ -244,6 +392,24 @@ pub static SETTINGS: &[Setting] = &[
     ),
     setting("port_a_vmu", "Port A VMU", Values::Toggle, 1, true, true, false),
     setting("port_b_vmu", "Port B VMU", Values::Toggle, 0, true, true, false),
+    setting(
+        "port_a_device",
+        "Port A device",
+        Values::Choice(&["Controller", "Light Gun", "Keyboard", "Mouse"]),
+        0,
+        false,
+        true,
+        true,
+    ),
+    setting(
+        "port_b_device",
+        "Port B device",
+        Values::Choice(&["Controller", "Light Gun", "Keyboard", "Mouse"]),
+        0,
+        false,
+        true,
+        true,
+    ),
     #[cfg(feature = "widescreen")]
     setting(
         dc_widescreen::SETTING_NAME,
@@ -573,7 +739,7 @@ pub fn load_bytes(bytes: &[u8], start: &Start) -> Result<Box<dyn Console>, Strin
         }
     }
     machine.load_binary(bytes, id.clone())?;
-    Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir)))
+    Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir, false)))
 }
 
 /// Loads a Dreamcast disc image or binary from `path` (`Opens::Paths`).
@@ -591,19 +757,18 @@ pub fn load_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String>
                 apply_extra_setting(&mut machine, idx, val, Some(&hdpacks_dir));
             }
         }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let bytes = read_opened_bytes(path, 32 * 1024 * 1024)?;
         machine.load_binary(&bytes, id.clone())?;
-        Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir)))
+        Ok(Box::new(DcConsole::spawn(machine, id, start, hdpacks_dir, false)))
     } else {
-        let disc_id = machine.load_disc_path(path)?;
+        let disc_id = machine.load_disc_opened(path)?;
         let hdpacks_dir = start.data_dir().join("hdpacks").join(&disc_id.id);
         for idx in BASE_SETTINGS_COUNT..SETTINGS.len() {
             if let Some(&val) = start.settings().get(idx) {
                 apply_extra_setting(&mut machine, idx, val, Some(&hdpacks_dir));
             }
         }
-        Ok(Box::new(DcConsole::spawn(machine, disc_id, start, hdpacks_dir)))
+        Ok(Box::new(DcConsole::spawn(machine, disc_id, start, hdpacks_dir, true)))
     }
 }
 
@@ -630,22 +795,43 @@ struct FrameInbox {
     pending_dmabuf: Vec<DmabufFrame>,
     #[cfg(unix)]
     dmabuf_released_ids: Vec<u32>,
+    #[cfg(target_os = "macos")]
+    new_metal_buffers: Vec<MetalBufferExport>,
+    #[cfg(target_os = "macos")]
+    pending_metal: Vec<(SharedFrame, u64, u64)>,
+    #[cfg(target_os = "macos")]
+    metal_released_ids: Vec<u32>,
 }
 
 type MachineCommand = Box<dyn FnOnce(&mut Machine) + Send>;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingMouse {
+    buttons: u8,
+    dx: i16,
+    dy: i16,
+    dz: i16,
+}
 
 struct SharedState {
     gate: Mutex<GateState>,
     cvar: Condvar,
     cmd_done: Condvar,
     input: Mutex<[ControllerInput; PLAYERS]>,
+    lightgun: Mutex<LightGunInput>,
+    keyboard: Mutex<KeyboardInput>,
+    mouse: Mutex<PendingMouse>,
     rumble: Mutex<[RumbleState; PLAYERS]>,
     frame: Mutex<FrameInbox>,
     sound_feed: Mutex<Option<SoundFeed>>,
     sound_feed_dirty: AtomicBool,
     audio_drained_at: AtomicU64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     dmabuf_enabled: AtomicBool,
+    #[cfg_attr(not(unix), allow(dead_code))]
     sharing_enabled: AtomicBool,
+    #[cfg(target_os = "macos")]
+    metal_enabled: AtomicBool,
     waker: Waker,
 }
 
@@ -653,10 +839,13 @@ struct SharedState {
 /// `forge-c`, and `forge-libretro`.
 pub struct DcConsole {
     identity: DiscIdentity,
+    is_disc: bool,
     hdpacks_dir: PathBuf,
     frame_rate: f64,
     preferred_aspect: Option<f64>,
     last_size: (u32, u32),
+    port_devices: [PortDeviceKind; 2],
+    last_mouse_dot: Option<(i32, i32)>,
     present_rgba: Vec<u8>,
     vmu_a_copy: Option<Vec<u8>>,
     vmu_b_copy: Option<Vec<u8>>,
@@ -670,6 +859,12 @@ pub struct DcConsole {
     held_shared_id: Option<u32>,
     #[cfg(unix)]
     dmabuf_in_flight: VecDeque<(u32, std::os::fd::OwnedFd)>,
+    #[cfg(target_os = "macos")]
+    vk_metal_supported: bool,
+    #[cfg(target_os = "macos")]
+    metal_probed: bool,
+    #[cfg(target_os = "macos")]
+    held_metal_id: Option<u32>,
     shared: Arc<SharedState>,
     worker: Option<JoinHandle<()>>,
 }
@@ -680,7 +875,18 @@ impl DcConsole {
         identity: DiscIdentity,
         start: &Start,
         hdpacks_dir: PathBuf,
+        is_disc: bool,
     ) -> Self {
+        let port_a_dev = port_device_from_setting(
+            start.settings().get(SETTING_PORT_A_DEVICE).copied().unwrap_or(0),
+        );
+        let port_b_dev = port_device_from_setting(
+            start.settings().get(SETTING_PORT_B_DEVICE).copied().unwrap_or(0),
+        );
+        machine.set_device_kind(MaplePort::A, port_a_dev);
+        if port_b_dev != PortDeviceKind::Controller {
+            machine.set_device_kind(MaplePort::B, port_b_dev);
+        }
         let frame_rate = machine.frame_rate();
         let preferred_aspect = machine.preferred_aspect();
         #[cfg(unix)]
@@ -690,6 +896,13 @@ impl DcConsole {
             .as_any_mut()
             .downcast_mut::<VulkanPvrBackend>()
             .and_then(|vk| vk.sharing_ids());
+        #[cfg(target_os = "macos")]
+        let vk_metal_supported = machine
+            .pvr
+            .backend
+            .as_any_mut()
+            .downcast_mut::<VulkanPvrBackend>()
+            .is_some_and(|vk| vk.supports_metal_sharing());
 
         // Load persistent VMU flash images from forge-app cards storage.
         if let Ok(Some(bytes)) = start.card(0) {
@@ -712,6 +925,9 @@ impl DcConsole {
             cvar: Condvar::new(),
             cmd_done: Condvar::new(),
             input: Mutex::new([ControllerInput::default(); PLAYERS]),
+            lightgun: Mutex::new(LightGunInput::default()),
+            keyboard: Mutex::new(KeyboardInput::default()),
+            mouse: Mutex::new(PendingMouse::default()),
             rumble: Mutex::new([RumbleState::default(); PLAYERS]),
             frame: Mutex::new(FrameInbox {
                 ready: false,
@@ -728,12 +944,20 @@ impl DcConsole {
                 pending_dmabuf: Vec::new(),
                 #[cfg(unix)]
                 dmabuf_released_ids: Vec::new(),
+                #[cfg(target_os = "macos")]
+                new_metal_buffers: Vec::new(),
+                #[cfg(target_os = "macos")]
+                pending_metal: Vec::new(),
+                #[cfg(target_os = "macos")]
+                metal_released_ids: Vec::new(),
             }),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
             audio_drained_at: AtomicU64::new(0),
             dmabuf_enabled: AtomicBool::new(false),
             sharing_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            metal_enabled: AtomicBool::new(false),
             waker: start.waker().clone(),
         });
 
@@ -745,10 +969,13 @@ impl DcConsole {
 
         Self {
             identity,
+            is_disc,
             hdpacks_dir,
             frame_rate,
             preferred_aspect,
             last_size: (640, 480),
+            port_devices: [port_a_dev, port_b_dev],
+            last_mouse_dot: None,
             present_rgba: Vec::new(),
             vmu_a_copy,
             vmu_b_copy,
@@ -762,6 +989,12 @@ impl DcConsole {
             held_shared_id: None,
             #[cfg(unix)]
             dmabuf_in_flight: VecDeque::new(),
+            #[cfg(target_os = "macos")]
+            vk_metal_supported,
+            #[cfg(target_os = "macos")]
+            metal_probed: false,
+            #[cfg(target_os = "macos")]
+            held_metal_id: None,
             shared,
             worker: Some(worker),
         }
@@ -971,13 +1204,33 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             }
         }
 
-        // Apply latest controller inputs.
+        // Apply latest controller, light gun, keyboard, and mouse inputs.
         {
             let inputs = *shared.input.lock().unwrap_or_else(PoisonError::into_inner);
             machine.set_controller(MaplePort::A, inputs[0]);
             machine.set_controller(MaplePort::B, inputs[1]);
             machine.set_controller(MaplePort::C, inputs[2]);
             machine.set_controller(MaplePort::D, inputs[3]);
+            let gun = *shared.lightgun.lock().unwrap_or_else(PoisonError::into_inner);
+            let kb = *shared.keyboard.lock().unwrap_or_else(PoisonError::into_inner);
+            let mouse = {
+                let mut m = shared.mouse.lock().unwrap_or_else(PoisonError::into_inner);
+                let out = *m;
+                m.dx = 0;
+                m.dy = 0;
+                m.dz = 0;
+                out
+            };
+            for port in [MaplePort::A, MaplePort::B] {
+                match machine.maple.device_kind(port) {
+                    PortDeviceKind::LightGun => machine.set_lightgun(port, gun),
+                    PortDeviceKind::Keyboard => machine.set_keyboard(port, kb),
+                    PortDeviceKind::Mouse => {
+                        machine.push_mouse_input(port, mouse.buttons, mouse.dx, mouse.dy, mouse.dz);
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Step one full Dreamcast video frame.
@@ -1007,9 +1260,46 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
         // no CPU-side VMU LCD overlay needs compositing; else RGBA CPU copy).
         let needs_cpu_overlay =
             machine.extras.vmu_overlay.as_ref().is_some_and(|overlay| overlay.enabled());
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut used_shared = false;
+        #[cfg(target_os = "macos")]
+        if !needs_cpu_overlay && shared.metal_enabled.load(Ordering::Acquire) {
+            let released = {
+                let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut f.metal_released_ids)
+            };
+            if let Some(vk) = machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>() {
+                if !vk.has_3d_frame() {
+                    let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
+                }
+                match vk.present_metal(released) {
+                    Ok(opt) => {
+                        used_shared = true;
+                        if let Some(present) = opt {
+                            let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                            if !present.new_buffers.is_empty() {
+                                f.new_metal_buffers = present.new_buffers;
+                                f.pending_metal.clear();
+                                f.metal_released_ids.clear();
+                            }
+                            f.pending_metal.push((
+                                present.frame,
+                                present.ready_value,
+                                present.released_value,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "macOS Metal zero-copy sharing unavailable ({e}), falling back to copy"
+                        );
+                        shared.metal_enabled.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
         #[cfg(unix)]
-        if !needs_cpu_overlay {
+        if !used_shared && !needs_cpu_overlay {
             if shared.dmabuf_enabled.load(Ordering::Acquire) {
                 let released = {
                     let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1075,9 +1365,33 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                 }
             }
         }
-        let _ = needs_cpu_overlay;
         if !used_shared {
-            machine.capture_frame(&mut frame_buf);
+            let direct_vk = if !needs_cpu_overlay
+                && let Some(vk) =
+                    machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>()
+                && vk.has_3d_frame()
+            {
+                let (w, h) = vk.output_dimensions();
+                let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                if needed > 0 {
+                    frame_buf.rgba.resize(needed, 0);
+                    match vk.read_frame_rgba_into(&mut frame_buf.rgba) {
+                        Ok((rw, rh)) => {
+                            frame_buf.width = rw;
+                            frame_buf.height = rh;
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !direct_vk {
+                machine.capture_frame(&mut frame_buf);
+            }
             let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             f.width = frame_buf.width;
             f.height = frame_buf.height;
@@ -1162,6 +1476,83 @@ impl Console for DcConsole {
         &ANALOG
     }
 
+    fn uses_mouse(&self) -> bool {
+        self.port_devices
+            .iter()
+            .any(|&d| matches!(d, PortDeviceKind::LightGun | PortDeviceKind::Mouse))
+    }
+
+    fn controller(&self) -> Option<String> {
+        (self.port_devices[0] == PortDeviceKind::LightGun).then(|| "gun".to_owned())
+    }
+
+    fn set_pointer(&mut self, pointer: Pointer) {
+        let (w, h) = self.last_size;
+        let (x, y, on_screen) = match pointer.dot {
+            Some((px, py))
+                if w > 0 && h > 0 && px >= 0 && py >= 0 && px < w as i32 && py < h as i32 =>
+            {
+                (
+                    (px as f32 / w as f32).clamp(0.0, 1.0),
+                    (py as f32 / h as f32).clamp(0.0, 1.0),
+                    true,
+                )
+            }
+            _ => (0.5, 0.5, false),
+        };
+        {
+            let mut gun = self.shared.lightgun.lock().unwrap_or_else(PoisonError::into_inner);
+            *gun = LightGunInput {
+                x,
+                y,
+                on_screen: on_screen && !pointer.buttons[1],
+                trigger: pointer.buttons[0],
+                reload: pointer.buttons[1],
+            };
+        }
+        let (dx, dy) = match (self.last_mouse_dot, pointer.dot) {
+            (Some((lx, ly)), Some((px, py))) => {
+                ((px - lx).clamp(-511, 511) as i16, (py - ly).clamp(-511, 511) as i16)
+            }
+            _ => (0, 0),
+        };
+        self.last_mouse_dot = pointer.dot;
+        let mut btns = 0u8;
+        if pointer.buttons[0] {
+            btns |= mouse_buttons::LEFT;
+        }
+        if pointer.buttons[1] {
+            btns |= mouse_buttons::RIGHT;
+        }
+        let mut m = self.shared.mouse.lock().unwrap_or_else(PoisonError::into_inner);
+        m.buttons = btns;
+        m.dx = m.dx.saturating_add(dx).clamp(-511, 511);
+        m.dy = m.dy.saturating_add(dy).clamp(-511, 511);
+    }
+
+    fn keys(&self) -> &'static [&'static str] {
+        KEYBOARD_KEYS
+    }
+
+    fn set_keys(&mut self, held: u128) {
+        let kb = held_keys_to_maple(held);
+        *self.shared.keyboard.lock().unwrap_or_else(PoisonError::into_inner) = kb;
+    }
+
+    fn changes_discs(&self) -> bool {
+        self.is_disc
+    }
+
+    fn insert_disc_at(&mut self, path: &Path) -> Result<(), String> {
+        if !self.is_disc {
+            return Err("this game is not a disc image".into());
+        }
+        let owned = path.to_path_buf();
+        let new_id = self.with_machine(move |m| m.swap_disc_path(&owned))?;
+        self.identity = new_id;
+        Ok(())
+    }
+
     fn rumbles(&self) -> bool {
         true
     }
@@ -1212,6 +1603,14 @@ impl Console for DcConsole {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if screen.supports_metal_sharing() && !self.metal_probed {
+            self.metal_probed = true;
+            if self.vk_metal_supported {
+                self.shared.metal_enabled.store(true, Ordering::Release);
+                log::info!("macOS zero-copy Metal GPU buffer sharing enabled");
+            }
+        }
         #[cfg(unix)]
         if screen.accepts_dmabuf() && !self.dmabuf_probed {
             self.dmabuf_probed = true;
@@ -1260,6 +1659,74 @@ impl Console for DcConsole {
                 Some(sz)
             }
         };
+
+        #[cfg(target_os = "macos")]
+        let (new_metal_bufs, metal_q) = {
+            let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut f.new_metal_buffers), std::mem::take(&mut f.pending_metal))
+        };
+
+        #[cfg(target_os = "macos")]
+        if (!new_metal_bufs.is_empty() || !metal_q.is_empty()) && screen.supports_metal_sharing() {
+            let mut ok = Ok(());
+            if !new_metal_bufs.is_empty() {
+                let mut exported = Vec::with_capacity(new_metal_bufs.len());
+                for b in new_metal_bufs {
+                    // SAFETY: `VulkanPvrBackend` keeps the exported `MTLBuffer` and
+                    // `MTLSharedEvent` ring alive until `share_metal` retains them.
+                    #[allow(unsafe_code)]
+                    let wrapped = unsafe {
+                        MetalSharedBuffer::from_raw(
+                            b.id,
+                            b.mtl_buffer.as_ptr(),
+                            b.size,
+                            b.ready_event.as_ptr(),
+                            b.released_event.as_ptr(),
+                        )
+                    };
+                    if let Some(buf) = wrapped {
+                        exported.push(buf);
+                    } else {
+                        ok = Err("null Metal object handle exported from Vulkan".into());
+                        break;
+                    }
+                }
+                if ok.is_ok() {
+                    self.held_metal_id = None;
+                    ok = screen.share_metal(exported);
+                }
+            }
+            if ok.is_ok() {
+                let mut released = Vec::new();
+                for (frame, ready_value, released_value) in metal_q {
+                    let pic = MetalSharedPicture {
+                        id: frame.id,
+                        size: frame.size,
+                        offset: frame.offset as u32,
+                        stride: frame.stride,
+                        ready_value,
+                        released_value,
+                    };
+                    if screen.show_metal(pic).is_ok() {
+                        if let Some(old) = self.held_metal_id.replace(frame.id)
+                            && old != frame.id
+                        {
+                            released.push(old);
+                        }
+                        self.last_size = frame.size;
+                    } else {
+                        self.shared.metal_enabled.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                if !released.is_empty() {
+                    let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    f.metal_released_ids.extend(released);
+                }
+            } else {
+                self.shared.metal_enabled.store(false, Ordering::Release);
+            }
+        }
 
         #[cfg(unix)]
         if !dmabuf_q.is_empty() && screen.accepts_dmabuf() {
@@ -1356,6 +1823,11 @@ impl Console for DcConsole {
         }
 
         if let Some((w, h)) = shown_cpu {
+            #[cfg(target_os = "macos")]
+            if let Some(old_id) = self.held_metal_id.take() {
+                let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                f.metal_released_ids.push(old_id);
+            }
             #[cfg(unix)]
             if let Some(old_id) = self.held_shared_id.take() {
                 let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1395,6 +1867,18 @@ impl Console for DcConsole {
     }
 
     fn set(&mut self, setting: usize, value: i32) {
+        if setting == SETTING_PORT_A_DEVICE || setting == SETTING_PORT_B_DEVICE {
+            let kind = port_device_from_setting(value);
+            let (idx, port) = if setting == SETTING_PORT_A_DEVICE {
+                (0, MaplePort::A)
+            } else {
+                (1, MaplePort::B)
+            };
+            self.port_devices[idx] = kind;
+            self.last_mouse_dot = None;
+            self.with_machine(move |m| m.set_device_kind(port, kind));
+            return;
+        }
         if setting == SETTING_DISC_SPEED {
             let speed = if value == 1 { DiscSpeed::Fast } else { DiscSpeed::Console };
             self.with_machine(move |m| m.gdrom.set_speed(speed));
@@ -1623,5 +2107,52 @@ mod tests {
             "drop while paused took too long: {:?}",
             t2.elapsed()
         );
+    }
+
+    #[test]
+    fn keyboard_scancode_mapping_and_lightgun_mouse_console_modes() {
+        // Verify keyboard table has no F1/Escape conflict and maps HID codes + modifiers cleanly.
+        assert!(!KEYBOARD_KEYS.contains(&"F1"));
+        assert!(!KEYBOARD_KEYS.contains(&"Escape"));
+        assert_eq!(KEYBOARD_KEYS.len(), KEYBOARD_HID_CODES.len() + KEYBOARD_MOD_BITS.len());
+
+        let idx_a = KEYBOARD_KEYS.iter().position(|&k| k == "KeyA").unwrap();
+        let idx_enter = KEYBOARD_KEYS.iter().position(|&k| k == "Enter").unwrap();
+        let idx_lshift = KEYBOARD_KEYS.iter().position(|&k| k == "ShiftLeft").unwrap();
+        let kb =
+            held_keys_to_maple((1u128 << idx_a) | (1u128 << idx_enter) | (1u128 << idx_lshift));
+        assert_eq!(kb.keys[0], 0x04); // 'A'
+        assert_eq!(kb.keys[1], 0x28); // Enter
+        assert_eq!(kb.keys[2], 0x00);
+        assert_eq!(kb.modifiers, 1 << 1); // ShiftLeft
+
+        // Live switching Port A to Light Gun enables mouse + touch "gun" layout and pointer aim.
+        let mut settings = vec![0i32; SETTINGS.len()];
+        settings[SETTING_GPU] = 2; // Software
+        settings[SETTING_CPU] = 2; // Interpreter
+        let start = Start::for_tests(&settings);
+        let mut console = load_bytes(&[0xFE, 0xAF, 0x09, 0x00], &start).expect("load_bytes");
+
+        assert!(!console.uses_mouse());
+        assert_eq!(console.controller(), None);
+        assert!(!console.changes_discs());
+
+        console.set(SETTING_PORT_A_DEVICE, 1); // Light Gun
+        assert!(console.uses_mouse());
+        assert_eq!(console.controller().as_deref(), Some("gun"));
+        console.set_pointer(Pointer { dot: Some((320, 240)), buttons: [true, false] });
+        console.set_pointer(Pointer { dot: Some((320, 240)), buttons: [false, true] });
+
+        console.set(SETTING_PORT_A_DEVICE, 3); // Mouse
+        assert!(console.uses_mouse());
+        assert_eq!(console.controller(), None);
+        console.set_pointer(Pointer { dot: Some((100, 100)), buttons: [true, false] });
+        console.set_pointer(Pointer { dot: Some((115, 92)), buttons: [false, true] });
+
+        console.set(SETTING_PORT_A_DEVICE, 2); // Keyboard
+        assert!(!console.uses_mouse());
+        console.set_keys((1u128 << idx_a) | (1u128 << idx_lshift));
+
+        drop(console);
     }
 }

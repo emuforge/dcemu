@@ -27,6 +27,39 @@ pub enum PortDeviceKind {
     Mouse,
 }
 
+/// Dreamcast Maple Mouse active-high button bitmasks (inverted to active-low on wire).
+pub mod mouse_buttons {
+    /// Button C / Thumb button (wire bit 0).
+    pub const THUMB: u8 = 1 << 0;
+    /// Right mouse button (wire bit 1).
+    pub const RIGHT: u8 = 1 << 1;
+    /// Left mouse button (wire bit 2).
+    pub const LEFT: u8 = 1 << 2;
+    /// Side / Middle mouse button (wire bit 3).
+    pub const MIDDLE: u8 = 1 << 3;
+}
+
+/// Aimed screen coordinates and trigger/reload state for Dreamcast Light Gun mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightGunInput {
+    /// Normalized horizontal aim in `[0.0, 1.0]` (`0.0` = left edge, `1.0` = right edge).
+    pub x: f32,
+    /// Normalized vertical aim in `[0.0, 1.0]` (`0.0` = top edge, `1.0` = bottom edge).
+    pub y: f32,
+    /// True when aimed inside the active picture; `false` triggers off-screen reload.
+    pub on_screen: bool,
+    /// True when the main trigger (button A) is pressed.
+    pub trigger: bool,
+    /// True when the off-screen reload button (right-click / touch RELOAD) is pressed.
+    pub reload: bool,
+}
+
+impl Default for LightGunInput {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, on_screen: false, trigger: false, reload: false }
+    }
+}
+
 /// Keyboard state for Maple Keyboard peripheral mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyboardInput {
@@ -134,9 +167,11 @@ impl PortDeviceKind {
 }
 
 /// Processes a Maple command targeted at a main peripheral (`recipient & 0x20 != 0`).
+#[allow(clippy::too_many_arguments)]
 pub fn handle_main_command(
     kind: PortDeviceKind,
     input: &ControllerInput,
+    lightgun: &LightGunInput,
     keyboard: &KeyboardInput,
     mouse: &mut MouseInput,
     command: u8,
@@ -158,7 +193,12 @@ pub fn handle_main_command(
             let req_func = params.first().copied().unwrap_or(0);
             if req_func == func::CONTROLLER && (info.functions & func::CONTROLLER) != 0 {
                 // Buttons are active-low on the Maple wire (0 = pressed, 1 = released).
-                let active_low_buttons = !input.buttons;
+                // In Light Gun mode, both main trigger and off-screen reload fire button A.
+                let mut buttons = input.buttons;
+                if kind == PortDeviceKind::LightGun && (lightgun.trigger || lightgun.reload) {
+                    buttons |= dc_bus::traits::controller_buttons::A;
+                }
+                let active_low_buttons = !buttons;
                 let word1 = u32::from(active_low_buttons)
                     | (u32::from(input.r_trigger) << 16)
                     | (u32::from(input.l_trigger) << 24);

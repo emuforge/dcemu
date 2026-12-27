@@ -34,9 +34,12 @@ use dc_bus::traits::{
     AicaInterface, BiosInterface, BiosSyscall, ControllerInput, DiscIdentity, GdromDrive,
     MapleBusInterface, MaplePort, PvrBackend, PvrFrame, RumbleState,
 };
-use dc_gdrom::Gdrom;
+use dc_gdrom::iso9660::identify_disc;
+pub use dc_gdrom::read_opened_bytes;
+use dc_gdrom::{ForgeDiscSource, Gdrom, detect_format};
 use dc_holly::{Holly, HollyEvent};
 use dc_maple::MapleBus;
+pub use dc_maple::{KeyboardInput, LightGunInput, MouseInput, PortDeviceKind, mouse_buttons};
 use dc_pvr::{
     Pvr, SoftwarePvrBackend, reg_offset, vram_64_to_32_offset, vram_read_u8_32, vram_read_u8_64,
     vram_read_u16_32, vram_read_u16_64, vram_read_u32_32, vram_read_u32_64, vram_write_u8_32,
@@ -337,6 +340,44 @@ impl Machine {
         Ok(id)
     }
 
+    /// Mounts a Dreamcast disc image through `forge_disc::opened` (local path,
+    /// Android SAF grant, or `emuserver` / `provide_sources` virtual stream)
+    /// strictly read-only and boots it via the built-in HLE BIOS.
+    ///
+    /// # Errors
+    /// Returns an error if the disc cannot be opened or booted.
+    pub fn load_disc_opened(&mut self, path: &Path) -> Result<DiscIdentity, String> {
+        let id = self.gdrom.mount_opened(path)?;
+        self.reset();
+        if self.external_bios.is_none() {
+            let boot = {
+                let disc = self
+                    .gdrom
+                    .disc_mut()
+                    .ok_or_else(|| "mounted disc source unexpectedly missing".to_owned())?;
+                boot_disc(disc, &mut self.ram)?
+            };
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.apply_boot_result(&boot);
+        }
+        Ok(id)
+    }
+
+    /// Simulates opening the GD-ROM lid for 2 seconds of console time (`400_000_000`
+    /// SH-4 cycles) and mounting a replacement disc from `path` via `forge_disc::opened`
+    /// (multi-disc swap supporting local paths, Android SAF, and virtual streams).
+    ///
+    /// # Errors
+    /// Returns an error if the replacement disc cannot be opened or identified.
+    pub fn swap_disc_path(&mut self, path: &Path) -> Result<DiscIdentity, String> {
+        const LID_OPEN_CYCLES: u64 = 400_000_000;
+        let mut source = ForgeDiscSource::open_opened(path)?;
+        let format = detect_format(path);
+        let id = identify_disc(&mut source, format)?;
+        self.gdrom.swap_disc(Box::new(source), id.clone(), LID_OPEN_CYCLES);
+        Ok(id)
+    }
+
     /// Loads a standalone executable (`.elf` or raw `.bin`) into Main RAM and
     /// initializes SH-4 state for immediate execution.
     ///
@@ -395,6 +436,68 @@ impl Machine {
         self.maple.set_controller(port, input);
     }
 
+    /// Sets the attached Maple main peripheral kind on `port`.
+    pub fn set_device_kind(&mut self, port: MaplePort, kind: PortDeviceKind) {
+        self.maple.set_device_kind(port, kind);
+    }
+
+    /// Updates Dreamcast Light Gun aim and trigger/reload state on `port`.
+    pub fn set_lightgun(&mut self, port: MaplePort, gun: LightGunInput) {
+        self.maple.set_lightgun(port, gun);
+    }
+
+    /// Updates Dreamcast Keyboard state on `port`.
+    pub fn set_keyboard(&mut self, port: MaplePort, keyboard: KeyboardInput) {
+        self.maple.set_keyboard(port, keyboard);
+    }
+
+    /// Updates Dreamcast Mouse buttons and accumulates relative motion deltas on `port`.
+    pub fn push_mouse_input(&mut self, port: MaplePort, buttons: u8, dx: i16, dy: i16, dz: i16) {
+        self.maple.push_mouse_input(port, buttons, dx, dy, dz);
+    }
+
+    /// Latches the aimed beam coordinates for Light Gun port `port_idx` into
+    /// PowerVR2 `SPG_TRIGGER_POS` (`0x005F_80C4`) and raises `HBLANK_IN` when
+    /// `SPG_HBLANK_INT` is configured for external trigger mode.
+    fn latch_lightgun_spg(&mut self, port_idx: usize) {
+        let Some(port) = self.maple.ports.get(port_idx) else {
+            return;
+        };
+        let gun = port.lightgun;
+        let trig_idx = (reg_offset::SPG_TRIGGER_POS as usize) >> 2;
+        if gun.on_screen && !gun.reload {
+            let vo_startx_raw = self.pvr.regs[(reg_offset::VO_STARTX as usize) >> 2] & 0x3FF;
+            let vo_startx = if vo_startx_raw != 0 { vo_startx_raw } else { 168 };
+            let vo_starty_raw = self.pvr.regs[(reg_offset::VO_STARTY as usize) >> 2];
+            let f1 = vo_starty_raw & 0x3FF;
+            let f2 = (vo_starty_raw >> 16) & 0x3FF;
+            let vo_starty = if self.pvr.field_num && f2 != 0 {
+                f2
+            } else if f1 != 0 {
+                f1
+            } else {
+                40
+            };
+            let spg_control = self.pvr.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
+            let spg_load = self.pvr.regs[(reg_offset::SPG_LOAD as usize) >> 2];
+            let interlace = (spg_control & (1 << 4)) != 0;
+            let vcount = (spg_load >> 16) & 0x3FF;
+            let active_w = 640.0f32;
+            let active_h = if !interlace && vcount >= 480 { 480.0f32 } else { 240.0f32 };
+            let h = (vo_startx + (gun.x.clamp(0.0, 1.0) * active_w).round() as u32).min(0x3FF);
+            let v = (vo_starty + (gun.y.clamp(0.0, 1.0) * active_h).round() as u32).min(0x3FF);
+            self.pvr.regs[trig_idx] = (v << 16) | h;
+
+            let spg_hblank_int = self.pvr.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
+            if ((spg_hblank_int >> 12) & 0x3) == 1 {
+                self.holly.irq.raise_normal(istnrm::HBLANK_IN);
+            }
+        } else {
+            // Aimed off-screen (or reload pressed): photodiode does not see the beam.
+            self.pvr.regs[trig_idx] = 0;
+        }
+    }
+
     /// Returns Puru Puru rumble intensity for Maple port `port`.
     #[must_use]
     pub fn rumble(&self, port: MaplePort) -> RumbleState {
@@ -428,6 +531,9 @@ impl Machine {
                 HollyEvent::MapleDma { mdstar } => {
                     self.invalidate_maple_recv_buffers(mdstar);
                     self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
+                    if let Some(port_idx) = self.maple.take_gun_latch() {
+                        self.latch_lightgun_spg(port_idx);
+                    }
                     self.holly.sb_mdst = 0;
                     self.telemetry.maple_dmas += 1;
                 }
@@ -1242,5 +1348,48 @@ mod tests {
 
         machine.load_state(&state).expect("reload");
         assert_eq!(machine.frame_count, 1);
+    }
+
+    #[test]
+    fn maple_lightgun_pattern2_latches_spg_trigger_pos_and_offscreen_clears() {
+        let mut machine = Machine::new_software(PowerOn::default());
+        let mut dummy_irq = dc_holly::HollyIrq::default();
+        // Configure standard 640x480 VGA SPG timing with VO_STARTX=168, VO_STARTY=40,
+        // and external-trigger HBLANK_IN mode (SPG_HBLANK_INT[13:12] = 1).
+        machine.pvr.write_reg(reg_offset::VO_STARTX, 168, &mut dummy_irq);
+        machine.pvr.write_reg(reg_offset::VO_STARTY, (40 << 16) | 40, &mut dummy_irq);
+        machine.pvr.write_reg(reg_offset::SPG_HBLANK_INT, 1 << 12, &mut dummy_irq);
+
+        machine.set_device_kind(MaplePort::A, PortDeviceKind::LightGun);
+        machine.set_lightgun(
+            MaplePort::A,
+            LightGunInput { x: 0.5, y: 0.25, on_screen: true, trigger: true, reload: false },
+        );
+
+        // Write Maple Pattern 2 (Light Gun arm) descriptor at Main RAM 0x0000_0100.
+        write_slice_le(&mut machine.ram, 0x100, 4, 0x8000_0200);
+        // Trigger Maple DMA via HOLLY registers (SB_MDSTAR=0x0C00_0100, SB_MDEN=1, SB_MDST=1).
+        machine.holly.write_u32(0x005F_6C04, 0x0C00_0100);
+        machine.holly.write_u32(0x005F_6C14, 1);
+        machine.holly.write_u32(0x005F_6C18, 1);
+        machine.service_holly_events();
+
+        let trig = machine.pvr.read_reg(reg_offset::SPG_TRIGGER_POS);
+        let h = trig & 0x3FF;
+        let v = (trig >> 16) & 0x3FF;
+        assert_eq!(h, 168 + 320); // 0.5 * 640
+        assert_eq!(v, 40 + 120); // 0.25 * 480
+        assert_ne!(machine.holly.irq.istnrm & istnrm::HBLANK_IN, 0);
+
+        // Off-screen reload clears SPG_TRIGGER_POS to 0 (no beam hit).
+        machine.holly.irq.istnrm = 0;
+        machine.set_lightgun(
+            MaplePort::A,
+            LightGunInput { x: 0.5, y: 0.25, on_screen: true, trigger: false, reload: true },
+        );
+        machine.holly.write_u32(0x005F_6C18, 1);
+        machine.service_holly_events();
+        assert_eq!(machine.pvr.read_reg(reg_offset::SPG_TRIGGER_POS), 0);
+        assert_eq!(machine.holly.irq.istnrm & istnrm::HBLANK_IN, 0);
     }
 }

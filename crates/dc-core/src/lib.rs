@@ -654,9 +654,7 @@ impl Machine {
                     ta_word_len: &mut self.ta_word_len,
                     dirty_ram_ranges: &mut self.dirty_ram_ranges,
                 };
-                if !self.cpu.mmu.enabled()
-                    && let Some(jit) = self.jit.as_mut()
-                {
+                if let Some(jit) = self.jit.as_mut() {
                     let until = self.cpu.cycles.wrapping_add(chunk);
                     jit.run(&mut self.cpu, &mut bus, until);
                 } else {
@@ -692,9 +690,7 @@ impl Machine {
             if self.gdrom.is_cdda_playing() {
                 self.cdda_scratch.clear();
                 self.gdrom.drain_cdda_audio(&mut self.cdda_scratch);
-                for pair in self.cdda_scratch.as_chunks::<2>().0 {
-                    self.aica.set_cdda_sample(pair[0], pair[1]);
-                }
+                self.aica.push_cdda_samples(&self.cdda_scratch);
             }
             self.aica.step_to(now, &mut self.holly.irq);
         }
@@ -1101,33 +1097,51 @@ impl forge_sh4::Bus for SystemBus<'_> {
             cpu.pc = cpu.pr;
 
             // Record Main RAM destination written by the syscall for JIT SMC safety.
-            // When MMU is disabled (`!cpu.mmu.enabled()`), record physical ranges for JIT.
-            if !cpu.mmu.enabled() {
-                match syscall {
-                    BiosSyscall::GdromMisc => {
-                        if let Some(dst_va) = gdc_p_va
-                            && self.bios.gdc.last_bytes_transferred > 0
-                        {
-                            self.dirty_ram_ranges
-                                .push((dst_va & PHYS_MASK, self.bios.gdc.last_bytes_transferred));
-                        }
-                    }
-                    BiosSyscall::FlashRom => {
-                        if r7 == 0 {
-                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, 8));
-                        } else if r7 == 1 && r6 > 0 {
-                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, r6));
-                        }
-                    }
-                    BiosSyscall::SysInfo => {
-                        if r7 == 0 {
-                            self.dirty_ram_ranges.push((MAIN_RAM_BASE + 0x68, 0x100));
-                        } else if r7 == 2 {
-                            self.dirty_ram_ranges.push((r5 & PHYS_MASK, 704));
-                        }
-                    }
-                    _ => {}
+            let mut record_dirty = |va: u32, len: u32| {
+                if len == 0 {
+                    return;
                 }
+                if !cpu.mmu.enabled() {
+                    self.dirty_ram_ranges.push((va & PHYS_MASK, len));
+                    return;
+                }
+                // Translate each 1 KiB page so P0/P3 mapped syscall destinations invalidate
+                // any compiled JIT blocks backed by those physical RAM pages.
+                let mut cur = va;
+                let mut rem = len;
+                while rem > 0 {
+                    let page_rem = 1024 - (cur & 0x3FF);
+                    let chunk = rem.min(page_rem);
+                    if let Ok(phys) = cpu.translate_va(cur, true) {
+                        self.dirty_ram_ranges.push((phys & PHYS_MASK, chunk));
+                    }
+                    cur = cur.wrapping_add(chunk);
+                    rem -= chunk;
+                }
+            };
+            match syscall {
+                BiosSyscall::GdromMisc => {
+                    if let Some(dst_va) = gdc_p_va
+                        && self.bios.gdc.last_bytes_transferred > 0
+                    {
+                        record_dirty(dst_va, self.bios.gdc.last_bytes_transferred);
+                    }
+                }
+                BiosSyscall::FlashRom => {
+                    if r7 == 0 {
+                        record_dirty(r5, 8);
+                    } else if r7 == 1 && r6 > 0 {
+                        record_dirty(r5, r6);
+                    }
+                }
+                BiosSyscall::SysInfo => {
+                    if r7 == 0 {
+                        self.dirty_ram_ranges.push((MAIN_RAM_BASE + 0x68, 0x100));
+                    } else if r7 == 2 {
+                        record_dirty(r5, 704);
+                    }
+                }
+                _ => {}
             }
             return true;
         }

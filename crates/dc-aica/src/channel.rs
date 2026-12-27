@@ -655,9 +655,6 @@ impl Channel {
                 }
             }
             EgState::Decay1 => {
-                let eff = self.effective_rate(self.d1r);
-                let step = eg_decay_step(eff);
-                self.eg_level = self.eg_level.saturating_add(step).min(EG_SILENT);
                 let dl_target = if self.dl >= 31 {
                     EG_SILENT
                 } else {
@@ -665,6 +662,13 @@ impl Channel {
                 };
                 if self.eg_level >= dl_target {
                     self.eg_state = EgState::Decay2;
+                } else {
+                    let eff = self.effective_rate(self.d1r);
+                    let step = eg_decay_step(eff);
+                    self.eg_level = self.eg_level.saturating_add(step).min(dl_target);
+                    if self.eg_level >= dl_target {
+                        self.eg_state = EgState::Decay2;
+                    }
                 }
             }
             EgState::Decay2 => {

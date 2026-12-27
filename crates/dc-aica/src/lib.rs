@@ -7,6 +7,8 @@ pub mod channel;
 pub mod dsp;
 pub mod tables;
 
+use std::collections::VecDeque;
+
 use dc_bus::clock::{AUDIO_HZ, Cycle, SH4_HZ};
 use dc_bus::irq::{IrqController, istext};
 use dc_bus::map::AICA_RAM_SIZE;
@@ -633,6 +635,8 @@ pub struct Aica {
     pub sample_accum: u64,
     /// Internal registers, 64 channels, 128-step DSP, timers, and IRQ controllers.
     state: AicaState,
+    /// Per-sample stereo CD-DA queue fed by GD-ROM before each `step_to`.
+    cdda_queue: VecDeque<(i16, i16)>,
     /// Generated interleaved stereo PCM samples awaiting drain.
     audio_buf: Vec<i16>,
 }
@@ -656,6 +660,7 @@ impl Aica {
             last_cycle: 0,
             sample_accum: 0,
             state: AicaState::new(),
+            cdda_queue: VecDeque::with_capacity(2048),
             audio_buf: Vec::with_capacity(2048),
         }
     }
@@ -669,6 +674,7 @@ impl Aica {
         self.last_cycle = 0;
         self.sample_accum = 0;
         self.state.reset();
+        self.cdda_queue.clear();
         self.audio_buf.clear();
     }
 
@@ -677,6 +683,18 @@ impl Aica {
     pub fn set_cdda_sample(&mut self, left: i16, right: i16) {
         self.state.dsp.exts[0] = left;
         self.state.dsp.exts[1] = right;
+    }
+
+    /// Enqueues interleaved stereo 44.1 kHz CD-DA samples from GD-ROM so each
+    /// 44.1 kHz AICA sample step consumes its own stereo pair into `EXTS[0..1]`.
+    pub fn push_cdda_samples(&mut self, interleaved: &[i16]) {
+        const MAX_CDDA_QUEUE: usize = 4096;
+        for pair in interleaved.as_chunks::<2>().0 {
+            if self.cdda_queue.len() >= MAX_CDDA_QUEUE {
+                self.cdda_queue.pop_front();
+            }
+            self.cdda_queue.push_back((pair[0], pair[1]));
+        }
     }
 
     /// Returns `true` if AICA is asserting its external SH-4 HOLLY interrupt line (`ISTEXT[1]`).
@@ -767,7 +785,12 @@ impl Aica {
         // 4. Update SH-4 HOLLY external AICA IRQ line.
         irqs.set_external(istext::AICA, self.state.sh4_irq_pending());
 
-        // 5. Synthesize one 44.1 kHz stereo sample (64 channels + 128-step DSP + CDDA EXTS).
+        // 5. Pop the next queued CD-DA stereo sample (if any) into EXTS[0..1], then
+        // synthesize one 44.1 kHz stereo sample (64 channels + 128-step DSP + CDDA EXTS).
+        if let Some((cdda_l, cdda_r)) = self.cdda_queue.pop_front() {
+            self.state.dsp.exts[0] = cdda_l;
+            self.state.dsp.exts[1] = cdda_r;
+        }
         let (left, right) = self.state.synthesize_sample(&mut self.wave_ram);
         self.audio_buf.push(left);
         self.audio_buf.push(right);
@@ -1434,5 +1457,66 @@ mod tests {
         }
         assert_eq!(crate::tables::eg_decay_step(8), crate::tables::eg_decay_step(4) * 2);
         assert_eq!(crate::tables::eg_decay_step(60), 0x03FF_0000);
+    }
+
+    #[test]
+    fn decay1_clamps_to_dl_zero_for_streaming_bgm_channels() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Constant +16000 16-bit PCM ring buffer (matching CRI ADX / Sega Manatee BGM streaming).
+        for i in 0..32 {
+            let off = 0x8000 + i * 2;
+            aica.wave_ram[off..off + 2].copy_from_slice(&16_000i16.to_le_bytes());
+        }
+
+        // Standard Katana / CRI ADX streaming slot configuration:
+        // AR=31 (instant attack), D1R=31 (fastest decay 1), D2R=0 (infinite sustain),
+        // DL=0 (sustain at 0 dB full volume), KRS=15, RR=31.
+        aica.write_reg(0x04, 4, 0x8000, 0);
+        aica.write_reg(0x08, 4, 0, 0);
+        aica.write_reg(0x0C, 4, 32, 0);
+        aica.write_reg(0x10, 4, 0x07DF, 0); // D2R=0, D1R=31, AR=31
+        aica.write_reg(0x14, 4, 0x3C1F, 0); // KRS=15, DL=0, RR=31
+        aica.write_reg(0x24, 4, 0x0F00, 0); // DISDL=15, center
+        aica.write_reg(0x28, 4, 0x0020, 0); // TL=0, LPOFF=1
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14) | (1 << 9), 0); // KYONEX|KYONB|LPCTL
+
+        step_samples(&mut aica, &mut irqs, 128);
+        let mut out = Vec::new();
+        aica.drain_audio(&mut out);
+
+        // Channel must transition cleanly to Decay2 at 0 dB (eg_level == 0), never overshooting
+        // to EG_SILENT on sample 1.
+        assert_eq!(aica.channels()[0].eg_state, crate::channel::EgState::Decay2);
+        assert_eq!(aica.channels()[0].eg_level, 0);
+        let last_l = out[out.len() - 2];
+        assert!(
+            last_l >= 7_500,
+            "streaming BGM slot with D1R=31, DL=0, D2R=0 must sustain at full volume, got {last_l}"
+        );
+    }
+
+    #[test]
+    fn cdda_queue_feeds_distinct_samples_per_tick() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Route EXTS[0] hard left, EXTS[1] hard right at full send level.
+        aica.write_reg(0x2040, 4, 0x0F1F, 0);
+        aica.write_reg(0x2044, 4, 0x0F0F, 0);
+
+        aica.push_cdda_samples(&[4000, -4000, 12_000, -12_000, -8000, 8000]);
+        step_samples(&mut aica, &mut irqs, 3);
+        let mut out = Vec::new();
+        aica.drain_audio(&mut out);
+        assert_eq!(out.len(), 6);
+        // Each tick must reflect its own queued CD-DA stereo pair (halved by 6 dB mixer headroom).
+        assert!((out[0] - 2000).abs() <= 4, "sample 0 L mismatch: {}", out[0]);
+        assert!((out[1] + 2000).abs() <= 4, "sample 0 R mismatch: {}", out[1]);
+        assert!((out[2] - 6000).abs() <= 4, "sample 1 L mismatch: {}", out[2]);
+        assert!((out[3] + 6000).abs() <= 4, "sample 1 R mismatch: {}", out[3]);
+        assert!((out[4] + 4000).abs() <= 4, "sample 2 L mismatch: {}", out[4]);
+        assert!((out[5] - 4000).abs() <= 4, "sample 2 R mismatch: {}", out[5]);
     }
 }

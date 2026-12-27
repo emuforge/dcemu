@@ -118,7 +118,9 @@ pub fn parse_ip_bin_header(header: &[u8]) -> Result<DiscIdentity, String> {
         return Err("IP.BIN missing SEGA SEGAKATANA hardware identifier".into());
     }
     let trim = |range: std::ops::Range<usize>| -> String {
-        String::from_utf8_lossy(&header[range]).trim().to_owned()
+        String::from_utf8_lossy(&header[range])
+            .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+            .to_owned()
     };
     Ok(DiscIdentity {
         id: String::new(),

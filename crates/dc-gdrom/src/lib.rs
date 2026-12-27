@@ -7,16 +7,17 @@
 pub mod iso9660;
 pub mod spi;
 
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 
 use dc_bus::clock::{AUDIO_HZ, Cycle, SH4_HZ};
 use dc_bus::config::DiscSpeed;
 use dc_bus::irq::{IrqController, istext, istnrm};
 use dc_bus::traits::{DiscFormat, DiscIdentity, DiscKind, DiscSource, GdromDrive, TrackEntry};
-use forge_disc::{Disc, GD_HD_START_LBA, Session, TrackKind};
+use forge_disc::{Disc, GD_HD_START_LBA, Session, Source, TrackKind, opened};
 use forge_state::{StateIo, Stateful};
 
-use crate::iso9660::{Iso9660Volume, identify_disc};
+use crate::iso9660::{Iso9660Volume, identify_disc, sha1_hex};
 use crate::spi::{
     SenseError, ata_cmd, be24, build_identify_packet, build_session_info, build_subcode, build_toc,
     default_mode_table, disc_format_nibble, drive_state, extract_sector_fields, int_reason,
@@ -41,7 +42,9 @@ pub struct ForgeDiscSource {
 }
 
 impl ForgeDiscSource {
-    /// Opens a disc image from `path` (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.zip`, `.m3u`).
+    /// Opens a disc image from `path` (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.zip`, `.m3u`)
+    /// via `forge_disc::opened` streaming (supporting local files, Android SAF `provide`/`provide_folder`,
+    /// and remote `provide_sources` without loading whole discs into memory).
     ///
     /// # Errors
     /// Returns a player-facing error string if the image cannot be opened or validated.
@@ -50,12 +53,108 @@ impl ForgeDiscSource {
         Ok(Self::new(disc))
     }
 
-    /// Opens a disc image for quick header/TOC inspection without unpacking an entire `.zip`.
+    /// Opens a disc image through `forge_disc::opened` streaming (alias of [`Self::open`]).
+    ///
+    /// # Errors
+    /// Returns a player-facing error string if the image cannot be opened or validated.
+    pub fn open_opened(path: &Path) -> Result<Self, String> {
+        Self::open(path)
+    }
+
+    /// Opens a disc image for quick header/TOC inspection through `forge_disc::opened` without
+    /// unpacking an entire `.zip`.
     ///
     /// # Errors
     /// Returns a player-facing error string if the image header cannot be read.
     pub fn open_start(path: &Path) -> Result<Self, String> {
         let disc = Disc::open_start(path)?;
+        Ok(Self::new(disc))
+    }
+
+    /// Opens a disc image for header/TOC inspection through `forge_disc::opened` (alias of
+    /// [`Self::open_start`]).
+    ///
+    /// # Errors
+    /// Returns a player-facing error string if the image header cannot be read.
+    pub fn open_start_opened(path: &Path) -> Result<Self, String> {
+        Self::open_start(path)
+    }
+
+    /// Opens a single-file streaming disc image (`.chd`, `.cdi`, or `.iso`) directly from an
+    /// already-opened [`forge_disc::Source`], using `path`'s extension to select the container.
+    ///
+    /// # Errors
+    /// Returns an error if the container format is unsupported or the image is invalid.
+    pub fn open_source(path: &Path, source: Box<dyn Source>) -> Result<Self, String> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let buffered: Box<dyn Source> = Box::new(BufReader::new(source));
+        let disc = match ext.as_str() {
+            "chd" => Disc::from_chd(buffered)?,
+            "cdi" => Disc::from_cdi(buffered)?,
+            "iso" => Disc::from_iso(buffered)?,
+            _ => {
+                return Err(format!(
+                    "{}: single-stream open supports .chd, .cdi, or .iso (use open_with for .gdi/.cue)",
+                    path.display()
+                ));
+            }
+        };
+        Ok(Self::new(disc))
+    }
+
+    /// Opens a disc image (`.gdi`, `.cue`, `.chd`, `.cdi`, or `.iso`) using a caller-supplied
+    /// stream opener callback (given the descriptor or sibling track filename with no directory
+    /// prefix), without touching the local filesystem or global `forge_disc::opened` registry.
+    ///
+    /// # Errors
+    /// Returns an error if the descriptor/image cannot be opened or validated.
+    pub fn open_with<F>(path: &Path, mut opener: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> io::Result<Box<dyn Source>>,
+    {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{}: missing filename", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let disc = match ext.as_str() {
+            "gdi" => {
+                let mut sheet = Vec::new();
+                opener(file_name)
+                    .and_then(|src| src.take(1 << 20).read_to_end(&mut sheet))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Disc::from_gdi(&String::from_utf8_lossy(&sheet), |name| {
+                    Ok(Box::new(BufReader::new(opener(name)?)) as Box<dyn Source>)
+                })?
+            }
+            "cue" => {
+                let mut sheet = Vec::new();
+                opener(file_name)
+                    .and_then(|src| src.take(1 << 20).read_to_end(&mut sheet))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Disc::from_cue(&String::from_utf8_lossy(&sheet), |name| {
+                    Ok(Box::new(BufReader::new(opener(name)?)) as Box<dyn Source>)
+                })?
+            }
+            "chd" | "cdi" | "iso" => {
+                let src = opener(file_name).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Self::open_source(path, src);
+            }
+            _ => {
+                return Err(format!(
+                    "{}: unsupported streaming disc format (expected .gdi, .cue, .chd, .cdi, or .iso)",
+                    path.display()
+                ));
+            }
+        };
         Ok(Self::new(disc))
     }
 
@@ -135,6 +234,62 @@ pub fn detect_format(path: &Path) -> Option<DiscFormat> {
         Some(DiscFormat::Bin)
     } else {
         None
+    }
+}
+
+/// Reads a standalone file (such as an `.elf` or `.bin` executable) through
+/// `forge_disc::opened::open_source`, supporting local files, Android SAF, and remote streams.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or exceeds `max_bytes`.
+pub fn read_opened_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file =
+        opened::open_source(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{}: file exceeds {max_bytes} bytes", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Identifies a Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.zip`, `.m3u`) or
+/// standalone executable (`.elf`, `.bin`) via `forge_disc::opened` streaming without loading
+/// whole disc images into memory.
+///
+/// # Errors
+/// Returns an error if `path` cannot be opened or has an unsupported format.
+pub fn identify_opened(path: &Path) -> Result<DiscIdentity, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_zip_or_m3u = ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("m3u");
+    let format = detect_format(path)
+        .or_else(|| is_zip_or_m3u.then_some(DiscFormat::Cue))
+        .ok_or_else(|| format!("unsupported Dreamcast media file: {}", path.display()))?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Dreamcast").to_owned();
+    match format {
+        DiscFormat::Elf | DiscFormat::Bin => {
+            // Standalone Dreamcast executables fit inside 16 MiB Main RAM (+ ELF headers).
+            let data = read_opened_bytes(path, 32 * 1024 * 1024)?;
+            Ok(DiscIdentity {
+                id: sha1_hex(&data),
+                title: stem,
+                format: Some(format),
+                ..DiscIdentity::default()
+            })
+        }
+        DiscFormat::Gdi | DiscFormat::Cdi | DiscFormat::Chd | DiscFormat::Cue | DiscFormat::Iso => {
+            let mut disc = ForgeDiscSource::open_start_opened(path)?;
+            let mut id = identify_disc(&mut disc, Some(format))?;
+            if id.title.is_empty() {
+                id.title = stem;
+            }
+            if id.id.is_empty() {
+                id.id = sha1_hex(id.title.as_bytes());
+            }
+            Ok(id)
+        }
     }
 }
 
@@ -367,14 +522,44 @@ impl Gdrom {
         self.current_fad = 150;
     }
 
-    /// Opens a disc image at `path` via `forge-disc`, extracts canonical `IP.BIN`
-    /// identity (falling back to filename stem for audio/non-IP.BIN discs), and
-    /// mounts it into the drive.
+    /// Opens a disc image at `path` via `forge-disc` (`forge_disc::opened` streaming), extracts
+    /// canonical `IP.BIN` identity (falling back to filename stem for audio/non-IP.BIN discs),
+    /// and mounts it into the drive.
     ///
     /// # Errors
     /// Returns an error if the image cannot be opened.
     pub fn mount_path(&mut self, path: &Path) -> Result<DiscIdentity, String> {
-        let mut source = ForgeDiscSource::open(path)?;
+        let mut source = ForgeDiscSource::open_opened(path)?;
+        let format = detect_format(path);
+        let identity = identify_disc(&mut source, format).unwrap_or_else(|_| DiscIdentity {
+            id: String::new(),
+            title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("Dreamcast").to_owned(),
+            format,
+            ..DiscIdentity::default()
+        });
+        self.mount(Box::new(source), identity.clone());
+        Ok(identity)
+    }
+
+    /// Opens and mounts a disc image through `forge_disc::opened` streaming (alias of
+    /// [`Self::mount_path`]).
+    ///
+    /// # Errors
+    /// Returns an error if the image cannot be opened.
+    pub fn mount_opened(&mut self, path: &Path) -> Result<DiscIdentity, String> {
+        self.mount_path(path)
+    }
+
+    /// Opens and mounts a disc image using a caller-supplied stream opener callback (zero local
+    /// filesystem access required).
+    ///
+    /// # Errors
+    /// Returns an error if the image cannot be opened.
+    pub fn mount_with<F>(&mut self, path: &Path, opener: F) -> Result<DiscIdentity, String>
+    where
+        F: FnMut(&str) -> io::Result<Box<dyn Source>>,
+    {
+        let mut source = ForgeDiscSource::open_with(path, opener)?;
         let format = detect_format(path);
         let identity = identify_disc(&mut source, format).unwrap_or_else(|_| DiscIdentity {
             id: String::new(),
@@ -1990,5 +2175,91 @@ mod tests {
         }
         println!("VERIFIED: {cue_ok} Redump .cue discs + {zip_ok} .zip archives!");
         assert!(cue_ok > 0);
+    }
+
+    #[test]
+    fn streaming_opened_and_open_with_virtual_gdi_and_elf() {
+        use std::collections::HashMap;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        struct MemReadAt(Vec<u8>);
+        impl opened::ReadAt for MemReadAt {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+                let start = usize::try_from(offset).map_err(io::Error::other)?;
+                let slice =
+                    self.0.get(start..start + bytes.len()).ok_or(io::ErrorKind::UnexpectedEof)?;
+                bytes.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        // Build a minimal 3-track virtual GD-ROM .gdi (2048-byte Track 1/3, 2352-byte Track 2)
+        // with a valid IP.BIN header in Track 3 (LBA 45,000).
+        let mut t1 = vec![0u8; 4 * 2048];
+        t1[..15].copy_from_slice(b"SEGA SEGAKATANA");
+        let t2 = vec![0u8; 4 * 2352];
+        let mut t3 = vec![0u8; 18 * 2048];
+        t3[..256].fill(b' ');
+        t3[0x00..0x0F].copy_from_slice(b"SEGA SEGAKATANA");
+        t3[0x30..0x31].copy_from_slice(b"U");
+        t3[0x40..0x48].copy_from_slice(b"MK-51000");
+        t3[0x4A..0x50].copy_from_slice(b"V1.000");
+        t3[0x60..0x6C].copy_from_slice(b"1ST_READ.BIN");
+        t3[0x80..0x8B].copy_from_slice(b"STREAM TEST");
+        let gdi_sheet = b"3\n1 0 4 2048 track01.iso 0\n2 450 0 2352 track02.raw 0\n3 45000 4 2048 track03.iso 0\n".to_vec();
+        let elf_bytes = b"\x7fELFvirtual-stream-test".to_vec();
+
+        let mut map: HashMap<String, Vec<u8>> = HashMap::new();
+        map.insert("game.gdi".into(), gdi_sheet);
+        map.insert("track01.iso".into(), t1);
+        map.insert("track02.raw".into(), t2);
+        map.insert("track03.iso".into(), t3);
+        map.insert("brew.elf".into(), elf_bytes.clone());
+        let map = Arc::new(map);
+
+        // 1. Test ForgeDiscSource::open_with + Gdrom::mount_with (zero filesystem, no registry).
+        let map_with = Arc::clone(&map);
+        let mut gdrom_with = Gdrom::new();
+        let id_with = gdrom_with
+            .mount_with(Path::new("game.gdi"), move |name| {
+                let data = map_with.get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
+                Ok(Box::new(Cursor::new(data)) as Box<dyn Source>)
+            })
+            .expect("mount_with virtual gdi");
+        assert_eq!(id_with.title, "STREAM TEST");
+        assert_eq!(id_with.product_number, "MK-51000");
+        assert_eq!(id_with.format, Some(DiscFormat::Gdi));
+        assert!(gdrom_with.has_disc());
+
+        // 2. Test forge_disc::opened::provide_sources + identify_opened + mount_opened.
+        let root = Path::new("/virtual-dc-stream");
+        let map_src = Arc::clone(&map);
+        let opener: opened::SourceOpener = Arc::new(move |path: &Path| {
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or(io::ErrorKind::NotFound)?;
+            let data = map_src.get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
+            Ok(Arc::new(MemReadAt(data)) as Arc<dyn opened::ReadAt>)
+        });
+        opened::provide_sources(root, Arc::clone(&opener));
+
+        let gdi_path = root.join("game.gdi");
+        let id_opened = identify_opened(&gdi_path).expect("identify_opened virtual gdi");
+        assert_eq!(id_opened.id, id_with.id);
+        assert_eq!(id_opened.title, "STREAM TEST");
+
+        let mut gdrom_opened = Gdrom::new();
+        let mounted = gdrom_opened.mount_opened(&gdi_path).expect("mount_opened virtual gdi");
+        assert_eq!(mounted.id, id_with.id);
+
+        let elf_path = root.join("brew.elf");
+        let elf_id = identify_opened(&elf_path).expect("identify_opened virtual elf");
+        assert_eq!(elf_id.format, Some(DiscFormat::Elf));
+        assert_eq!(elf_id.id, sha1_hex(&elf_bytes));
+        assert_eq!(read_opened_bytes(&elf_path, 1024).expect("read_opened_bytes"), elf_bytes);
+
+        opened::withdraw_sources(root, &opener);
     }
 }

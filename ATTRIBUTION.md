@@ -159,7 +159,7 @@ DEALINGS IN THE FONT SOFTWARE.
 
 | What | From | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi`, `forge-app`, `forge-c`, `forge-libretro`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-lab`, `forge-sweep`) | emuforge | MPL-2.0 | Shared SH-4 CPU and x86-64 JIT, ARM7DI sound CPU, standalone app, `forge-c` v0.2/v0.5 C API, libretro `Pace::Own` adapter, GD-ROM/CD-ROM disc readers, versioned savestates, opt-in firmware boundary watch, JIT memory, and compatibility lab |
+| [forge](https://github.com/emuforge/forge) (`forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi`, `forge-app`, `forge-c`, `forge-libretro`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-lab`, `forge-sweep`) | emuforge | MPL-2.0 | Shared SH-4 CPU and `x86_64`/`aarch64` JITs, ARM7DI sound CPU and `x86_64`/`aarch64` JITs, standalone app, `forge-c` v0.2/v0.5 C API, libretro `Pace::Own` adapter, GD-ROM/CD-ROM disc readers, versioned savestates, opt-in firmware boundary watch, JIT memory, and compatibility lab |
 
 ## Crates that it is built with
 

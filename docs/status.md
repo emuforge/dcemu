@@ -1,23 +1,24 @@
 # Status
 
 `dcemu` is under active development in Milestone 5 (hardening, visual/audio polish, and release
-preparation). Core hardware subsystems, the built-in HLE BIOS, the Vulkan 1.1 OIT renderer, the
-x86-64 SH-4 dynamic recompiler, and all five app modes are implemented and functional; accuracy
-refinements and multi-platform CI packaging are still in progress.
+preparation). Core hardware subsystems, the built-in HLE BIOS with full JIS X 0208 ROMFONT, the
+Vulkan 1.1 OIT renderer (Linux, macOS MoltenVK, and Android), both x86-64 and AArch64 dynamic
+recompilers for SH-4 and ARM7DI, and all five app modes are implemented and functional; accuracy
+refinements and automated compatibility database publication are still in progress.
 
 ## The console
 
 | Subsystem | Crate | Status |
 |---|---|---|
 | Hitachi SH-4 CPU (integer ISA, FPU, MMU UTLB/ITLB, SQ, OCRAM, TMU, DMAC, INTC, SCIF) | `forge-sh4` | Implemented; verified against 228/228 external `SingleStepTests/sh4` instruction groups, including cross-page delay-slot ITLB miss handling and block-cache MMU execution |
-| Hitachi SH-4 x86-64 SSE2 dynamic recompiler | `forge-sh4-jit` | Implemented on `x86_64` with fast RAM/VRAM dispatch, SMC/DMA invalidation, and MMU block-cache fallback; verified against 228/228 `SingleStepTests/sh4` groups. `AArch64` backend pending |
+| Hitachi SH-4 dynamic recompiler (x86-64 SSE2 & AArch64+NEON) | `forge-sh4-jit` | Implemented on both `x86_64` (SSE2) and `aarch64` (NEON) with native MMU (`MMUCR.AT == 1`), inline 4 KiB soft-TLB, inline 8 KiB OCRAM, L1+L2 SMC invalidation, and exact idle spin-skip; verified against 228/228 external `SingleStepTests/sh4` groups on both architectures |
 | HOLLY ASIC (bus, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA, 128 KiB FlashROM) | `dc-holly` | Implemented; full `ISTNRM`/`ISTEXT`/`ISTERR` -> `IML2`/`IML4`/`IML6` -> SH-4 IRL matrix and DMA engines wired |
 | PowerVR2 CLX2 (8 MiB 64/32-bit VRAM, YUV converter, SPG, TA parser, 1x software TBDR) | `dc-pvr` | Implemented; supports Opaque, Translucent, and PunchThrough lists, twiddled/VQ/paletted/YUV422/stride textures, `TA_GLOB_TILE_CLIP` + stride clip bounds, and 2D/3D framebuffer scanout. Two-volume modifier shadows and normal bump maps remain simplified |
-| PowerVR2 Vulkan 1.1 hardware renderer | `dc-pvr-vk` | Implemented; per-pixel OIT translucency sorting, `1x..=8x` resolution scaling, FXAA, `2x..=16x` anisotropy, and Unix DMA-BUF / external-memory zero-copy presentation for 3D and 2D frames |
-| Yamaha AICA (64-ch PCM/ADPCM, ADSR EG, LFO, 128-step DSP, RTC, ARM7DI) | `dc-aica`, `forge-arm7tdmi` | Implemented; 2 MiB Wave RAM, 32-bit RTC, ARM7DI with FIQ support, 64 channels, and 128-step DSP running at 44.1 kHz. Mix level curves and DSP edge cases are under ongoing tuning |
+| PowerVR2 Vulkan 1.1 hardware renderer | `dc-pvr-vk` | Implemented; per-pixel OIT translucency sorting, `1x..=8x` resolution scaling, FXAA, `2x..=16x` anisotropy, 2-in-flight async frame submission, lazy VRAM writeback, MoltenVK bundle loading on macOS, Android Vulkan support, and Unix DMA-BUF / external-memory zero-copy presentation for 3D and 2D frames |
+| Yamaha AICA (64-ch PCM/ADPCM, ADSR EG, LFO, 128-step DSP, RTC, ARM7DI) | `dc-aica`, `forge-arm7tdmi` | Implemented; 2 MiB Wave RAM, 32-bit RTC, ARM7DI with FIQ support and native `x86_64` + 1:1 `aarch64` ARMv3 JIT backends, 64 channels, and 128-step DSP running at 44.1 kHz. Mix level curves and DSP edge cases are under ongoing tuning |
 | Maple Bus (4-port controller, 128 KiB VMU flash + 48x32 LCD, Puru Puru, keyboard, mouse, light gun) | `dc-maple` | Implemented at protocol level; standard controllers, VMU flash/LCD, and Puru Puru rumble wired to apps. Desktop mouse and mobile touch light gun aiming is planned on the roadmap |
 | GD-ROM G1 ATA/SPI drive and disc formats | `dc-gdrom`, `forge-disc` | Implemented; Redump `.cue`, `.gdi`, `.cdi`, `.chd` (`CHGD`/`CHGT`), `.iso`, `.zip`, GD-DMA, and CD-DA playback |
-| Built-in HLE BIOS / IPL | `dc-bios` | Implemented; `IP.BIN` parser, `1ST_READ.BIN` / `0.BIN` / `0WINCEOS.BIN` direct boot, MIL-CD descrambling, FlashROM P0/P2 `0x0005` `SYSCONFIG` init, syscalls with virtual-address translation and `DMAREAD_STREAM`/`PIOREAD_STREAM`, and clean-room 12x24 font |
+| Built-in HLE BIOS / IPL | `dc-bios` | Implemented; `IP.BIN` parser, `1ST_READ.BIN` / `0.BIN` / `0WINCEOS.BIN` direct boot, MIL-CD descrambling, FlashROM P0/P2 `0x0005` `SYSCONFIG` init, syscalls with virtual-address translation and `DMAREAD_STREAM`/`PIOREAD_STREAM`, and full 12x24 + 24x24 JIS X 0208 SIL OFL-1.1 ROMFONT generated via `tools/gen_romfont.py` |
 
 ## The app
 
@@ -35,12 +36,16 @@ refinements and multi-platform CI packaging are still in progress.
   and opt-in `--features firmware` (`firmware` subcommand via `forge-firmware`).
 - **Lab (`apps/dcemu-lab`):** `identify` and `sweep` running the pure software core with zero
   optional extras enabled (Commandment 8).
+- **WebAssembly (`apps/dcemu-wasm`):** intentionally omitted. Because `dcemu` is a live
+  (`Pace::Own`) core relying on native JIT compilation and Vulkan 1.1 hardware rendering, it is
+  distributed as native desktop and mobile targets rather than a browser Wasm build.
 
 ## Commandments not kept yet
 
 1. **Commandment 2 (one binary per platform):** standalone binary (`dcemu`) and shared libraries
-   (`dcemu-core`, `dcemu-libretro`) are built as separate workspace targets, and CI release
-   workflows for macOS, Windows, and Android are not yet wired.
+   (`dcemu-core`, `dcemu-libretro`) are built as separate workspace targets; CI workflows for
+   Linux (`x86_64`/`aarch64`/`musl`), macOS (`arm64` MoltenVK), Windows, and Android (`arm64`)
+   are wired in `.github/workflows/ci.yml` and ready for first public release.
 2. **Commandment 8 (automatic speed standard):** automated CI benchmark regression tracking is not
    yet wired; local CPU and headless baselines are recorded in [Performance](performance.md).
 3. **Commandment 9 (proves what it says):** automated unit, `SingleStepTests/sh4`, Vulkan
@@ -62,9 +67,9 @@ refinements and multi-platform CI packaging are still in progress.
   `FLASHROM`, `GDROM`/`GDC` (including streaming `REQ_DMA_TRANS`/`REQ_PIO_TRANS`), `MISC`, and
   `MENU` syscalls; obscure undocumented Boot ROM internal entry points or direct Boot ROM menu
   navigation are not emulated.
-- **SH-4 JIT architecture coverage:** `forge-sh4-jit` currently emits native code for `x86_64`
-  (SSE2); non-`x86_64` hosts automatically fall back to the `forge-sh4` interpreter until the
-  `AArch64` emitter lands.
+- **SH-4 and ARM7DI JIT architecture coverage:** `forge-sh4-jit` and `forge-arm7tdmi` emit native
+  code for both `x86_64` and `aarch64` hosts; other host CPU architectures automatically fall back
+  to the interpreters.
 - **Light gun front-end input:** `dc-maple` implements the Maple light gun protocol, but desktop
   mouse and mobile touch pointer aiming/trigger/offscreen reload wiring is not connected in
   `apps/dcemu` yet (tracked in [Roadmap](../ROADMAP.md)).

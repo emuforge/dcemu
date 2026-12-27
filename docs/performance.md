@@ -1,10 +1,12 @@
 # Performance
 
-`dcemu` separates CPU execution (`forge-sh4` interpreter and `forge-sh4-jit` pure-Rust x86-64 SSE2
-dynamic recompiler) from PowerVR2 rendering (`dc-pvr` 1x software reference and `dc-pvr-vk`
-Vulkan 1.1 hardware renderer with zero-copy DMA-BUF / external-memory presentation). All optional
-extras (`dc-widescreen`, `dc-vmu-overlay`, `dc-texupscale`, `dc-hdpacks`) default to `Off` and
-bypass their hooks completely when disabled.
+`dcemu` separates CPU execution (`forge-sh4` interpreter and `forge-sh4-jit` pure-Rust `x86_64`
+SSE2 + `aarch64` NEON dynamic recompilers, plus `forge-arm7tdmi` `x86_64` + 1:1 `aarch64` ARMv3
+JITs for the AICA sound CPU) from PowerVR2 rendering (`dc-pvr` 1x software reference and
+`dc-pvr-vk` Vulkan 1.1 hardware renderer with 2-in-flight async frame submission, lazy VRAM
+writeback, MoltenVK on macOS, Android Vulkan, and Unix zero-copy DMA-BUF / external-memory
+presentation). All optional extras (`dc-widescreen`, `dc-vmu-overlay`, `dc-texupscale`,
+`dc-hdpacks`) default to `Off` and bypass their hooks completely when disabled.
 
 ## Optimizations and equivalence
 
@@ -12,44 +14,50 @@ bypass their hooks completely when disabled.
 |---|---|---|
 | `forge-sh4` interpreter | Pre-decoded physical block cache with fast RAM/VRAM pointer dispatch and compact hot-opcode paths | Every cached basic block decodes the exact SH-4 opcode stream, invalidates on Main RAM writes or DMA overlap, and preserves cycle counts and delay-slot exception `SPC` semantics |
 | `forge-sh4` MMU native JIT | Native x86-64 JIT execution under `MMUCR.AT == 1`: P1/P2 kernel code and data stay on the 1-cycle fast RAM path, P0/P3 virtual blocks are 1 KiB page-bounded with `(AT, SV, ASID)` in `jit_mode`, and `MmuState` performs O(page) selective P0/P3 eviction on `LDTLB` | Exact same UTLB/ITLB translation, fault codes, and kernel-to-user `RTE` delay-slot semantics as the interpreter; verified by `lockstep_tmu_irq_and_mmu_native` and `rte_kernel_to_user_delay_slot_step_matches_run` |
-| `forge-sh4-jit` (`x86_64` SSE2) | Pure-Rust x86-64 SSE2 basic-block emitter using `forge-jit-memory` for integer, branch, load/store, packed-float (`FIPR`/`FTRV`/`FSCA`), inline `FRCHG`/`FPSCR`/`FSCHG`/`LDC SR`/`TAS.B`, inline Level-2 `halfword_bitmap` SMC check, and exact IRQ-mask-aware `IO_EXIT` pruning | Verified instruction-for-instruction against 228/228 external `SingleStepTests/sh4` groups (`cargo test -p forge-sh4-jit -- --ignored`), lockstep `run_checked` tests, and `dcemu-dev reload` state equivalence |
-| `dc-pvr-vk` zero-copy presentation | Unix DMA-BUF (`Screen::dmabuf_push`) and external-memory (`Screen::share`) direct GPU texture handoff with 3-state non-blocking ring slots and bounded fence timeouts | Eliminates per-frame GPU-to-CPU readback and CPU-to-GPU re-upload in standalone `dcemu`; falls back automatically to CPU RGBA readback for libretro or when sharing is unavailable |
+| `forge-sh4-jit` (`x86_64` SSE2 & `aarch64` NEON) | Pure-Rust `x86_64` SSE2 and `aarch64` NEON basic-block emitters using `forge-jit-memory` for integer, branch, load/store, packed-float (`FIPR`/`FTRV`/`FSCA`), inline `FRCHG`/`FPSCR`/`FSCHG`/`LDC SR`/`TAS.B`, inline 4 KiB soft-TLB, inline 8 KiB OCRAM, L1+L2 SMC invalidation, static block chaining, and exact idle spin-skip | Verified instruction-for-instruction against 228/228 external `SingleStepTests/sh4` groups (`110,470 / 110,470` cases) on both `x86_64` and `aarch64` Apple Silicon M2, lockstep `run_checked` tests, and `dcemu-dev reload` state equivalence |
+| `forge-arm7tdmi` ARMv3 JIT (`x86_64` & `aarch64`) | Pure-Rust `x86_64` and 1:1 `aarch64` (native `NZCV` flags + shifted operands) dynamic recompilers for the AICA 2.82 MHz ARM7DI sound CPU, plus active-channel and DSP bypasses | Exact register, CPSR/SPSR, cycle, and SMC bitmap equivalence against the ARMv3 interpreter verified by lockstep unit tests on both `x86_64` and `aarch64` |
+| `dc-pvr-vk` async submission & zero-copy presentation | 2-in-flight asynchronous Vulkan command buffers, lazy 1x GPU-to-VRAM writeback (flushed only on RTT, CPU VRAM reads, or savestates), and Unix DMA-BUF (`Screen::dmabuf_push`) / external-memory (`Screen::share`) direct GPU handoff with 3-slot non-blocking rings | Eliminates per-frame GPU pipeline stalls and display-only readbacks while preserving exact VRAM visibility whenever a game reads back render targets or saves state |
 | `dc-pvr` / `dc-pvr-vk` dirty tracking & batching | Page-granularity VRAM dirty flags (64-bit and 32-bit apertures), per-16-entry sub-palette dirty generations, in-place `VkImage` reuse, single-command-buffer batched texture staging (1024-entry cache), and stable viewport bounds across animated scissor wipes | Avoids re-decoding unrelated paletted textures and eliminates `vkDeviceWaitIdle` spikes during stage transitions while guaranteeing exact invalidation on any VRAM or Palette RAM write |
 
 ## Measured benchmarks
 
-Measured locally on an **AMD Ryzen 9 5950X 16-Core Processor** and **NVIDIA GeForce RTX 3060**
-(Linux `x86_64`, release builds, `dcemu-dev --cpu jit --gpu vk` at 640x480 1x native scale):
+### 1. CPU JIT microbenchmarks (`x86_64` Linux & `aarch64` Apple Silicon M2)
 
-### SH-4 CPU microbenchmarks (`forge-sh4` interpreter vs `forge-sh4-jit`)
+Measured on **AMD Ryzen 9 5950X** (Linux `x86_64`) and **Apple Silicon M2** (macOS `arm64`,
+`MAP_JIT`) in release builds:
 
-| Benchmark workload | `forge-sh4` interpreter | `forge-sh4-jit` (x86-64 SSE2) | Speedup |
-|---|---|---|---|
-| Integer + Main RAM + Branch loop | `447` MIPS | `3,202` MIPS | **7.17x** |
-| Dense vector FPU (`FTRV` / `FIPR` / `FSCA`) | `162` MIPS | `282` MIPS | **1.74x** |
+| Benchmark workload | Host | Interpreter | Native JIT | Speedup |
+|---|---|---:|---:|---:|
+| SH-4 Integer + Main RAM + Branch loop | Ryzen 9 5950X (`x86_64` SSE2) | `447` MIPS | `3,202` MIPS | **7.17x** |
+| SH-4 Dense vector FPU (`FTRV` / `FIPR` / `FSCA`) | Ryzen 9 5950X (`x86_64` SSE2) | `162` MIPS | `282` MIPS | **1.74x** |
+| SH-4 Integer + Main RAM + Branch loop | Apple M2 (`aarch64` NEON) | `284` MIPS | `1,367` MIPS | **4.81x** |
+| SH-4 Dense vector FPU (`FTRV` / `FIPR` / `FSCA`) | Apple M2 (`aarch64` NEON) | `91` MIPS | `117` MIPS | **1.29x** |
+| AICA ARM7DI ARMv3 200k-cycle loop | Ryzen 9 5950X (`x86_64`) | `1.97` ms | `0.12` ms | **16.32x** |
+| AICA ARM7DI ARMv3 200k-cycle loop | Apple M2 (`aarch64` 1:1) | `2.92` ms | `0.19` ms | **15.28x** |
 
-### Headless Vulkan game workloads (`dcemu-dev --cpu jit --gpu vk`, 640x480 1x)
+### 2. Cross-platform headless Vulkan workloads (`dcemu-dev --cpu jit --gpu vk`, 640x480 1x)
 
-Upgrading `forge-sh4-jit` with native MMU (`MMUCR.AT == 1`) execution, inline L2 SMC filtering,
-and native `FRCHG`/`FPSCR`/`LDC SR` lowering alongside `dc-pvr-vk` per-sub-palette dirty tracking
-and batched in-place texture uploads produced:
+Measured with both native SH-4 and ARM7DI JITs, inline soft-TLB, spin-skip, lazy VRAM writeback,
+and 2-in-flight async Vulkan submission across three platforms:
 
-| Workload | MMU (`AT=1`) | Before | After | Speedup |
-|---|---:|---:|---:|---:|
-| 3D fighter live combat (2,400 frames) | No | `139.8` fps (CPU `5.54` ms/f) | **`260.5` fps** (CPU `2.60` ms/f, GPU `3.1-4.5` ms/f) | **1.86x** |
-| 2D arcade fighter (300 frames) | No | `62.5` fps | **`126.2` fps** | **2.02x** |
-| Katana MMU shooter (300 / 1,200 frames) | Yes | `53.0` fps | **`261.2` fps** (300f) / **`250.0` fps** (1,200f) | **4.93x** |
-| Katana MMU rail shooter (300 frames) | Yes | `56.0` fps | **`238.5` fps** | **4.26x** |
-| Windows CE (`0WINCEOS.BIN`) title (300 frames) | Yes | `33.7` fps | **`64.7` fps** | **1.92x** |
-
-On the 2,600-frame live 3D combat GPU profile, frames exceeding 16 ms dropped from **27 to 4**
-(-85%), character-select palette cycling dropped from **12.1-21.8 ms/frame to 0.18 ms/frame**, and
-worst-case texture upload spikes dropped from **68.1 ms to 29.1 ms** (-57%).
+- **Linux `x86_64` (Ryzen 9 5950X + NVIDIA RTX 3060, native Vulkan):**
+  - 3D sports title (600f): **`737` fps**
+  - 3D fighting title (600f): **`666` fps**
+  - Katana MMU vertical shooter (600f / 2,400f Stage 1 combat): **`406` fps** (600f) / **`279.1` fps** (2,400f)
+  - Windows CE (`0WINCEOS.BIN`, `AT=1`) title (600f): **`210` fps**
+- **macOS `arm64` (Apple Silicon M2 MacBook Air, 8 GB RAM, MoltenVK / Metal):**
+  - Katana MMU vertical shooter (2,400f into Stage 1 combat): **`310.7` fps** overall; **`316.5` fps** pure Stage 1 combat delta (frames 1,400..2,400, **5.28x real-time**).
+  - Foreground 60 Hz `dcemu.app` (2,200f into Stage 1 combat): **0 late frames**, `42.7-49.2%` of 1 core (`~5.3-6.1%` total 8-core CPU), `256 MB` RAM.
+- **Android `arm64` (Google Pixel 8 Pro, Tensor G3 + Mali-G715 Vulkan, Android 16):**
+  - Katana MMU vertical shooter (2,400f into Stage 1 combat): **`211.3` fps** overall (`198.0` fps over 3,000f); **`178.8` fps** pure Stage 1 combat delta (frames 1,800..3,000, **~3.0x real-time**).
 
 ### Verification
 
-- **SH-4 ISA equivalence:** 228/228 external `SingleStepTests/sh4` instruction groups pass on both
-  `forge-sh4` and `forge-sh4-jit` (including FPU, MMU, and delay-slot corner cases).
+- **SH-4 ISA equivalence:** 228/228 external `SingleStepTests/sh4` instruction groups (`110,470`
+  cases) pass on `forge-sh4` and `forge-sh4-jit` on both `x86_64` and `aarch64` (Apple M2).
+- **Cross-architecture determinism:** at frame 2,400 of live Stage 1 gameplay, Apple M2 `aarch64`
+  matched Linux `x86_64` bit-for-bit on SH-4 `PC`, `SR`, `PR`, `SP`, cycle count, TA packet count,
+  and render count.
 - **Vulkan validation:** `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test -p dc-pvr -p dc-pvr-vk -- --test-threads=1` passes with zero validation errors.
 - **Savestate reload equivalence:** verified via `dcemu-dev reload` across JIT and interpreter
   modes.
@@ -72,4 +80,5 @@ cargo run --release -p dcemu-dev -- run path/to/game.cue --frames 240 --cpu jit 
 - Real-time frame pacing on actual games depends strongly on GPU fill rate (`1x..=8x` scale and
   OIT fragment depth in `dc-pvr-vk`), MMU TLB miss frequency, and host driver Vulkan DMA-BUF
   support.
-- `AArch64` hosts currently run the `forge-sh4` interpreter until the ARM64 JIT backend lands.
+- Hosts other than `x86_64` and `aarch64` fall back automatically to the `forge-sh4` and
+  `forge-arm7tdmi` interpreters.

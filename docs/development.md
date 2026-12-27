@@ -76,6 +76,8 @@ Supported `dcemu-dev run` flags:
 - `--tap BTN:FRAME[,BTN:FRAME...]`
 - `--screenshot-at F[,F...]`
 - `--screenshot-dir DIR`
+- `--dump-wav PATH`
+- `--trace-audio`
 - `--trace-syscalls`
 - `--firmware PATH` (loads an owner's local 2 MiB Boot ROM dump for local comparison only)
 

@@ -1,107 +1,42 @@
 //! Built-in MPL-2.0 Sega Dreamcast HLE BIOS/IPL replacement.
 //!
 //! Provides:
-//! - IP.BIN header parser (`0x000..0x100` hardware/maker/product/area/title/boot-file fields)
-//! - Public `1ST_READ.BIN` descrambler (Marcus Comstedt's documented slice shuffle)
-//! - Clean 2 MiB BIOS ROM image with syscall vector dispatch (`0x8C00_00B0..=0x8C00_00E0`)
-//! - Permissive clean-room bitmap font at ROM offset `0x0010_0000`
-//! - Clean FlashROM factory/settings partition initialization
-//! - Boundary watch record types for `dcemu-dev --features firmware` (`forge-firmware`)
+//! - Clean 2 MiB BIOS ROM image with zero proprietary Sega bytes and a clean-room
+//!   12x24 bitmap font at `0x0010_0020` (`0xA010_0020`)
+//! - Clean 128 KiB FlashROM factory/settings initializer with non-sequential
+//!   partitions and valid inverted CRC-16-CCITT (`flash_init`)
+//! - Direct disc boot (`IP.BIN` parser, ISO 9660 boot file loader supporting
+//!   `1ST_READ.BIN` / `0.BIN` / `0WINCEOS.BIN`, Marcus Comstedt MIL-CD descrambler,
+//!   and SH-4 ELF32 sideloader) (`boot`)
+//! - Complete HLE BIOS syscall dispatch (`0x8C00_00B0..=0x8C00_00E0`) + SH-4
+//!   trampoline installation (`syscall`)
+//! - `SyscallBoundaryEvent` tracing for `dcemu-dev --features firmware` (`forge-firmware`)
 #![forbid(unsafe_code)]
 
+pub mod boot;
+pub mod flash_init;
+pub mod font;
+pub mod syscall;
+
+pub use boot::{
+    BOOT_BIN_ENTRY_PC, BOOT_BIN_RAM_OFFSET, BOOT_INITIAL_FPSCR, BOOT_INITIAL_SP, BOOT_INITIAL_SR,
+    BootResult, GD_HD_START_FAD, IP_BIN_RAM_OFFSET, IP_BIN_SIZE, IpBinHeader, boot_disc,
+    boot_session_start, descramble_1st_read, load_elf, parse_ip_bin_header, read_iso9660_root_file,
+};
+pub use flash_init::{FLASH_PARTITIONS, KATANA_FLASH_MAGIC, flash_crc16, init_clean_flash};
+pub use font::{BIOS_FONT_ROM_OFFSET, BIOS_FONT_VIRTUAL_ADDR, HALF_WIDTH_GLYPH_BYTES};
+pub use syscall::{
+    GdcState, SyscallContext, build_toc_408, dispatch_syscall, gdc_cmd, install_hle_ram_vectors,
+    stubs, vectors,
+};
+
 use dc_bus::config::{Broadcast, CableType, Language, Region};
-use dc_bus::map::{BIOS_SIZE, FLASH_SIZE};
-use dc_bus::traits::{BiosInterface, BiosSyscall, DiscIdentity};
+use dc_bus::map::BIOS_SIZE;
+use dc_bus::traits::{BiosInterface, BiosSyscall};
 use forge_state::{StateIo, Stateful};
 
-/// Offset of the clean-room bitmap font table inside the 2 MiB BIOS ROM.
-pub const BIOS_FONT_OFFSET: usize = 0x0010_0000;
-
-/// Virtual addresses of Dreamcast BIOS syscall vector pointers in Main RAM.
-pub mod vectors {
-    /// System info / console ID vector (`0x8C00_00B0`).
-    pub const SYSINFO: u32 = 0x8C00_00B0;
-    /// Font ROM lock/unlock/address vector (`0x8C00_00B4`).
-    pub const FONT: u32 = 0x8C00_00B4;
-    /// FlashROM partition info/read/write/delete vector (`0x8C00_00B8`).
-    pub const FLASHROM: u32 = 0x8C00_00B8;
-    /// GD-ROM / System reset vector (`0x8C00_00BC`).
-    pub const GDROM_MISC: u32 = 0x8C00_00BC;
-    /// Miscellaneous / reboot vector (`0x8C00_00C0`).
-    pub const MISC: u32 = 0x8C00_00C0;
-    /// Menu / GD-ROM extended syscall vector (`0x8C00_00E0`).
-    pub const MENU: u32 = 0x8C00_00E0;
-}
-
-/// Parses the standard 256-byte IP.BIN metadata header (first 256 bytes of
-/// sector `LBA 0` / `LBA 45000`) into a [`DiscIdentity`].
-///
-/// # Errors
-/// Returns an error if `header` is shorter than 256 bytes or does not begin
-/// with the Dreamcast hardware identifier `"SEGA SEGAKATANA"`.
-pub fn parse_ip_bin_header(header: &[u8]) -> Result<DiscIdentity, String> {
-    if header.len() < 256 {
-        return Err("IP.BIN header is shorter than 256 bytes".into());
-    }
-    if !header.starts_with(b"SEGA SEGAKATANA") {
-        return Err("IP.BIN missing SEGA SEGAKATANA hardware identifier".into());
-    }
-    let trim = |range: std::ops::Range<usize>| -> String {
-        String::from_utf8_lossy(&header[range]).trim().to_owned()
-    };
-    Ok(DiscIdentity {
-        id: String::new(),
-        area_symbols: trim(0x30..0x38),
-        product_number: trim(0x40..0x4A),
-        version: trim(0x4A..0x50),
-        release_date: trim(0x50..0x58),
-        boot_filename: trim(0x60..0x70),
-        title: trim(0x80..0x100),
-        format: None,
-    })
-}
-
-/// Descrambles a scrambled Dreamcast `1ST_READ.BIN` executable into a clean
-/// linear SH-4 binary using Marcus Comstedt's documented slice-shuffle order.
-///
-/// Reference: Marcus Comstedt (`mc.pp.se/dc/sw.html`, `scramble.c` algorithm
-/// description, facts only).
-#[must_use]
-pub fn descramble_1st_read(src: &[u8]) -> Vec<u8> {
-    const MAX_CHUNK: usize = 2 * 1024 * 1024;
-    let mut dst = vec![0u8; src.len()];
-    let mut seed: u32 = (src.len() as u32) & 0xFFFF;
-    let mut next_rand = |limit: usize| -> usize {
-        seed = (seed.wrapping_mul(2109).wrapping_add(9273)) & 0x7FFF;
-        (((seed.wrapping_add(0xC000)) & 0xFFFF) as usize * limit) >> 16
-    };
-
-    let mut pos = 0usize;
-    let mut remaining = src.len();
-    let mut chunk_sz = MAX_CHUNK;
-    while chunk_sz >= 32 {
-        while remaining >= chunk_sz {
-            let slices = chunk_sz / 32;
-            let mut idx: Vec<usize> = (0..slices).collect();
-            for i in (1..slices).rev() {
-                let x = next_rand(i);
-                idx.swap(i, x);
-            }
-            for (src_slice, &dst_slice) in idx.iter().enumerate() {
-                let s = pos + src_slice * 32;
-                let d = pos + dst_slice * 32;
-                dst[d..d + 32].copy_from_slice(&src[s..s + 32]);
-            }
-            pos += chunk_sz;
-            remaining -= chunk_sz;
-        }
-        chunk_sz >>= 1;
-    }
-    if remaining > 0 {
-        dst[pos..pos + remaining].copy_from_slice(&src[pos..pos + remaining]);
-    }
-    dst
-}
+/// Legacy constant alias for the BIOS font offset inside the 2 MiB ROM.
+pub const BIOS_FONT_OFFSET: usize = BIOS_FONT_ROM_OFFSET;
 
 /// Boundary observation hook record emitted when `dc-bios` intercepts a syscall,
 /// used by `dcemu-dev --features firmware` with `forge-firmware`.
@@ -122,12 +57,22 @@ pub struct SyscallBoundaryEvent {
 /// Built-in HLE Sega Dreamcast BIOS state.
 #[derive(Clone, Debug)]
 pub struct Bios {
-    /// Clean 2 MiB BIOS ROM image (vectors + clean-room bitmap font).
+    /// Clean 2 MiB BIOS ROM image (clean-room bitmap font at `0x0010_0020`).
     rom: Vec<u8>,
-    /// Whether the BIOS font mutex is currently locked (`font_syscall` R7=0/1).
+    /// Whether the BIOS font mutex is currently locked (`ROMFONT` `r1 = 1`/`2`).
     pub font_locked: bool,
     /// Total HLE syscalls handled since reset.
     pub syscalls_handled: u64,
+    /// High-level GD-ROM BIOS command server state (`0x8C00_00BC`, `r6 == 0`).
+    pub gdc: GdcState,
+    /// Set when a game calls the BIOS menu exit syscall.
+    pub menu_exit_requested: bool,
+    /// Set when a game calls the BIOS system reboot syscall.
+    pub reboot_requested: bool,
+    /// Enables recording [`SyscallBoundaryEvent`] entries for `forge-firmware`.
+    pub record_boundary_events: bool,
+    /// Captured boundary events (empty unless `record_boundary_events` is true).
+    pub boundary_events: Vec<SyscallBoundaryEvent>,
 }
 
 impl Default for Bios {
@@ -140,14 +85,33 @@ impl Bios {
     /// Builds a clean 2 MiB HLE BIOS ROM image with zero proprietary Sega bytes.
     #[must_use]
     pub fn new() -> Self {
-        let rom = vec![0u8; BIOS_SIZE];
-        Self { rom, font_locked: false, syscalls_handled: 0 }
+        let mut rom = vec![0u8; BIOS_SIZE];
+        font::populate_clean_font(&mut rom);
+        Self {
+            rom,
+            font_locked: false,
+            syscalls_handled: 0,
+            gdc: GdcState::new(),
+            menu_exit_requested: false,
+            reboot_requested: false,
+            record_boundary_events: false,
+            boundary_events: Vec::new(),
+        }
     }
 
-    /// Resets transient HLE BIOS state.
+    /// Resets transient HLE BIOS state (preserving the immutable ROM image).
     pub fn reset(&mut self) {
         self.font_locked = false;
         self.syscalls_handled = 0;
+        self.gdc = GdcState::new();
+        self.menu_exit_requested = false;
+        self.reboot_requested = false;
+        self.boundary_events.clear();
+    }
+
+    /// Dispatches a matched BIOS HLE syscall with the supplied [`SyscallContext`].
+    pub fn handle_syscall(&mut self, syscall: BiosSyscall, ctx: &mut SyscallContext<'_>) {
+        syscall::dispatch_syscall(self, syscall, ctx);
     }
 }
 
@@ -161,41 +125,23 @@ impl BiosInterface for Bios {
         flash: &mut [u8],
         region: Region,
         broadcast: Broadcast,
-        _cable: CableType,
+        cable: CableType,
         language: Language,
     ) {
-        if flash.len() < FLASH_SIZE {
-            return;
-        }
-        flash.fill(0xFF);
-        // Factory info partition at 0x0001_A000 (ASCII region, language, broadcast bytes).
-        let base = 0x0001_A000;
-        let region_ascii = match region {
-            Region::Japan => b'0',
-            Region::Auto | Region::Usa => b'1',
-            Region::Europe => b'2',
-        };
-        let broadcast_ascii = match (broadcast, region) {
-            (Broadcast::Ntsc, _)
-            | (Broadcast::Auto, Region::Japan | Region::Usa | Region::Auto) => b'0',
-            (Broadcast::Pal, _) | (Broadcast::Auto, Region::Europe) => b'1',
-            (Broadcast::Pal60, _) => b'2',
-        };
-        let lang_ascii = b'0' + (language as u8);
-        flash[base] = region_ascii;
-        flash[base + 1] = lang_ascii;
-        flash[base + 2] = broadcast_ascii;
+        flash_init::init_clean_flash(flash, region, broadcast, cable, language);
     }
 
     fn match_syscall(&self, pc: u32) -> Option<BiosSyscall> {
-        let masked = pc | 0x8000_0000;
-        match masked {
-            vectors::SYSINFO => Some(BiosSyscall::SysInfo),
-            vectors::FONT => Some(BiosSyscall::FontRom),
-            vectors::FLASHROM => Some(BiosSyscall::FlashRom),
-            vectors::GDROM_MISC => Some(BiosSyscall::GdromMisc),
-            vectors::MISC => Some(BiosSyscall::Misc),
-            vectors::MENU => Some(BiosSyscall::Menu),
+        // Normalize P0/P1/P2 mirror into P1 (0x8C00_xxxx) for matching both
+        // direct vector addresses and installed trampoline stub targets.
+        let p1 = (pc & 0x1FFF_FFFF) | 0x8000_0000;
+        match p1 {
+            vectors::SYSINFO | stubs::SYSINFO => Some(BiosSyscall::SysInfo),
+            vectors::FONT | stubs::FONT => Some(BiosSyscall::FontRom),
+            vectors::FLASHROM | stubs::FLASHROM => Some(BiosSyscall::FlashRom),
+            vectors::GDROM_MISC | stubs::GDROM_MISC => Some(BiosSyscall::GdromMisc),
+            vectors::MISC | stubs::MISC => Some(BiosSyscall::Misc),
+            vectors::MENU | stubs::MENU => Some(BiosSyscall::Menu),
             _ => None,
         }
     }
@@ -203,9 +149,14 @@ impl BiosInterface for Bios {
 
 impl Stateful for Bios {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"BIOS", 1, |io, _v| {
+        io.section(*b"BIOS", 2, |io, v| {
             self.font_locked.state(io);
             self.syscalls_handled.state(io);
+            if v >= 2 {
+                self.gdc.state(io);
+                self.menu_exit_requested.state(io);
+                self.reboot_requested.state(io);
+            }
         });
     }
 }
@@ -213,30 +164,317 @@ impl Stateful for Bios {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_bus::map::{FLASH_SIZE, MAIN_RAM_SIZE};
+    use dc_bus::traits::{DiscKind, DiscSource, TrackEntry};
 
-    #[test]
-    fn ip_bin_header_parse() {
-        let mut hdr = [b' '; 256];
-        hdr[0..15].copy_from_slice(b"SEGA SEGAKATANA");
-        hdr[0x30..0x33].copy_from_slice(b"JUE");
-        hdr[0x40..0x48].copy_from_slice(b"MK-51000");
-        hdr[0x4A..0x50].copy_from_slice(b"V1.001");
-        hdr[0x60..0x6C].copy_from_slice(b"1ST_READ.BIN");
-        hdr[0x80..0x8A].copy_from_slice(b"TEST TITLE");
+    struct SyntheticDisc {
+        kind: DiscKind,
+        tracks: Vec<TrackEntry>,
+        sectors: std::collections::BTreeMap<u32, [u8; 2048]>,
+    }
 
-        let id = parse_ip_bin_header(&hdr).expect("valid header");
-        assert_eq!(id.area_symbols, "JUE");
-        assert_eq!(id.product_number, "MK-51000");
-        assert_eq!(id.version, "V1.001");
-        assert_eq!(id.boot_filename, "1ST_READ.BIN");
-        assert_eq!(id.title, "TEST TITLE");
+    impl DiscSource for SyntheticDisc {
+        fn kind(&self) -> DiscKind {
+            self.kind
+        }
+        fn tracks(&self) -> &[TrackEntry] {
+            &self.tracks
+        }
+        fn read_sector_raw(&mut self, fad: u32, out: &mut [u8; 2352]) -> Result<(), String> {
+            let user = self.sectors.get(&fad).ok_or_else(|| format!("missing sector {fad}"))?;
+            out.fill(0);
+            out[15] = 1; // Mode 1
+            out[16..16 + 2048].copy_from_slice(user);
+            Ok(())
+        }
+    }
+
+    fn build_synthetic_disc(boot_name: &str, periph: &str, bin: &[u8]) -> SyntheticDisc {
+        let mut sectors = std::collections::BTreeMap::new();
+        let base_fad = GD_HD_START_FAD;
+
+        // IP.BIN (16 sectors at base_fad)
+        let mut ip = [b' '; 2048];
+        ip[0..15].copy_from_slice(b"SEGA SEGAKATANA");
+        ip[0x30..0x33].copy_from_slice(b"JUE");
+        ip[0x38..0x38 + periph.len()].copy_from_slice(periph.as_bytes());
+        ip[0x40..0x48].copy_from_slice(b"T1202N  ");
+        ip[0x4A..0x50].copy_from_slice(b"V1.001");
+        ip[0x60..0x60 + boot_name.len()].copy_from_slice(boot_name.as_bytes());
+        ip[0x80..0x8A].copy_from_slice(b"TEST GAME ");
+        sectors.insert(base_fad, ip);
+        for s in 1..16 {
+            sectors.insert(base_fad + s, [0u8; 2048]);
+        }
+
+        // ISO 9660 PVD at base_fad + 16, pointing root dir to LBA 45020 (FAD 45170)
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        let root_lba = 45_020u32;
+        pvd[156 + 2..156 + 6].copy_from_slice(&root_lba.to_le_bytes());
+        pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        sectors.insert(base_fad + 16, pvd);
+
+        // Root directory at FAD 45170 with one file entry pointing to LBA 45030 (FAD 45180)
+        let mut dir = [0u8; 2048];
+        let iso_name = format!("{boot_name};1");
+        let rec_len = (33 + iso_name.len() + 1) & !1;
+        dir[0] = rec_len as u8;
+        dir[2..6].copy_from_slice(&45_030u32.to_le_bytes());
+        dir[10..14].copy_from_slice(&(bin.len() as u32).to_le_bytes());
+        dir[25] = 0; // regular file
+        dir[32] = iso_name.len() as u8;
+        dir[33..33 + iso_name.len()].copy_from_slice(iso_name.as_bytes());
+        sectors.insert(root_lba + 150, dir);
+
+        // Boot file data at FAD 45180
+        let mut file_sec = [0u8; 2048];
+        file_sec[..bin.len()].copy_from_slice(bin);
+        sectors.insert(45_030 + 150, file_sec);
+
+        SyntheticDisc {
+            kind: DiscKind::GdRom,
+            tracks: vec![TrackEntry {
+                number: 3,
+                start_fad: base_fad,
+                end_fad: base_fad + 1000,
+                is_data: true,
+                high_density: true,
+            }],
+            sectors,
+        }
     }
 
     #[test]
-    fn descramble_preserves_length_and_tail() {
-        let input: Vec<u8> = (0u8..77).collect();
-        let out = descramble_1st_read(&input);
-        assert_eq!(out.len(), input.len());
-        assert_eq!(&out[64..], &input[64..]);
+    fn ip_bin_wince_detection_and_direct_boot() {
+        // Test non-1ST_READ.BIN filename ("0.BIN" like Marvel vs. Capcom)
+        let payload = [0x09u8, 0x00, 0x0B, 0x00, 0x12, 0x34, 0x56, 0x78];
+        let mut disc = build_synthetic_disc("0.BIN", "0799A10", &payload);
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let booted = boot_disc(&mut disc, &mut ram).expect("boot 0.BIN");
+        assert_eq!(booted.pc, BOOT_BIN_ENTRY_PC);
+        assert!(!booted.is_wince);
+        assert!(!booted.descrambled);
+        assert_eq!(&ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()], &payload);
+        assert_eq!(booted.identity.as_ref().expect("id").boot_filename, "0.BIN");
+
+        // Test Windows CE ("0WINCEOS.BIN" + peripherals bit 0)
+        let mut ce_disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &payload);
+        let ce = boot_disc(&mut ce_disc, &mut ram).expect("boot WinCE");
+        assert!(ce.is_wince);
+    }
+
+    #[test]
+    fn flash_init_valid_crc_and_syscalls() {
+        let mut bios = Bios::new();
+        bios.record_boundary_events = true;
+        let mut flash = vec![0u8; FLASH_SIZE];
+        bios.init_flash(
+            &mut flash,
+            Region::Usa,
+            Broadcast::Ntsc,
+            CableType::Vga,
+            Language::English,
+        );
+
+        // Verify Partition 0 factory bytes and Partition 2 block 0x0005 inverted CRC-16
+        assert_eq!(&flash[0x1A000..0x1A005], b"00110");
+        assert_eq!(&flash[0x1C000..0x1C010], KATANA_FLASH_MAGIC);
+        let blk1 = &flash[0x1C040..0x1C080];
+        let stored_crc = u16::from_le_bytes([blk1[62], blk1[63]]);
+        assert_eq!(stored_crc, flash_crc16(&blk1[0..62]));
+
+        // Verify clean-room bitmap font is non-empty for 'A'
+        let a_off = BIOS_FONT_ROM_OFFSET + ((b'A' - 0x20) as usize) * HALF_WIDTH_GLYPH_BYTES;
+        assert!(bios.rom()[a_off..a_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
+
+        // Install RAM vectors and test ROMFONT (R1!), FLASHROM_INFO, SYSINFO_ID, and GDC PIOREAD
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        install_hle_ram_vectors(&mut ram, &flash);
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // ROMFONT_ADDRESS (R1 = 0)
+        let mut r = [0u32; 16];
+        r[1] = 0;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::FONT,
+            pr: 0x8C01_0004,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
+        assert_eq!(r[0], BIOS_FONT_VIRTUAL_ADDR);
+
+        // ROMFONT_LOCK (R1 = 1) succeeds once, then fails while locked
+        r[1] = 1;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::FONT,
+            pr: 0x8C01_0008,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: None,
+        };
+        bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
+        assert_eq!(r[0], 0);
+        assert!(bios.font_locked);
+
+        // FLASHROM_INFO(part = 2 -> 0x1C000, 0x4000)
+        r = [0u32; 16];
+        r[4] = 2;
+        r[5] = 0x8C02_0000;
+        r[7] = 0;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::FLASHROM,
+            pr: 0x8C01_000C,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: None,
+        };
+        bios.handle_syscall(BiosSyscall::FlashRom, &mut ctx);
+        assert_eq!(r[0], 0);
+        assert_eq!(
+            u32::from_le_bytes([ram[0x20000], ram[0x20001], ram[0x20002], ram[0x20003]]),
+            0x1C000
+        );
+        assert_eq!(
+            u32::from_le_bytes([ram[0x20004], ram[0x20005], ram[0x20006], ram[0x20007]]),
+            0x4000
+        );
+
+        // GDC PIOREAD of IP.BIN sector (FAD 45150, 1 sector -> 0x8C03_0000)
+        let params_off = 0x21000;
+        ram[params_off..params_off + 4].copy_from_slice(&GD_HD_START_FAD.to_le_bytes());
+        ram[params_off + 4..params_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        ram[params_off + 8..params_off + 12].copy_from_slice(&0x8C03_0000u32.to_le_bytes());
+        r = [0u32; 16];
+        r[4] = gdc_cmd::PIOREAD;
+        r[5] = 0x8C02_1000;
+        r[6] = 0;
+        r[7] = 0;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0010,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        assert_eq!(r[0], 1); // cmd id 1
+        assert_eq!(&ram[0x30000..0x3000F], b"SEGA SEGAKATANA");
+        assert_eq!(bios.boundary_events.len(), 4);
+    }
+
+    #[test]
+    fn descramble_roundtrip_and_tail() {
+        // Implement the inverse (scrambling) per Marcus Comstedt's documented algorithm
+        // and verify `descramble_1st_read(scramble(orig)) == orig` across multi-chunk sizes.
+        fn scramble_for_test(src: &[u8]) -> Vec<u8> {
+            let mut dst = vec![0u8; src.len()];
+            let mut seed: u32 = (src.len() as u32) & 0xFFFF;
+            let mut next_rand = |limit: usize| -> usize {
+                seed = (seed.wrapping_mul(2109).wrapping_add(9273)) & 0x7FFF;
+                (((seed.wrapping_add(0xC000)) & 0xFFFF) as usize * limit) >> 16
+            };
+            let mut pos = 0usize;
+            let mut remaining = src.len();
+            let mut chunk_sz = 2 * 1024 * 1024;
+            while chunk_sz >= 32 {
+                while remaining >= chunk_sz {
+                    let slices = chunk_sz / 32;
+                    let mut idx: Vec<usize> = (0..slices).collect();
+                    for i in (0..slices).rev() {
+                        let x = next_rand(i);
+                        idx.swap(i, x);
+                        let s = pos + idx[i] * 32;
+                        let d = pos + (slices - 1 - i) * 32;
+                        dst[d..d + 32].copy_from_slice(&src[s..s + 32]);
+                    }
+                    pos += chunk_sz;
+                    remaining -= chunk_sz;
+                }
+                chunk_sz >>= 1;
+            }
+            if remaining > 0 {
+                dst[pos..pos + remaining].copy_from_slice(&src[pos..pos + remaining]);
+            }
+            dst
+        }
+
+        for &len in &[105usize, 200, 4111] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let scrambled = scramble_for_test(&orig);
+            if len >= 128 {
+                assert_ne!(scrambled, orig);
+            }
+            let descrambled = descramble_1st_read(&scrambled);
+            assert_eq!(descrambled, orig);
+        }
+    }
+
+    #[test]
+    fn elf32_sh4_loader_and_gdc_toc_and_savestate() {
+        // Minimal valid 32-bit LE SH-4 ELF32 (e_machine = 42) with 1 PT_LOAD at 0x8C01_0000
+        let mut elf = vec![0u8; 52 + 32 + 16];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[18..20].copy_from_slice(&42u16.to_le_bytes()); // EM_SH
+        elf[24..28].copy_from_slice(&0x8C01_0000u32.to_le_bytes()); // e_entry
+        elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        elf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // Program header at offset 52
+        elf[52..56].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[56..60].copy_from_slice(&84u32.to_le_bytes()); // p_offset
+        elf[60..64].copy_from_slice(&0x8C01_0000u32.to_le_bytes()); // p_vaddr
+        elf[68..72].copy_from_slice(&8u32.to_le_bytes()); // p_filesz
+        elf[72..76].copy_from_slice(&16u32.to_le_bytes()); // p_memsz (8B BSS zero-fill)
+        elf[84..92].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut ram = vec![0xEEu8; MAIN_RAM_SIZE];
+        let res = load_elf(&elf, &mut ram).expect("valid SH-4 ELF");
+        assert_eq!(res.pc, 0x8C01_0000);
+        assert_eq!(res.binary_len, 16);
+        assert_eq!(&ram[0x10000..0x10008], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&ram[0x10008..0x10010], &[0u8; 8]);
+
+        // Test GDC GETTOC + CHECK_CMD + BIOS savestate round-trip
+        let mut bios = Bios::new();
+        let mut flash = vec![0u8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0x09, 0x00]);
+        let params_off = 0x22000;
+        ram[params_off..params_off + 4].copy_from_slice(&1u32.to_le_bytes()); // HD area
+        ram[params_off + 4..params_off + 8].copy_from_slice(&0x8C04_0000u32.to_le_bytes());
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::GETTOC2;
+        r[5] = 0x8C02_2000;
+        r[6] = 0;
+        r[7] = 0;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0020,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        let cmd_id = r[0];
+        assert_eq!(cmd_id, 1);
+        // Track 3 entry sits at index 2 (offset 8 in TOC) with FAD 45150 (0x00B05E)
+        let t3 = u32::from_le_bytes([ram[0x40008], ram[0x40009], ram[0x4000A], ram[0x4000B]]);
+        assert_eq!(t3 & 0x00FF_FFFF, GD_HD_START_FAD);
+
+        let saved = dc_bus::state::save_bytes(&mut bios);
+        let mut restored = Bios::new();
+        dc_bus::state::load_bytes(&mut restored, saved).expect("load bios state");
+        assert_eq!(restored.gdc.last_cmd_id, 1);
+        assert_eq!(restored.gdc.last_bytes_transferred, 408);
     }
 }

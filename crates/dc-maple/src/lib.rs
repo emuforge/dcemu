@@ -1,67 +1,25 @@
-//! Sega Dreamcast Maple Bus host controller and peripherals:
-//! - Standard Dreamcast Controller (4 ports, A..D)
-//! - Visual Memory Unit (VMU): 128 KiB Flash (256 x 512-byte blocks) + 48x32 LCD
-//! - Puru Puru / Jump Pack vibration motor
-//! - Light gun, keyboard, and mouse peripheral types
+//! Sega Dreamcast Maple Bus host controller, DMA descriptor chain processor,
+//! and peripherals:
+//! - Standard Dreamcast Controller (plus Arcade Stick, Twin Stick, Steering Wheel,
+//!   Light Gun, Keyboard, Mouse) across 4 ports (`A..D`)
+//! - Visual Memory Unit (VMU) on sub-slot 1: 128 KiB FAT-formatted persistent flash
+//!   (excluded from savestates per Commandment 6) + 48x32 monochrome LCD + Clock
+//! - Puru Puru / Jump Pack vibration motor on sub-slot 2
 #![forbid(unsafe_code)]
 
+pub mod controller;
+pub mod proto;
+pub mod purupuru;
+pub mod vmu;
+
+pub use controller::{KeyboardInput, MouseInput, PortDeviceKind};
+pub use purupuru::PuruPuru;
+pub use vmu::{Vmu, format_vmu_flash, is_vmu_formatted};
+
 use dc_bus::irq::{IrqController, istnrm};
-use dc_bus::traits::{
-    ControllerInput, MapleBusInterface, MaplePort, RumbleState, VMU_FLASH_SIZE, VmuLcdFrame,
-};
+use dc_bus::map::MAIN_RAM_SIZE;
+use dc_bus::traits::{ControllerInput, MapleBusInterface, MaplePort, RumbleState, VmuLcdFrame};
 use forge_state::{StateIo, Stateful};
-
-/// Peripheral device kind attached to a Maple main port.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PortDeviceKind {
-    /// No device connected.
-    None,
-    /// Standard Dreamcast controller (D-pad, A/B/X/Y, Start, Stick, L/R triggers).
-    #[default]
-    Controller,
-    /// Dreamcast Light Gun.
-    LightGun,
-    /// Dreamcast Keyboard.
-    Keyboard,
-    /// Dreamcast Mouse.
-    Mouse,
-}
-
-/// Visual Memory Unit (VMU) state: 128 KiB flash + 48x32 monochrome LCD.
-#[derive(Clone, Debug)]
-pub struct Vmu {
-    /// Whether this VMU is physically inserted in its expansion slot.
-    pub present: bool,
-    /// 128 KiB flash storage (`256` blocks x `512` bytes), persisted outside savestates.
-    pub flash: Vec<u8>,
-    /// Dirty flag set on flash writes so `apps/dcemu` can debounce saves to disk.
-    pub flash_dirty: bool,
-    /// Latest 48x32 1-bit LCD bitmap written by the game.
-    pub lcd: VmuLcdFrame,
-}
-
-impl Vmu {
-    /// Creates a new VMU initialized with clean formatted 128 KiB flash.
-    #[must_use]
-    pub fn new(present: bool) -> Self {
-        Self {
-            present,
-            flash: vec![0; VMU_FLASH_SIZE],
-            flash_dirty: false,
-            lcd: VmuLcdFrame::default(),
-        }
-    }
-
-    /// Replaces the VMU flash image (used when loading persistent saves from disk).
-    pub fn load_flash(&mut self, data: &[u8]) {
-        let len = data.len().min(VMU_FLASH_SIZE);
-        self.flash[..len].copy_from_slice(&data[..len]);
-        if len < VMU_FLASH_SIZE {
-            self.flash[len..].fill(0);
-        }
-        self.flash_dirty = false;
-    }
-}
 
 /// One physical Dreamcast controller port (`A..D`) and its sub-peripherals.
 #[derive(Clone, Debug)]
@@ -70,9 +28,15 @@ pub struct PortState {
     pub device: PortDeviceKind,
     /// Current controller input.
     pub input: ControllerInput,
-    /// Expansion slot 1 VMU.
+    /// Optional keyboard input (when `device == PortDeviceKind::Keyboard`).
+    pub keyboard: KeyboardInput,
+    /// Optional mouse input (when `device == PortDeviceKind::Mouse`).
+    pub mouse: MouseInput,
+    /// Expansion slot 1 (`0x01`): Visual Memory Unit (VMU).
     pub vmu: Vmu,
-    /// Expansion slot 2 Puru Puru / Jump Pack presence.
+    /// Expansion slot 2 (`0x02`): Puru Puru / Jump Pack rumble motor.
+    pub purupuru: PuruPuru,
+    /// Back-compat alias flag reflecting whether Puru Puru is inserted.
     pub rumble_present: bool,
     /// Active Puru Puru motor rumble state.
     pub rumble: RumbleState,
@@ -85,10 +49,27 @@ impl PortState {
         Self {
             device: if connected { PortDeviceKind::Controller } else { PortDeviceKind::None },
             input: ControllerInput::default(),
+            keyboard: KeyboardInput::default(),
+            mouse: MouseInput::default(),
             vmu: Vmu::new(vmu_present),
+            purupuru: PuruPuru::new(rumble_present),
             rumble_present,
             rumble: RumbleState::default(),
         }
+    }
+
+    /// Returns the 5-bit sub-peripheral presence mask reported in `SenderAddr`
+    /// when this port's main controller replies to Maple queries.
+    #[must_use]
+    pub const fn sub_slot_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.vmu.present {
+            mask |= 0x01;
+        }
+        if self.purupuru.present {
+            mask |= 0x02;
+        }
+        mask
     }
 }
 
@@ -122,8 +103,17 @@ impl MapleBus {
     /// Resets transient rumble and LCD states while preserving persistent VMU flash.
     pub fn reset(&mut self) {
         for port in &mut self.ports {
+            port.purupuru.reset();
             port.rumble = RumbleState::default();
             port.vmu.lcd = VmuLcdFrame::default();
+        }
+    }
+
+    /// Advances Puru Puru motor decay timers by one video frame.
+    pub fn tick_frame(&mut self) {
+        for port in &mut self.ports {
+            port.purupuru.tick_frame();
+            port.rumble = port.purupuru.rumble;
         }
     }
 
@@ -131,6 +121,11 @@ impl MapleBus {
     pub fn set_plugged(&mut self, port: MaplePort, plugged: bool) {
         self.ports[port as usize].device =
             if plugged { PortDeviceKind::Controller } else { PortDeviceKind::None };
+    }
+
+    /// Sets the specific main peripheral device kind on `port`.
+    pub fn set_device_kind(&mut self, port: MaplePort, kind: PortDeviceKind) {
+        self.ports[port as usize].device = kind;
     }
 
     /// Collects active VMU LCD frames across all ports that have a VMU inserted.
@@ -145,11 +140,135 @@ impl MapleBus {
             })
             .collect()
     }
+
+    fn dispatch_packet(
+        &mut self,
+        port_idx: usize,
+        recipient: u8,
+        cmd: u8,
+        params: &[u32],
+        reply: &mut Vec<u32>,
+    ) -> Option<(u8, u8)> {
+        let port = self.ports.get_mut(port_idx)?;
+        if port.device == PortDeviceKind::None {
+            return None;
+        }
+        let port_bits = (port_idx as u8) << 6;
+        if (recipient & 0x20) != 0 {
+            // Addressed to the main peripheral on this port.
+            let resp_cmd = controller::handle_main_command(
+                port.device,
+                &port.input,
+                &port.keyboard,
+                &mut port.mouse,
+                cmd,
+                params,
+                reply,
+            )?;
+            let sender = port_bits | 0x20 | port.sub_slot_mask();
+            Some((sender, resp_cmd))
+        } else if (recipient & 0x01) != 0 && port.vmu.present {
+            // Sub-slot 1: VMU.
+            let resp_cmd = port.vmu.handle_command(cmd, params, reply);
+            Some((port_bits | 0x01, resp_cmd))
+        } else if (recipient & 0x02) != 0 && port.purupuru.present {
+            // Sub-slot 2: Puru Puru Jump Pack.
+            let resp_cmd = port.purupuru.handle_command(cmd, params, reply);
+            port.rumble = port.purupuru.rumble;
+            Some((port_bits | 0x02, resp_cmd))
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn read_ram_u32(ram: &[u8], off: usize) -> u32 {
+    if off + 4 <= ram.len() {
+        u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]])
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn write_ram_u32(ram: &mut [u8], off: usize, val: u32) {
+    if off + 4 <= ram.len() {
+        ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
 }
 
 impl MapleBusInterface for MapleBus {
-    fn process_dma(&mut self, _mdstar: u32, _ram: &mut [u8], irqs: &mut dyn IrqController) {
-        // Milestone 1 scaffold: signal Maple DMA completion immediately.
+    fn process_dma(&mut self, mdstar: u32, ram: &mut [u8], irqs: &mut dyn IrqController) {
+        const MAX_DESCRIPTORS: usize = 256;
+        let ram_mask = if ram.len().is_power_of_two() && !ram.is_empty() {
+            ram.len() - 1
+        } else {
+            MAIN_RAM_SIZE - 1
+        };
+        let mut cursor = (mdstar as usize) & ram_mask;
+        let mut params = Vec::with_capacity(132);
+        let mut reply = Vec::with_capacity(132);
+
+        for _ in 0..MAX_DESCRIPTORS {
+            let desc = read_ram_u32(ram, cursor);
+            let end_of_list = (desc & 0x8000_0000) != 0;
+            let port_idx = ((desc >> 16) & 0x03) as usize;
+            let pattern = (desc >> 8) & 0x07;
+            let extra_words = (desc & 0xFF) as usize;
+
+            match pattern {
+                0 => {
+                    // Normal transmit + receive descriptor.
+                    let recv_addr = (read_ram_u32(ram, (cursor + 4) & ram_mask) as usize)
+                        & 0x1FFF_FFE0
+                        & ram_mask;
+                    let header = read_ram_u32(ram, (cursor + 8) & ram_mask);
+                    let data_words = ((header >> 24) & 0xFF) as usize;
+                    let host_sender = ((header >> 16) & 0xFF) as u8;
+                    let recipient = ((header >> 8) & 0xFF) as u8;
+                    let cmd = (header & 0xFF) as u8;
+
+                    params.clear();
+                    let payload_count = data_words.min(extra_words);
+                    for i in 0..payload_count {
+                        params.push(read_ram_u32(ram, (cursor + 12 + i * 4) & ram_mask));
+                    }
+
+                    reply.clear();
+                    match self.dispatch_packet(port_idx, recipient, cmd, &params, &mut reply) {
+                        Some((dev_sender, resp_cmd)) => {
+                            let resp_len = reply.len().min(255) as u32;
+                            let resp_header = (resp_len << 24)
+                                | (u32::from(dev_sender) << 16)
+                                | (u32::from(host_sender) << 8)
+                                | u32::from(resp_cmd);
+                            write_ram_u32(ram, recv_addr, resp_header);
+                            for (i, &w) in reply.iter().take(255).enumerate() {
+                                write_ram_u32(ram, (recv_addr + 4 + i * 4) & ram_mask, w);
+                            }
+                        }
+                        None => {
+                            // Timeout / no device present: 0xFFFF_FFFF in first word of recv buffer.
+                            write_ram_u32(ram, recv_addr, 0xFFFF_FFFF);
+                        }
+                    }
+                    cursor = (cursor + (extra_words + 3) * 4) & ram_mask;
+                }
+                7 | 2 | 3 | 4 => {
+                    // NOP / Light Gun / Reset single-word descriptor.
+                    cursor = (cursor + 4) & ram_mask;
+                }
+                _ => {
+                    cursor = (cursor + 4) & ram_mask;
+                }
+            }
+
+            if end_of_list {
+                break;
+            }
+        }
+
         irqs.raise_normal(istnrm::MAPLE_DMA_DONE);
     }
 
@@ -159,7 +278,7 @@ impl MapleBusInterface for MapleBus {
 
     fn rumble(&self, port: MaplePort) -> RumbleState {
         let p = &self.ports[port as usize];
-        if p.rumble_present { p.rumble } else { RumbleState::default() }
+        if p.purupuru.present { p.rumble } else { RumbleState::default() }
     }
 
     fn vmu_lcd(&self, port: MaplePort) -> Option<&VmuLcdFrame> {
@@ -190,5 +309,171 @@ impl Stateful for MapleBus {
                 port.rumble.high.state(io);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dc_bus::traits::controller_buttons;
+    use proto::{cmd, func};
+
+    #[derive(Default)]
+    struct MockIrq(u32);
+    impl IrqController for MockIrq {
+        fn raise_normal(&mut self, bits: u32) {
+            self.0 |= bits;
+        }
+        fn set_external(&mut self, _bits: u32, _asserted: bool) {}
+        fn raise_error(&mut self, _bits: u32) {}
+        fn sh4_irl(&self) -> u8 {
+            15
+        }
+    }
+
+    fn write_u32(ram: &mut [u8], off: usize, v: u32) {
+        ram[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn read_u32(ram: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]])
+    }
+
+    #[test]
+    fn maple_dma_devinfo_and_controller_getcond() {
+        let mut bus = MapleBus::new(true, false, true);
+        bus.set_controller(
+            MaplePort::A,
+            ControllerInput {
+                buttons: controller_buttons::A | controller_buttons::START,
+                l_trigger: 0x80,
+                r_trigger: 0xFF,
+                stick_x: 0x20,
+                stick_y: 0xE0,
+                ..ControllerInput::default()
+            },
+        );
+        let mut ram = vec![0u8; 4096];
+        let mut irq = MockIrq::default();
+
+        // Descriptor 0: DEVINFO to Port A main (0x20), recv at 0x0400
+        write_u32(&mut ram, 0x000, 0x0000_0000); // port 0, pattern 0, len 0
+        write_u32(&mut ram, 0x004, 0x0400);
+        write_u32(&mut ram, 0x008, (0x20 << 8) | u32::from(cmd::DEVINFO));
+
+        // Descriptor 1 (last): GETCOND(CONTROLLER) to Port A main (0x20), recv at 0x0600
+        write_u32(&mut ram, 0x00C, 0x8000_0001); // end_of_list, port 0, len 1
+        write_u32(&mut ram, 0x010, 0x0600);
+        write_u32(&mut ram, 0x014, (1 << 24) | (0x20 << 8) | u32::from(cmd::GETCOND));
+        write_u32(&mut ram, 0x018, func::CONTROLLER);
+
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(irq.0, istnrm::MAPLE_DMA_DONE);
+
+        // Verify DEVINFO response: 28 words, sender = 0x23 (main + slot1 VMU + slot2 PuruPuru)
+        let hdr0 = read_u32(&ram, 0x400);
+        assert_eq!(hdr0 & 0xFF, u32::from(cmd::DEVINFO_RESP));
+        assert_eq!((hdr0 >> 16) & 0xFF, 0x23);
+        assert_eq!(hdr0 >> 24, 28);
+        assert_eq!(read_u32(&ram, 0x404), func::CONTROLLER);
+
+        // Verify GETCOND response: active-low A + START cleared
+        let hdr1 = read_u32(&ram, 0x600);
+        assert_eq!(hdr1 & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        assert_eq!(hdr1 >> 24, 3);
+        assert_eq!(read_u32(&ram, 0x604), func::CONTROLLER);
+        let w1 = read_u32(&ram, 0x608);
+        let btns = (w1 & 0xFFFF) as u16;
+        assert_eq!(btns, !(controller_buttons::A | controller_buttons::START));
+        assert_eq!((w1 >> 16) & 0xFF, 0xFF); // R trigger
+        assert_eq!((w1 >> 24) & 0xFF, 0x80); // L trigger
+        let w2 = read_u32(&ram, 0x60C);
+        assert_eq!(w2 & 0xFF, 0x20); // Stick X
+        assert_eq!((w2 >> 8) & 0xFF, 0xE0); // Stick Y
+    }
+
+    #[test]
+    fn vmu_fat_format_block_rw_lcd_and_purupuru() {
+        let mut bus = MapleBus::new(true, false, true);
+        let flash = bus.vmu_flash(MaplePort::A).expect("VMU present");
+        assert!(is_vmu_formatted(flash));
+
+        let mut ram = vec![0u8; 8192];
+        let mut irq = MockIrq::default();
+
+        // 1. Write 4 phases (128B each) to VMU block 5 via Maple DMA BWRITE + BSYNC
+        let blk_be = u32::from(5u16.to_be()) << 16;
+        for phase in 0u32..4 {
+            let pt_word = blk_be | (phase << 8);
+            write_u32(&mut ram, 0x000, 0x8000_0000 | 34); // 2 + 32 payload words
+            write_u32(&mut ram, 0x004, 0x1000);
+            write_u32(&mut ram, 0x008, (34 << 24) | (0x01 << 8) | u32::from(cmd::BWRITE));
+            write_u32(&mut ram, 0x00C, func::MEMCARD);
+            write_u32(&mut ram, 0x010, pt_word);
+            for w in 0..32u32 {
+                write_u32(&mut ram, 0x014 + (w as usize) * 4, 0xA500_0000 | (phase << 8) | w);
+            }
+            bus.process_dma(0x000, &mut ram, &mut irq);
+            assert_eq!(read_u32(&ram, 0x1000) & 0xFF, u32::from(cmd::ACK));
+        }
+
+        // 2. Read block 5 back via BREAD
+        write_u32(&mut ram, 0x000, 0x8000_0002);
+        write_u32(&mut ram, 0x004, 0x1000);
+        write_u32(&mut ram, 0x008, (2 << 24) | (0x01 << 8) | u32::from(cmd::BREAD));
+        write_u32(&mut ram, 0x00C, func::MEMCARD);
+        write_u32(&mut ram, 0x010, blk_be);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(read_u32(&ram, 0x1000) & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        assert_eq!(read_u32(&ram, 0x100C), 0xA500_0000);
+        assert_eq!(read_u32(&ram, 0x100C + 32 * 4), 0xA500_0100);
+
+        // 3. Write 48x32 VMU LCD bitmap via BWRITE(LCD)
+        write_u32(&mut ram, 0x000, 0x8000_0000 | 50);
+        write_u32(&mut ram, 0x004, 0x1000);
+        write_u32(&mut ram, 0x008, (50 << 24) | (0x01 << 8) | u32::from(cmd::BWRITE));
+        write_u32(&mut ram, 0x00C, func::LCD);
+        write_u32(&mut ram, 0x010, 0);
+        write_u32(&mut ram, 0x014, 0xDEAD_BEEF);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        let lcd = bus.vmu_lcd(MaplePort::A).expect("VMU LCD");
+        assert_eq!(lcd.revision, 1);
+        assert_eq!(&lcd.pixels[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+
+        // 4. Trigger Puru Puru rumble on Port A slot 2 (0x02)
+        write_u32(&mut ram, 0x000, 0x8000_0002);
+        write_u32(&mut ram, 0x004, 0x1000);
+        write_u32(&mut ram, 0x008, (2 << 24) | (0x02 << 8) | u32::from(cmd::SETCOND));
+        write_u32(&mut ram, 0x00C, func::PURUPURU);
+        write_u32(&mut ram, 0x010, 0x10_18_70_10); // intensity=7, freq=0x18, duration=0x10
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert!(bus.rumble(MaplePort::A).low > 0.5);
+        assert!(bus.rumble(MaplePort::A).high > 0.5);
+    }
+
+    #[test]
+    fn disconnected_port_returns_timeout_and_keyboard_mouse_work() {
+        let mut bus = MapleBus::new(false, false, false);
+        let mut ram = vec![0u8; 4096];
+        let mut irq = MockIrq::default();
+
+        // Port B is disconnected -> response buffer gets 0xFFFF_FFFF
+        write_u32(&mut ram, 0x000, 0x8001_0000); // end_of_list, port 1 (B)
+        write_u32(&mut ram, 0x004, 0x0400);
+        write_u32(&mut ram, 0x008, (0x60 << 8) | u32::from(cmd::DEVINFO));
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(read_u32(&ram, 0x400), 0xFFFF_FFFF);
+
+        // Attach Keyboard on Port B and query GETCOND
+        bus.set_device_kind(MaplePort::B, PortDeviceKind::Keyboard);
+        bus.ports[1].keyboard.keys[0] = 0x04; // 'A' HID scancode
+        write_u32(&mut ram, 0x000, 0x8001_0001); // end_of_list, port 1, len 1
+        write_u32(&mut ram, 0x004, 0x0400);
+        write_u32(&mut ram, 0x008, (1 << 24) | (0x60 << 8) | u32::from(cmd::GETCOND));
+        write_u32(&mut ram, 0x00C, func::KEYBOARD);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+        assert_eq!(read_u32(&ram, 0x400) & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        assert_eq!(read_u32(&ram, 0x404), func::KEYBOARD);
+        assert_eq!((read_u32(&ram, 0x408) >> 16) & 0xFF, 0x04);
     }
 }

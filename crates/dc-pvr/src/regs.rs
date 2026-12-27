@@ -404,6 +404,8 @@ impl PvrRegs {
         self.set(reg_offset::SPG_VBLANK_INT, 480);
         self.set(reg_offset::SPG_VBLANK, (524 << 16) | 480);
         self.set(reg_offset::SCALER_CTL, 0x0400);
+        // Dreamcast BIOS initializes PT_ALPHA_REF to 0xFF (discard alpha < 255 in punch-through).
+        self.set(reg_offset::PT_ALPHA_REF, 0x0000_00FF);
     }
 
     /// Reads a raw core register by byte offset (`0x000..=0x1FC`).
@@ -505,6 +507,13 @@ impl PvrRegs {
     pub fn ta_glob_tile_clip(&self) -> (u32, u32) {
         let raw = self.get(reg_offset::TA_GLOB_TILE_CLIP);
         ((raw & 0x3F) + 1, ((raw >> 16) & 0x0F) + 1)
+    }
+
+    /// Returns whether `TA_GLOB_TILE_CLIP` has been programmed (non-zero).
+    #[inline]
+    #[must_use]
+    pub fn ta_glob_tile_clip_programmed(&self) -> bool {
+        self.get(reg_offset::TA_GLOB_TILE_CLIP) != 0
     }
 
     /// Returns `VO_BORDER_COL` as opaque RGBA8888 `[r, g, b, 255]`.

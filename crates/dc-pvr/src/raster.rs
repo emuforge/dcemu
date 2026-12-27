@@ -1272,40 +1272,9 @@ fn resolve_clip_bounds(
     scene: &PvrScene,
     ws_scale: Option<f32>,
 ) -> (usize, usize, usize, usize, usize, usize) {
-    let (mut min_x, mut max_x) = scene.clip_x;
-    let (mut min_y, mut max_y) = scene.clip_y;
-    if min_x == 0 && max_x == 0 {
-        max_x = (scene.tile_clip.0 * 32).saturating_sub(1).clamp(63, 1023);
-    }
-    if min_y == 0 && max_y == 0 {
-        max_y = (scene.tile_clip.1 * 32).saturating_sub(1).clamp(63, 1023);
-    }
-    if max_x < min_x {
-        std::mem::swap(&mut min_x, &mut max_x);
-    }
-    if max_y < min_y {
-        std::mem::swap(&mut min_y, &mut max_y);
-    }
-    let mut min_x = (min_x as usize).min(1023);
-    let mut max_x = (max_x as usize).min(1023);
-    let min_y = (min_y as usize).min(1023);
-    let max_y = (max_y as usize).min(1023);
-    let fb_w = (max_x + 1).clamp(1, 1024);
-    let fb_h = (max_y + 1).clamp(1, 1024);
-    if let Some(scale) = ws_scale {
-        // Full-width clips expand across the entire framebuffer; partial clips scale around center.
-        if min_x <= 1 && max_x + 2 >= fb_w {
-            min_x = 0;
-            max_x = fb_w - 1;
-        } else {
-            let center = fb_w as f32 * 0.5;
-            min_x = (center + (min_x as f32 - center) * scale).floor().clamp(0.0, (fb_w - 1) as f32)
-                as usize;
-            max_x = (center + (max_x as f32 - center) * scale).ceil().clamp(0.0, (fb_w - 1) as f32)
-                as usize;
-        }
-    }
-    (min_x, max_x, min_y, max_y, fb_w, fb_h)
+    let (min_x, max_x, min_y, max_y, fb_w, fb_h) =
+        crate::scene::resolve_render_bounds(scene, ws_scale);
+    (min_x as usize, max_x as usize, min_y as usize, max_y as usize, fb_w as usize, fb_h as usize)
 }
 
 /// Precomputed 4-bit subpixel (`1/16` px) integer triangle edge setup with exact

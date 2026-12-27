@@ -537,9 +537,9 @@ impl TaParser {
             return;
         }
 
-        let x = read_f32(pkt, 4);
-        let y = read_f32(pkt, 8);
-        let inv_w = read_f32(pkt, 12);
+        let x = read_f32_raw(pkt, 4);
+        let y = read_f32_raw(pkt, 8);
+        let inv_w = read_f32_raw(pkt, 12);
 
         let mut vert = SceneVertex { x, y, inv_w, ..Default::default() };
 
@@ -614,11 +614,18 @@ impl TaParser {
         if list_type.is_modifier() {
             let tri = ModifierTriangle {
                 verts: [
-                    [read_f32(pkt, 4), read_f32(pkt, 8), read_f32(pkt, 12)],
-                    [read_f32(pkt, 16), read_f32(pkt, 20), read_f32(pkt, 24)],
-                    [read_f32(pkt, 28), read_f32(pkt, 32), read_f32(pkt, 36)],
+                    [read_f32_raw(pkt, 4), read_f32_raw(pkt, 8), read_f32_raw(pkt, 12)],
+                    [read_f32_raw(pkt, 16), read_f32_raw(pkt, 20), read_f32_raw(pkt, 24)],
+                    [read_f32_raw(pkt, 28), read_f32_raw(pkt, 32), read_f32_raw(pkt, 36)],
                 ],
             };
+            if !tri
+                .verts
+                .iter()
+                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[2] > 0.0)
+            {
+                return;
+            }
             let (tris, mods) = match list_type {
                 ListType::OpaqueModifier => {
                     (&mut scene.opaque_mod_triangles, &mut scene.opaque_modifiers)
@@ -643,9 +650,9 @@ impl TaParser {
             return;
         }
 
-        let x = read_f32(pkt, 4);
-        let y = read_f32(pkt, 8);
-        let inv_w = read_f32(pkt, 12);
+        let x = read_f32_raw(pkt, 4);
+        let y = read_f32_raw(pkt, 8);
+        let inv_w = read_f32_raw(pkt, 12);
         let mut vert = SceneVertex { x, y, inv_w, ..Default::default() };
 
         if !self.global.volume {
@@ -712,19 +719,39 @@ impl TaParser {
     /// Decodes a 64-byte Sprite Vertex (Type 15 non-textured, Type 16 textured)
     /// into 4 vertices `(A, B, C, D)` and 2 coplanar triangles `(A, B, C)` and `(A, C, D)`.
     fn process_sprite_vertex(&mut self, list_type: ListType, pkt: &[u8; 64], scene: &mut PvrScene) {
-        let ax = read_f32(pkt, 4);
-        let ay = read_f32(pkt, 8);
-        let az = read_f32(pkt, 12);
-        let bx = read_f32(pkt, 16);
-        let by = read_f32(pkt, 20);
-        let bz = read_f32(pkt, 24);
-        let cx = read_f32(pkt, 28);
-        let cy = read_f32(pkt, 32);
-        let cz = read_f32(pkt, 36);
-        let dx = read_f32(pkt, 40);
-        let dy = read_f32(pkt, 44);
+        let ax = read_f32_raw(pkt, 4);
+        let ay = read_f32_raw(pkt, 8);
+        let az = read_f32_raw(pkt, 12);
+        let bx = read_f32_raw(pkt, 16);
+        let by = read_f32_raw(pkt, 20);
+        let bz = read_f32_raw(pkt, 24);
+        let cx = read_f32_raw(pkt, 28);
+        let cy = read_f32_raw(pkt, 32);
+        let cz = read_f32_raw(pkt, 36);
+        let dx = read_f32_raw(pkt, 40);
+        let dy = read_f32_raw(pkt, 44);
         let dz_raw = az + cz - bz;
-        let dz = if dz_raw.is_finite() { dz_raw } else { az };
+        let dz = if dz_raw.is_finite() && dz_raw > 0.0 { dz_raw } else { az };
+
+        if !(ax.is_finite()
+            && ay.is_finite()
+            && az.is_finite()
+            && az > 0.0
+            && bx.is_finite()
+            && by.is_finite()
+            && bz.is_finite()
+            && bz > 0.0
+            && cx.is_finite()
+            && cy.is_finite()
+            && cz.is_finite()
+            && cz > 0.0
+            && dx.is_finite()
+            && dy.is_finite()
+            && dz.is_finite()
+            && dz > 0.0)
+        {
+            return;
+        }
 
         let (au, av, bu, bv, cu, cv, du, dv) = if self.global.texture {
             let (au, av) = decode_uv16(read_u32(pkt, 52));
@@ -804,15 +831,30 @@ impl TaParser {
         scene.vertices.push(vert);
 
         if self.strip_count >= 2 {
-            // Keep provoking vertex (`v_idx`) last while alternating winding parity
-            // so both flat shading and face culling match PowerVR2 strip behavior.
-            let odd = (self.strip_count & 1) != 0;
-            if odd {
-                scene.indices.extend_from_slice(&[self.strip_prev[1], self.strip_prev[0], v_idx]);
-            } else {
-                scene.indices.extend_from_slice(&[self.strip_prev[0], self.strip_prev[1], v_idx]);
+            // Reject triangles containing non-finite (+/-inf, NaN) or behind-camera
+            // (inv_w <= 0) vertices, matching PowerVR2 TA/FPU hardware culling while
+            // still advancing strip parity across the rest of the strip.
+            let v0 = &scene.vertices[self.strip_prev[0] as usize];
+            let v1 = &scene.vertices[self.strip_prev[1] as usize];
+            if vertex_pos_valid(v0) && vertex_pos_valid(v1) && vertex_pos_valid(&vert) {
+                // Keep provoking vertex (`v_idx`) last while alternating winding parity
+                // so both flat shading and face culling match PowerVR2 strip behavior.
+                let odd = (self.strip_count & 1) != 0;
+                if odd {
+                    scene.indices.extend_from_slice(&[
+                        self.strip_prev[1],
+                        self.strip_prev[0],
+                        v_idx,
+                    ]);
+                } else {
+                    scene.indices.extend_from_slice(&[
+                        self.strip_prev[0],
+                        self.strip_prev[1],
+                        v_idx,
+                    ]);
+                }
+                self.add_indices_to_active_group(list_type, 3, scene);
             }
-            self.add_indices_to_active_group(list_type, 3, scene);
         }
 
         if end_of_strip {
@@ -859,6 +901,16 @@ pub fn encode_uv16(u: f32, v: f32) -> u32 {
 #[inline]
 fn read_u32(slice: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+}
+
+#[inline]
+fn vertex_pos_valid(v: &SceneVertex) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.inv_w.is_finite() && v.inv_w > 0.0
+}
+
+#[inline]
+fn read_f32_raw(slice: &[u8], off: usize) -> f32 {
+    f32::from_bits(read_u32(slice, off))
 }
 
 #[inline]

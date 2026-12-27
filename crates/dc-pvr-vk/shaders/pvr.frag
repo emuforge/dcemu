@@ -133,7 +133,9 @@ void main() {
     }
 
     if ((f & (1u << 5)) != 0u) {
-        if (col.a < pc.vp_fog.w) {
+        uint alpha_u8 = uint(clamp(col.a, 0.0, 1.0) * 255.0 + 0.5);
+        uint ref_u8 = uint(clamp(pc.vp_fog.w, 0.0, 1.0) * 255.0 + 0.5);
+        if (alpha_u8 < ref_u8) {
             discard;
         }
     }

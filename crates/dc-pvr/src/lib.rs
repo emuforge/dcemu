@@ -47,6 +47,7 @@ pub use scene::{
     BackgroundPlane, BlendFactor, CullingMode, DepthMode, FilterMode, FogMode, IspWord, ListType,
     ModifierTriangle, ModifierVolumeDraw, ModifierVolumeMode, PixelFormat, PolygonParams, PvrScene,
     SceneDrawGroup, SceneVertex, ShadingMode, TcwWord, TileClipRect, TspWord, UserClipMode,
+    resolve_render_bounds,
 };
 pub use ta::{TaPacketEvent, TaParser, decode_uv16, encode_uv16};
 pub use texture::{
@@ -2146,5 +2147,164 @@ mod tests {
         assert_eq!(irqs.normal & istnrm::TA_OPAQUE_MOD_DONE, 0);
         assert!(pvr.scene.opaque_modifiers.is_empty());
         assert_eq!(pvr.scene.trans_modifiers.len(), 2);
+    }
+
+    #[test]
+    fn clip_bounds_clamped_by_tile_clip_and_stride_prevents_vram_overflow() {
+        // Reproduces Soulcalibur's exact register layout: FB_X_CLIP=(0,640), FB_Y_CLIP=(0,480),
+        // TA_GLOB_TILE_CLIP=(20,15) tiles (640x480), Rgb888 (3 bpp), FB_W_LINESTRIDE=1920 bytes,
+        // and a texture immediately following the framebuffer at 0x200000 + 640*480*3 = 0x2E1000.
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        let fb_addr = 0x0020_0000u32;
+        let tex_after_fb = fb_addr + 640 * 480 * 3; // 0x002E_1000
+        assert_eq!(tex_after_fb, 0x002E_1000);
+        // Place non-zero sentinel bytes right at 0x2E1000..0x2E1020.
+        for i in 0..32u32 {
+            vram_write_u8_32(&mut pvr.vram, tex_after_fb + i, 0xA5);
+        }
+
+        pvr.write_reg(reg_offset::TA_GLOB_TILE_CLIP, (14 << 16) | 19, &mut irqs);
+        pvr.write_reg(reg_offset::FB_X_CLIP, 640 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 480 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 4, &mut irqs); // Rgb888 (3 bpp)
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 1920 / 8, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 0x0080_0009, &mut irqs); // Rgb888 | enable
+        pvr.write_reg(reg_offset::FB_R_SIZE, 0x0017_7DDF, &mut irqs); // 480 words * 4 / 3 = 640 x 480
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x00FF_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        assert_eq!(resolve_render_bounds(&pvr.scene, None), (0, 639, 0, 479, 640, 480));
+
+        // Adjacent texture memory immediately after row 479 must be completely untouched!
+        for i in 0..32u32 {
+            assert_eq!(
+                vram_read_u8_32(&pvr.vram, tex_after_fb + i),
+                0xA5,
+                "STARTRENDER overflowed past row 479 into adjacent texture byte +{i}"
+            );
+        }
+
+        // Verify display scanout dimensions match FB_R_SIZE (Soulcalibur 640x480 and Ikaruga 640x478).
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        assert_eq!((frame.width, frame.height), (640, 480));
+
+        pvr.write_reg(reg_offset::FB_R_CTRL, 0x0080_0005, &mut irqs); // Rgb565 | enable
+        pvr.write_reg(reg_offset::FB_R_SIZE, 0x0017_753F, &mut irqs); // 320 words * 2 = 640 x 478
+        pvr.read_display_rgba(&mut frame);
+        assert_eq!((frame.width, frame.height), (640, 478));
+    }
+
+    #[test]
+    fn punch_through_default_alpha_ref_discards_transparent_text_boxes() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Do NOT write PT_ALPHA_REF: verify power-on default (0xFF) discards alpha=0 texels.
+        assert_eq!(pvr.read_reg(reg_offset::PT_ALPHA_REF), 0xFF);
+
+        let fb_addr = 0x0010_0000u32;
+        let tex_addr = 0x0020_0000u32;
+        pvr.write_reg(reg_offset::FB_X_CLIP, 31 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 31 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 1, &mut irqs); // RGB565
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, (32 * 2) / 8, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 1 | (1 << 2), &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (31 << 10) | 15, &mut irqs);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x0000_8040, &mut irqs); // Teal background
+        pvr.write_reg(reg_offset::ISP_BACKGND_D, 0.0f32.to_bits(), &mut irqs);
+
+        // Pal4 ARGB1555 font texture: palette[0] = transparent black (0x0000), palette[1] = opaque white (0xFFFF).
+        pvr.write_reg(reg_offset::PAL_RAM_CTRL, 0, &mut irqs);
+        pvr.write_palette(0, 0x0000);
+        pvr.write_palette(1, 0xFFFF);
+        // 8x8 Pal4 twiddled texture: right half (x >= 4) uses index 1 (white), left half uses index 0 (transparent).
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let tidx = twiddle_index(x, y, 8, 8);
+                let byte_addr = tex_addr + (tidx >> 1);
+                let cur = vram_read_u8_64(&pvr.vram, byte_addr);
+                let val = if x >= 4 { 1u8 } else { 0u8 };
+                let next =
+                    if (tidx & 1) == 0 { (cur & 0xF0) | val } else { (cur & 0x0F) | (val << 4) };
+                vram_write_u8_64(&mut pvr.vram, byte_addr, next);
+            }
+        }
+
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        let isp = ((DepthMode::GreaterOrEqual as u32) << 29) | (1 << 25);
+        let tsp = (4 << 29) | (5 << 26) | (1 << 20) | (3 << 6); // SrcAlpha, InvSrcAlpha, use_alpha, ModulateAlpha, 8x8
+        let tcw = (5 << 27) | (tex_addr >> 3); // Pal4, pal_sel=0
+        pvr.submit_ta_packet(
+            &make_poly_global_32(ListType::PunchThrough, 1 << 3, isp, tsp, tcw),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(0.0, 0.0, 0.5, 0.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(32.0, 0.0, 0.5, 1.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(0.0, 32.0, 0.5, 0.0, 1.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(
+            &make_vertex_type3(32.0, 32.0, 0.5, 1.0, 1.0, 0xFFFF_FFFF, 0, true),
+            &mut irqs,
+        );
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 32 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+        // Left half (alpha=0) must show teal background, NOT an opaque black box!
+        assert!(px(6, 16)[1] > 110 && px(6, 16)[2] > 50, "expected teal bg, got {:?}", px(6, 16));
+        // Right half (alpha=255) must render opaque white glyph.
+        assert!(px(24, 16)[0] > 240 && px(24, 16)[1] > 240 && px(24, 16)[2] > 240);
+    }
+
+    #[test]
+    fn ta_rejects_non_finite_and_behind_camera_vertices_preserving_strip_parity() {
+        let mut parser = TaParser::new();
+        let mut scene = PvrScene::new();
+
+        let isp = (DepthMode::GreaterOrEqual as u32) << 29;
+        let tsp = (1 << 29) | (2 << 22);
+        parser.submit_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut scene);
+
+        // 6-vertex strip: v0, v1 valid; v2 = (-inf, +inf, +inf) clipped; v3, v4, v5 valid.
+        parser.submit_packet(&make_vertex_type0(10.0, 10.0, 0.5, 0xFFFF_0000, false), &mut scene);
+        parser.submit_packet(&make_vertex_type0(20.0, 10.0, 0.5, 0xFFFF_0000, false), &mut scene);
+        parser.submit_packet(
+            &make_vertex_type0(f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY, 0xFFFF_0000, false),
+            &mut scene,
+        );
+        parser.submit_packet(&make_vertex_type0(30.0, 10.0, 0.5, 0xFF00_FF00, false), &mut scene);
+        parser.submit_packet(&make_vertex_type0(40.0, 10.0, 0.5, 0xFF00_FF00, false), &mut scene);
+        parser.submit_packet(&make_vertex_type0(35.0, 30.0, 0.5, 0xFF00_FF00, true), &mut scene);
+
+        // Also submit a behind-camera strip (inv_w <= 0.0).
+        parser.submit_packet(&make_vertex_type0(10.0, 10.0, -0.2, 0xFF00_00FF, false), &mut scene);
+        parser.submit_packet(&make_vertex_type0(20.0, 10.0, 0.5, 0xFF00_00FF, false), &mut scene);
+        parser.submit_packet(&make_vertex_type0(15.0, 20.0, 0.5, 0xFF00_00FF, true), &mut scene);
+        parser.submit_packet(&make_eol(), &mut scene);
+
+        // Only the single valid triangle (v3, v4, v5) should be emitted (with odd parity swap: [v4, v3, v5]).
+        assert_eq!(scene.triangle_count(ListType::Opaque), 1);
+        assert_eq!(scene.indices, vec![4, 3, 5]);
     }
 }

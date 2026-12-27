@@ -688,6 +688,8 @@ pub struct PvrScene {
     pub clip_y: (u32, u32),
     /// Global tile count `(tiles_x, tiles_y)` from `TA_GLOB_TILE_CLIP`.
     pub tile_clip: (u32, u32),
+    /// Whether `TA_GLOB_TILE_CLIP` was explicitly programmed (non-zero).
+    pub tile_clip_programmed: bool,
     /// Hardware translucent autosort enable.
     pub autosort: bool,
     /// Punch-through alpha test threshold (`PT_ALPHA_REF`).
@@ -752,8 +754,9 @@ impl PvrScene {
             clip_x: (0, 639),
             clip_y: (0, 479),
             tile_clip: (20, 15),
+            tile_clip_programmed: false,
             autosort: true,
-            pt_alpha_ref: 0,
+            pt_alpha_ref: 0xFF,
             simple_shadow: false,
             shadow_scale: 0.5,
             cull_val: 0.0,
@@ -823,6 +826,7 @@ impl PvrScene {
         self.clip_x = regs.fb_x_clip();
         self.clip_y = regs.fb_y_clip();
         self.tile_clip = regs.ta_glob_tile_clip();
+        self.tile_clip_programmed = regs.ta_glob_tile_clip_programmed();
         self.autosort = regs.autosort_enabled();
         self.pt_alpha_ref = regs.pt_alpha_ref();
         let (simple_shadow, shadow_scale) = regs.fpu_shad_scale();
@@ -845,6 +849,74 @@ impl PvrScene {
 
         self.background = parse_background_plane(regs, vram);
     }
+}
+
+/// Resolves exact inclusive render clip bounds `(min_x, max_x, min_y, max_y)` and
+/// 1x render target dimensions `(fb_w, fb_h)` from `FB_X_CLIP`, `FB_Y_CLIP`,
+/// `TA_GLOB_TILE_CLIP`, and `FB_W_LINESTRIDE`.
+///
+/// On PowerVR2 TBDR hardware, the TA only bins 32x32 tiles inside
+/// `TA_GLOB_TILE_CLIP` (`0..tiles_x*32`, `0..tiles_y*32`) and writes rows bounded
+/// by `FB_W_LINESTRIDE`. Clamping `FB_X_CLIP`/`FB_Y_CLIP` against those hardware
+/// limits ensures games that write exclusive upper bounds (e.g. `max_x = 640`,
+/// `max_y = 480` on a 20x15 tile grid) render at exact `640x480` without
+/// overflowing row 480 into adjacent textures in VRAM.
+#[must_use]
+pub fn resolve_render_bounds(
+    scene: &PvrScene,
+    ws_scale: Option<f32>,
+) -> (u32, u32, u32, u32, u32, u32) {
+    let (mut min_x, mut max_x) = scene.clip_x;
+    let (mut min_y, mut max_y) = scene.clip_y;
+    let tile_w = scene.tile_clip.0.saturating_mul(32);
+    let tile_h = scene.tile_clip.1.saturating_mul(32);
+    if min_x == 0 && max_x == 0 {
+        max_x = tile_w.saturating_sub(1).clamp(63, 1023);
+    }
+    if min_y == 0 && max_y == 0 {
+        max_y = tile_h.saturating_sub(1).clamp(63, 1023);
+    }
+    if max_x < min_x {
+        std::mem::swap(&mut min_x, &mut max_x);
+    }
+    if max_y < min_y {
+        std::mem::swap(&mut min_y, &mut max_y);
+    }
+    if scene.tile_clip_programmed {
+        if tile_w > 0 {
+            max_x = max_x.min(tile_w - 1);
+        }
+        if tile_h > 0 {
+            max_y = max_y.min(tile_h - 1);
+        }
+    }
+    if scene.fb_w_linestride_bytes > 0 {
+        let bpp = scene.fb_w_ctrl.pack_mode.bytes_per_pixel();
+        let stride_px = (scene.fb_w_linestride_bytes / bpp) as u32;
+        if stride_px > 0 {
+            max_x = max_x.min(min_x.saturating_add(stride_px - 1));
+        }
+    }
+    let mut min_x = min_x.min(1023);
+    let mut max_x = max_x.clamp(min_x, 1023);
+    let min_y = min_y.min(1023);
+    let max_y = max_y.clamp(min_y, 1023);
+    let fb_w = (max_x + 1).clamp(1, 1024);
+    let fb_h = (max_y + 1).clamp(1, 1024);
+    if let Some(scale) = ws_scale {
+        // Full-width clips expand across the entire framebuffer; partial clips scale around center.
+        if min_x <= 1 && max_x + 2 >= fb_w {
+            min_x = 0;
+            max_x = fb_w - 1;
+        } else {
+            let center = fb_w as f32 * 0.5;
+            min_x = (center + (min_x as f32 - center) * scale).floor().clamp(0.0, (fb_w - 1) as f32)
+                as u32;
+            max_x = (center + (max_x as f32 - center) * scale).ceil().clamp(0.0, (fb_w - 1) as f32)
+                as u32;
+        }
+    }
+    (min_x, max_x, min_y, max_y, fb_w, fb_h)
 }
 
 /// Reads the PowerVR2 background plane descriptor from 32-bit linear VRAM at

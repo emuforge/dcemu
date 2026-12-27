@@ -34,11 +34,11 @@ void main() {
     v_off_flat = off_c;
 
     float inv_w = max(a_pos_z.z, 1e-7);
-    v_inv_w = a_pos_z.z;
+    v_inv_w = inv_w;
 
     float ndc_x = (a_pos_z.x / pc.vp_fog.x) * 2.0 - 1.0;
     float ndc_y = (a_pos_z.y / pc.vp_fog.y) * 2.0 - 1.0;
-    float ndc_z = clamp(a_pos_z.z / (a_pos_z.z + 1.0), 0.0, 1.0);
+    float ndc_z = clamp(inv_w / (inv_w + 1.0), 0.0, 1.0);
     float w_clip = 1.0 / inv_w;
 
     gl_Position = vec4(ndc_x * w_clip, ndc_y * w_clip, ndc_z * w_clip, w_clip);

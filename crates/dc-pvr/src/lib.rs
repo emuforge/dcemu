@@ -401,7 +401,12 @@ impl Pvr {
             reg_offset::REVISION => PVR_REVISION,
             reg_offset::SPG_STATUS => self.spg_status(),
             reg_offset::FB_C_SOF => self.current_fb_sof(),
-            reg_offset::TA_YUV_TEX_CNT => self.yuv.macroblock_count(),
+            reg_offset::TA_YUV_TEX_CNT => {
+                if std::env::var_os("DC_YUV_DBG").is_some() {
+                    eprintln!("[YUV] read TA_YUV_TEX_CNT -> {}", self.yuv.macroblock_count());
+                }
+                self.yuv.macroblock_count()
+            }
             _ => {
                 let idx = (offset as usize) >> 2;
                 self.regs.get(idx).copied().unwrap_or(0)
@@ -464,6 +469,8 @@ impl Pvr {
             reg_offset::SOFTRESET => {
                 if (val & 1) != 0 {
                     // Bit 0: Tile Accelerator soft reset.
+                    // Flush any partial-grid YUV writes before resetting the converter.
+                    self.flush_yuv_dirty_to_backend();
                     self.ta.list_init(&mut self.scene);
                     self.yuv.reset();
                     self.backend.list_init();
@@ -522,14 +529,18 @@ impl Pvr {
                 }
             }
             reg_offset::TA_YUV_TEX_BASE => {
+                // Flush any prior partial-grid YUV output before reconfiguring.
+                self.flush_yuv_dirty_to_backend();
                 let ctrl =
                     YuvTexCtrl::from_raw(self.regs[(reg_offset::TA_YUV_TEX_CTRL as usize) >> 2]);
                 self.yuv.configure(val, ctrl);
             }
             reg_offset::TA_YUV_TEX_CTRL => {
-                self.yuv.set_ctrl(YuvTexCtrl::from_raw(val));
+                let ctrl = YuvTexCtrl::from_raw(val);
+                self.yuv.set_ctrl(ctrl);
             }
             reg_offset::STARTRENDER => {
+                self.flush_yuv_dirty_to_backend();
                 self.sync_backend_regs_if_dirty();
                 if self.is_software_backend {
                     let regs_snap = self.pvr_regs();
@@ -628,16 +639,34 @@ impl Pvr {
     pub fn submit_yuv_packet(&mut self, packet: &[u8; 32], irqs: &mut dyn IrqController) {
         let completed = self.yuv.submit_packet(packet, &mut self.vram, &mut self.dirty);
         if completed {
-            // Invalidate the backend's view of the YUV output texture region.
-            let regs_snap = self.pvr_regs();
-            let base = regs_snap.yuv_tex_base();
-            let ctrl = regs_snap.yuv_tex_ctrl();
-            let byte_len = ctrl.total_macroblocks().saturating_mul(512);
-            let low = (base >> 1) & 0x003F_FFFC;
-            let half = (byte_len >> 1).saturating_add(4);
-            self.backend.on_vram_write(low, half);
-            self.backend.on_vram_write(0x0040_0000 | low, half);
+            self.flush_yuv_dirty_to_backend();
             irqs.raise_normal(istnrm::PVR_YUV_DONE);
+        }
+    }
+
+    /// Notifies the active rendering backend of any 64-bit VRAM range written by
+    /// the hardware YUV converter since the previous flush.
+    ///
+    /// Games such as Resident Evil 2 stream letterboxed FMV frames with fewer
+    /// macroblocks than the configured `TA_YUV_TEX_CTRL` grid (`mb_x * mb_y`)
+    /// and then reset or reconfigure the converter via `SOFTRESET` or
+    /// `TA_YUV_TEX_BASE`, never reaching grid completion. Flushing on completion,
+    /// reset, reconfiguration, and `STARTRENDER` keeps both software and Vulkan
+    /// texture caches coherent for partial and full YUV grids.
+    fn flush_yuv_dirty_to_backend(&mut self) {
+        if let Some((start64, byte_len)) = self.yuv.take_dirty_range_64() {
+            if byte_len >= VRAM_SIZE as u32 {
+                self.backend.on_vram_write(0, VRAM_SIZE as u32);
+                return;
+            }
+            let low = ((start64 & VRAM_MASK) >> 1) & 0x003F_FFFC;
+            let half = (byte_len >> 1).saturating_add(4);
+            if low.saturating_add(half) > 0x0040_0000 {
+                self.backend.on_vram_write(0, VRAM_SIZE as u32);
+            } else {
+                self.backend.on_vram_write(low, half);
+                self.backend.on_vram_write(0x0040_0000 | low, half);
+            }
         }
     }
 
@@ -756,6 +785,7 @@ impl Pvr {
         irqs: &mut dyn IrqController,
         extras: &mut RenderExtras<'_>,
     ) {
+        self.flush_yuv_dirty_to_backend();
         self.sync_backend_regs_if_dirty();
         let regs_snap = self.pvr_regs();
         self.scene.populate_render_state(&regs_snap, &self.vram);
@@ -2591,6 +2621,97 @@ mod tests {
         assert!(
             px[0] > 230 && (115..=145).contains(&px[1]) && px[2] < 16,
             "expected orange 64-bit RTT texel, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn partial_yuv_frame_invalidates_backend_texture_cache_without_completion() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Resident Evil 2 WinCE FMV pattern: configure a 32x32 macroblock grid
+        // (512x512 texture = 1024 macroblocks), stream only a partial letterboxed
+        // subset (1 macroblock here, never completing the 1024-MB grid), render,
+        // then SOFTRESET + reconfigure TA_YUV_TEX_BASE and stream a new frame.
+        let yuv_base = 0x0051_B800u32;
+        let sof = 0x0010_0000u32;
+        pvr.write_reg(reg_offset::FB_X_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0001, &mut irqs); // RGB565
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 4, &mut irqs); // 16*2/8
+        pvr.write_reg(reg_offset::FB_W_SOF1, sof, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, sof, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 1 | (1 << 2), &mut irqs); // enable + RGB565
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (15 << 10) | 7, &mut irqs);
+        pvr.write_reg(reg_offset::ISP_BACKGND_D, 0.0f32.to_bits(), &mut irqs);
+
+        let stream_partial_mb =
+            |pvr: &mut Pvr, irqs: &mut MockIrq, y_val: u8, u_val: u8, v_val: u8| {
+                pvr.write_reg(reg_offset::TA_YUV_TEX_CTRL, 0x0000_1F1F, irqs); // 32x32 YUV420
+                pvr.write_reg(reg_offset::TA_YUV_TEX_BASE, yuv_base, irqs);
+                // One YUV420 macroblock = 384 bytes = 12 x 32-byte FIFO bursts:
+                // packets 0..2 = U, 2..4 = V, 4..12 = Y0..Y3.
+                for pkt_idx in 0..12 {
+                    let fill = if pkt_idx < 2 {
+                        u_val
+                    } else if pkt_idx < 4 {
+                        v_val
+                    } else {
+                        y_val
+                    };
+                    pvr.submit_yuv_packet(&[fill; 32], irqs);
+                }
+                assert_eq!(irqs.normal & istnrm::PVR_YUV_DONE, 0, "grid must remain incomplete");
+            };
+
+        let render_yuv_quad = |pvr: &mut Pvr, irqs: &mut MockIrq| -> [u8; 4] {
+            pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, irqs);
+            // Textured opaque quad sampling top-left (0..16, 0..16) of the 512x512 YUV422 texture.
+            let isp = (DepthMode::Always as u32) << 29;
+            // TSP: Decal (0), 512x512 (size_u=6 << 3, size_v=6), no fog (2 << 22).
+            let tsp = (FogMode::Disabled as u32) << 22 | (6 << 3) | 6;
+            // TCW: PixelFormat::Yuv422 (3 << 27), non-twiddled (1 << 26), addr = yuv_base >> 3.
+            let tcw = (3 << 27) | (1 << 26) | (yuv_base >> 3);
+            pvr.submit_ta_packet(
+                &make_poly_global_32(ListType::Opaque, 1 << 3, isp, tsp, tcw),
+                irqs,
+            );
+            let mut v = |x: f32, y: f32, u: f32, v_coord: f32, eos: bool| {
+                let mut pkt = [0u8; 32];
+                write_u32_le(&mut pkt, 0, (7 << 29) | (u32::from(eos) << 28));
+                write_f32_le(&mut pkt, 4, x);
+                write_f32_le(&mut pkt, 8, y);
+                write_f32_le(&mut pkt, 12, 0.5);
+                write_f32_le(&mut pkt, 16, u);
+                write_f32_le(&mut pkt, 20, v_coord);
+                write_u32_le(&mut pkt, 24, 0xFFFF_FFFF);
+                pvr.submit_ta_packet(&pkt, irqs);
+            };
+            v(0.0, 0.0, 0.0, 0.0, false);
+            v(16.0, 0.0, 15.0 / 512.0, 0.0, false);
+            v(0.0, 16.0, 0.0, 15.0 / 512.0, false);
+            v(16.0, 16.0, 15.0 / 512.0, 15.0 / 512.0, true);
+            pvr.submit_ta_packet(&make_eol(), irqs);
+            pvr.write_reg(reg_offset::STARTRENDER, 1, irqs);
+            let mut frame = PvrFrame::default();
+            pvr.read_display_rgba(&mut frame);
+            let o = (8 * 16 + 8) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2], frame.rgba[o + 3]]
+        };
+
+        // Frame 0: dark grey (Y=32, U=128, V=128) -> warms SoftwarePvrBackend TextureCache.
+        stream_partial_mb(&mut pvr, &mut irqs, 32, 128, 128);
+        let px0 = render_yuv_quad(&mut pvr, &mut irqs);
+        assert!(px0[0] < 60 && px0[1] < 60 && px0[2] < 60, "frame 0 should be dark, got {px0:?}");
+
+        // Frame 1: RE2 issues SOFTRESET(1), rewrites TA_YUV_TEX_BASE, streams bright white
+        // (Y=240, U=128, V=128) as a partial grid, and renders. Cache MUST invalidate!
+        pvr.write_reg(reg_offset::SOFTRESET, 1, &mut irqs);
+        stream_partial_mb(&mut pvr, &mut irqs, 240, 128, 128);
+        let px1 = render_yuv_quad(&mut pvr, &mut irqs);
+        assert!(
+            px1[0] > 210 && px1[1] > 210 && px1[2] > 210,
+            "frame 1 must invalidate backend texture cache for partial YUV grid, got {px1:?}"
         );
     }
 }

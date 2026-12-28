@@ -4,6 +4,7 @@
 //! Reference: Marcus Comstedt (`mc.pp.se/dc/pvr.html`), KallistiOS (Modified BSD)
 //! `dc/pvr.h`, and `dreamcast.wiki` (facts only).
 
+use dc_bus::map::VRAM_SIZE;
 use forge_state::{StateIo, Stateful};
 
 use crate::regs::YuvTexCtrl;
@@ -42,6 +43,9 @@ pub struct YuvConverter {
     ctrl: YuvTexCtrl,
     /// Number of completed macroblocks (`TA_YUV_TEX_CNT`).
     macroblock_count: u32,
+    /// Unflushed 64-bit VRAM byte range `(start64, end64)` written by macroblocks
+    /// since the last [`Self::take_dirty_range_64`] call.
+    dirty_range_64: Option<(u32, u32)>,
 }
 
 impl Default for YuvConverter {
@@ -60,6 +64,7 @@ impl YuvConverter {
             base_addr_64: 0,
             ctrl: YuvTexCtrl::from_raw(0),
             macroblock_count: 0,
+            dirty_range_64: None,
         }
     }
 
@@ -70,6 +75,7 @@ impl YuvConverter {
         self.base_addr_64 = 0;
         self.ctrl = YuvTexCtrl::from_raw(0);
         self.macroblock_count = 0;
+        self.dirty_range_64 = None;
     }
 
     /// Configures a new YUV transfer (triggered on `TA_YUV_TEX_BASE` write).
@@ -90,6 +96,26 @@ impl YuvConverter {
     #[must_use]
     pub const fn macroblock_count(&self) -> u32 {
         self.macroblock_count
+    }
+
+    /// Takes and clears the unflushed 64-bit VRAM range `(start64, byte_len)`
+    /// written by converted macroblocks since the previous flush.
+    #[inline]
+    pub fn take_dirty_range_64(&mut self) -> Option<(u32, u32)> {
+        let (start64, end64) = self.dirty_range_64.take()?;
+        Some((start64, end64.saturating_sub(start64)))
+    }
+
+    #[inline]
+    fn record_dirty_64(&mut self, start64: u32, byte_len: u32) {
+        if byte_len == 0 {
+            return;
+        }
+        let end64 = start64.saturating_add(byte_len);
+        self.dirty_range_64 = Some(match self.dirty_range_64 {
+            Some((cur_start, cur_end)) => (cur_start.min(start64), cur_end.max(end64)),
+            None => (start64, end64),
+        });
     }
 
     /// Submits one 32-byte FIFO burst from `0x1080_0000`.
@@ -125,16 +151,21 @@ impl YuvConverter {
 
     /// Converts the staged 16x16 macroblock into packed YUV422 `[U, Y0, V, Y1]`
     /// words in 64-bit VRAM.
-    fn flush_macroblock(&self, vram: &mut [u8], dirty: &mut VramDirtyTracker) {
+    fn flush_macroblock(&mut self, vram: &mut [u8], dirty: &mut VramDirtyTracker) {
         let mb_x = self.ctrl.mb_x.max(1);
         let mb_idx = self.macroblock_count;
         let mb_col = mb_idx % mb_x;
         let mb_row = mb_idx / mb_x;
 
-        if self.ctrl.is_yuv422_input {
-            self.flush_yuv422_mb(mb_idx, mb_col, mb_row, mb_x, vram, dirty);
+        let (mb_base, mb_span) = if self.ctrl.is_yuv422_input {
+            self.flush_yuv422_mb(mb_idx, mb_col, mb_row, mb_x, vram, dirty)
         } else {
-            self.flush_yuv420_mb(mb_idx, mb_col, mb_row, mb_x, vram, dirty);
+            self.flush_yuv420_mb(mb_idx, mb_col, mb_row, mb_x, vram, dirty)
+        };
+        if mb_base.saturating_add(mb_span) > VRAM_SIZE as u32 {
+            self.record_dirty_64(0, VRAM_SIZE as u32);
+        } else {
+            self.record_dirty_64(mb_base, mb_span);
         }
     }
 
@@ -146,7 +177,7 @@ impl YuvConverter {
         mb_x: u32,
         vram: &mut [u8],
         dirty: &mut VramDirtyTracker,
-    ) {
+    ) -> (u32, u32) {
         // YUV420 layout (384 bytes):
         //   0..64:   U (8x8)
         //   64..128: V (8x8)
@@ -190,6 +221,7 @@ impl YuvConverter {
             }
             dirty.mark_dirty_64(dst_row, 32);
         }
+        (mb_base, 15u32.saturating_mul(row_stride_bytes).saturating_add(32))
     }
 
     fn flush_yuv422_mb(
@@ -200,7 +232,7 @@ impl YuvConverter {
         mb_x: u32,
         vram: &mut [u8],
         dirty: &mut VramDirtyTracker,
-    ) {
+    ) -> (u32, u32) {
         // YUV422 layout (512 bytes):
         //   0..128:   U (four 4x8 sub-blocks)
         //   128..256: V (four 4x8 sub-blocks)
@@ -239,6 +271,7 @@ impl YuvConverter {
             }
             dirty.mark_dirty_64(dst_row, 32);
         }
+        (mb_base, 15u32.saturating_mul(row_stride_bytes).saturating_add(32))
     }
 }
 
@@ -256,5 +289,8 @@ impl Stateful for YuvConverter {
         raw_ctrl.state(io);
         self.ctrl = YuvTexCtrl::from_raw(raw_ctrl);
         self.macroblock_count.state(io);
+        if io.loading() {
+            self.dirty_range_64 = None;
+        }
     }
 }

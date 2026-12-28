@@ -1665,4 +1665,80 @@ mod tests {
         assert!((-3050..=-2950).contains(&aica.dsp().efreg[1]), "EFREG[1]={}", aica.dsp().efreg[1]);
         let _ = &mut irqs;
     }
+
+    #[test]
+    fn key_on_starts_in_attack_and_krs_scales_negative_octave_attack() {
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Constant +100 8-bit PCM SFX waveform at Wave RAM 0x9000.
+        for i in 0..64 {
+            aica.wave_ram[0x9000 + i] = 100u8;
+        }
+
+        // Slot 0: Sega Manatee one-shot SFX pattern (Crazy Taxi):
+        // PCMS=1 (8-bit PCM), LPCTL=0, LEA=64, AR=31, D1R=10, DL=22, D2R=16, RR=31,
+        // KRS=0 (enabled), OCT=13 (-3), FNS=909 (~0.235 samples/tick -> CA stays 0 for 4 samples).
+        aica.write_reg(0x04, 4, 0x9000, 0);
+        aica.write_reg(0x08, 4, 0, 0);
+        aica.write_reg(0x0C, 4, 64, 0);
+        aica.write_reg(0x10, 4, (16 << 11) | (10 << 6) | 31, 0);
+        aica.write_reg(0x14, 4, (22 << 5) | 31, 0); // KRS=0, DL=22, RR=31
+        aica.write_reg(0x18, 4, (13 << 11) | 909, 0); // OCT=-3, FNS=909
+        aica.write_reg(0x24, 4, 0x0F00, 0); // DISDL=15, center
+        aica.write_reg(0x28, 4, 0x0020, 0); // TL=0, LPOFF=1
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14) | (1 << 7), 0); // KYONEX|KYONB|PCMS=1
+
+        // Immediately after KYONEX (t=0, CA=0): SGC (0x2810 bits [14:13]) must be Attack (0),
+        // never Decay1 (1), so Manatee's CA==0 slot monitor check does not kill the voice.
+        aica.write_reg(0x280C, 4, 0, 0); // MSLC=0
+        assert_eq!(aica.read_reg(0x2814, 4, 0), 0);
+        let mon0 = aica.read_reg(0x2810, 4, 0);
+        assert_eq!(
+            (mon0 >> 13) & 3,
+            0,
+            "SGC must be Attack (0) immediately on key-on: 0x{mon0:04X}"
+        );
+
+        // After 2 samples: CA is still 0 (~0.47 sample phase), and KRS-scaled AR=31 (eff=60)
+        // must still be in Attack (SGC == 0).
+        step_samples(&mut aica, &mut irqs, 2);
+        assert_eq!(aica.read_reg(0x2814, 4, 0), 0);
+        let mon2 = aica.read_reg(0x2810, 4, 0);
+        assert_eq!(
+            (mon2 >> 13) & 3,
+            0,
+            "SGC must remain Attack (0) while KRS-scaled slow-pitch slot has CA==0: 0x{mon2:04X}"
+        );
+
+        // After 32 samples (~0.72 ms): CA has advanced well past 0, Attack completes into Decay1,
+        // and the SFX produces strong non-silent output.
+        step_samples(&mut aica, &mut irqs, 30);
+        assert!(aica.read_reg(0x2814, 4, 0) >= 6);
+        let mon32 = aica.read_reg(0x2810, 4, 0);
+        assert_eq!((mon32 >> 13) & 3, 1, "SGC should reach Decay1 (1) after ~0.6 ms attack");
+        let mut out = Vec::new();
+        aica.drain_audio(&mut out);
+        let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak >= 10_000, "SFX slot must reach full volume after attack, peak={peak}");
+
+        // Also verify KRS=15 (disabled) + AR=31 starts in Attack (SGC=0) at t=0 and reaches
+        // full 0 dB immediately on sample 0 before transitioning to Decay1 on sample 1.
+        let slot1 = 0x80;
+        aica.write_reg(slot1 + 0x04, 4, 0x9000, 0);
+        aica.write_reg(slot1 + 0x0C, 4, 64, 0);
+        aica.write_reg(slot1 + 0x10, 4, 31, 0); // AR=31
+        aica.write_reg(slot1 + 0x14, 4, 0x3C1F, 0); // KRS=15
+        aica.write_reg(slot1 + 0x24, 4, 0x0F00, 0);
+        aica.write_reg(slot1 + 0x28, 4, 0x0020, 0);
+        aica.write_reg(slot1, 4, (1 << 15) | (1 << 14) | (1 << 7), 0);
+        aica.write_reg(0x280C, 4, 1 << 8, 0); // MSLC=1
+        let s1_mon0 = aica.read_reg(0x2810, 4, 0);
+        assert_eq!(
+            (s1_mon0 >> 13) & 3,
+            0,
+            "KRS=15 instant attack still starts in SGC=Attack at t=0"
+        );
+        assert_eq!(s1_mon0 & 0x1FFF, 0, "KRS=15 instant attack starts at 0 dB attenuation");
+    }
 }

@@ -422,12 +422,14 @@ impl Channel {
         self.adpcm_loop_step = ADPCM_STEP_MIN;
         self.adpcm_loop_captured = false;
         self.adpcm_next_idx = 0;
+        // Hardware always enters Attack (`SGC = 0`) on key-on so drivers polling
+        // the slot monitor (`0x2810`/`0x2814`) while `CA == 0` see `SGC = Attack`
+        // rather than mistaking a freshly triggered voice for a finished one.
+        // Instant attack (`effective_rate(AR) >= 62`, e.g. `AR = 31` with `KRS = 15`
+        // or non-negative octave) begins at 0 dB attenuation and advances to Decay1
+        // on the first sample step; lower KRS-scaled rates ramp up from `EG_SILENT`.
         self.eg_state = EgState::Attack;
-        // Start attack at full attenuation unless AR >= 31 (instant attack).
-        self.eg_level = if self.ar >= 31 { 0 } else { EG_SILENT };
-        if self.ar >= 31 && !self.lpslnk {
-            self.eg_state = EgState::Decay1;
-        }
+        self.eg_level = if self.effective_rate(self.ar) >= 62 { 0 } else { EG_SILENT };
         self.fe_state = EgState::Attack;
         self.fe_level = u32::from(self.flv[0]) << 12;
         self.lp_band = 0;
@@ -488,20 +490,20 @@ impl Channel {
         (self.sample_pos & 0xFFFF) as u16
     }
 
-    /// Computes effective 6-bit envelope rate (`0..=63`) applying `KRS` key rate scaling.
+    /// Computes effective 6-bit envelope rate (`0..=63`) applying signed `KRS` key rate scaling.
     #[inline]
     fn effective_rate(&self, rate: u8) -> u32 {
         if rate == 0 {
             return 0;
         }
-        let mut r = u32::from(rate) * 2;
+        let mut r = i32::from(rate) * 2;
         if self.krs != 0xF {
-            let oct_unsigned = u32::from(self.oct ^ 8); // 0..15
-            let krs_add = (oct_unsigned >> 1) + u32::from((self.fns >> 9) & 1);
-            let scaled = (krs_add + u32::from(self.krs) * 2).saturating_sub(8);
-            r = r.saturating_add(scaled);
+            let oct_signed =
+                if (self.oct & 8) != 0 { i32::from(self.oct) - 16 } else { i32::from(self.oct) };
+            let krs_delta = oct_signed + i32::from(self.krs) * 2 + i32::from((self.fns >> 9) & 1);
+            r += krs_delta;
         }
-        r.min(63)
+        r.clamp(0, 63) as u32
     }
 
     /// Steps one Yamaha 4-bit ADPCM nibble at index `idx`.

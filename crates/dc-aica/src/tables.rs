@@ -94,17 +94,25 @@ pub const fn eg_decay_step(eff_rate: u32) -> u32 {
 }
 
 /// Effective envelope attack rate (`0..=63`) to per-sample attack step in 10.16 fixed-point.
+///
+/// On Yamaha SCSP/AICA hardware, effective rates `60` (~0.6 ms) and `61` (~0.4 ms)
+/// still have short finite attack ramps, while `62..=63` are instantaneous (`0.0 ms`).
 #[inline]
 #[must_use]
 pub const fn eg_attack_step(eff_rate: u32) -> u32 {
     if eff_rate < 2 {
         return 0;
     }
-    if eff_rate >= 60 {
+    if eff_rate >= 62 {
         return 0x03FF_0000;
     }
-    // Attack curves on Yamaha SCSP/AICA complete roughly 7x faster than decay for the same rate index.
-    let step = eg_decay_step(eff_rate).saturating_mul(7);
+    const MANT: [u32; 4] = [13, 15, 18, 22];
+    let shift = eff_rate >> 2;
+    let base = MANT[(eff_rate & 3) as usize];
+    let decay_step = base << shift;
+    // Attack curves on Yamaha SCSP/AICA complete roughly 6x-7x faster than decay
+    // for the same rate index (eff=60 ~0.59 ms / 26 samples, eff=61 ~0.51 ms / 23 samples).
+    let step = decay_step.saturating_mul(6);
     if step > 0x03FF_0000 { 0x03FF_0000 } else { step }
 }
 

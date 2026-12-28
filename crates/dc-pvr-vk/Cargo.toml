@@ -16,3 +16,6 @@ workspace = true
 ash.workspace = true
 dc-bus.workspace = true
 dc-pvr.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true

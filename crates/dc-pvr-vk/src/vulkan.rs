@@ -123,49 +123,6 @@ pub(crate) struct ExportedHandles {
     pub(crate) released_fd: std::os::fd::OwnedFd,
 }
 
-/// Opaque borrowed Metal or CoreFoundation object handle exported from Vulkan
-/// via `VK_EXT_metal_objects` (`MTLDevice`, `MTLBuffer`, `MTLTexture`,
-/// `IOSurfaceRef`, or `MTLSharedEvent`).
-///
-/// The handle stays valid for as long as the owning Vulkan object inside
-/// [`crate::VulkanPvrBackend`] remains alive.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MetalObjectHandle(NonNull<std::ffi::c_void>);
-
-#[cfg(target_os = "macos")]
-// SAFETY: Metal and CoreFoundation handles (`MTLDevice`, `MTLBuffer`,
-// `MTLTexture`, `IOSurfaceRef`, `MTLSharedEvent`) are thread-safe Cocoa/CF
-// objects that may cross between the emulation worker and Metal presentation
-// threads while the owning ring slot stays alive.
-unsafe impl Send for MetalObjectHandle {}
-
-#[cfg(target_os = "macos")]
-// SAFETY: Shared references to immutable pointer wrappers carry no interior
-// unsynchronized mutation.
-unsafe impl Sync for MetalObjectHandle {}
-
-#[cfg(target_os = "macos")]
-impl MetalObjectHandle {
-    /// Returns the raw non-null Objective-C / CoreFoundation object pointer.
-    #[inline]
-    #[must_use]
-    pub const fn as_ptr(self) -> *mut std::ffi::c_void {
-        self.0.as_ptr()
-    }
-}
-
-/// Exported Metal buffer and shared-event semaphore handles on macOS
-/// (`VK_EXT_metal_objects`).
-#[cfg(target_os = "macos")]
-pub(crate) struct MetalExportedHandles {
-    pub(crate) mtl_buffer: MetalObjectHandle,
-    pub(crate) ready_sem: vk::Semaphore,
-    pub(crate) ready_event: MetalObjectHandle,
-    pub(crate) released_sem: vk::Semaphore,
-    pub(crate) released_event: MetalObjectHandle,
-}
-
 /// Owned 2D Vulkan image (`R8G8B8A8_UNORM` or depth-stencil) with view & layout tracking.
 pub(crate) struct Image2D {
     pub(crate) handle: vk::Image,
@@ -307,19 +264,11 @@ fn create_instance(entry: &ash::Entry) -> Result<ash::Instance, String> {
         }
     }
 
-    #[allow(unused_mut)]
-    let mut create_info = vk::InstanceCreateInfo::default()
+    let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
         .enabled_extension_names(&exts)
         .flags(flags);
-    #[cfg(target_os = "macos")]
-    let mut export_metal_dev = vk::ExportMetalObjectCreateInfoEXT::default()
-        .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_DEVICE);
-    #[cfg(target_os = "macos")]
-    {
-        create_info = create_info.push_next(&mut export_metal_dev);
-    }
-    // SAFETY: `create_info`, `app_info`, `exts`, and macOS chained structs stay live across `create_instance`.
+    // SAFETY: `create_info`, `app_info`, and `exts` stay live across `create_instance`.
     unsafe { entry.create_instance(&create_info, None) }
         .map_err(|e| format!("vkCreateInstance failed: {e}"))
 }
@@ -399,12 +348,10 @@ pub(crate) struct VkContext {
     pub(crate) can_export_dmabuf: bool,
     #[cfg(unix)]
     pub(crate) can_export_shared: bool,
-    #[cfg(target_os = "macos")]
-    ext_metal: Option<ash::ext::metal_objects::Device>,
-    #[cfg(target_os = "macos")]
-    metal_device: Option<MetalObjectHandle>,
-    #[cfg(target_os = "macos")]
-    pub(crate) can_export_metal: bool,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    physical_device: vk::PhysicalDevice,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    can_show_pictures: bool,
 }
 
 // SAFETY: `VkContext` exclusively owns its Vulkan handles and is only used via `&mut self`.
@@ -517,17 +464,6 @@ impl VkContext {
                 enabled_exts.push(port_sub.as_ptr());
             }
         }
-        #[cfg(target_os = "macos")]
-        let (has_metal_objects, has_timeline_sem) = {
-            let metal = has_ext(ash::ext::metal_objects::NAME);
-            let timeline = has_ext(ash::khr::timeline_semaphore::NAME);
-            if metal && timeline {
-                enabled_exts.push(ash::ext::metal_objects::NAME.as_ptr());
-                enabled_exts.push(ash::khr::timeline_semaphore::NAME.as_ptr());
-            }
-            (metal && timeline, timeline)
-        };
-
         #[cfg(unix)]
         let (has_ext_mem_fd, has_ext_sem_fd, has_dmabuf) = {
             let mem_fd = has_ext(ash::khr::external_memory_fd::NAME);
@@ -544,6 +480,13 @@ impl VkContext {
             }
             (mem_fd, sem_fd, dmabuf)
         };
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let can_show_pictures = forge_gpu_picture::extensions(has_ext).is_some_and(|needed| {
+            let fences = ash::khr::external_semaphore_fd::NAME;
+            let others = needed.iter().filter(|&&name| !(has_ext_sem_fd && name == fences));
+            enabled_exts.extend(others.map(|name| name.as_ptr()));
+            true
+        });
 
         let queue_priority = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -552,18 +495,10 @@ impl VkContext {
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(supports_anisotropy)
             .fragment_stores_and_atomics(supports_fragment_atomics);
-        #[cfg(target_os = "macos")]
-        let mut timeline_features =
-            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-        #[allow(unused_mut)]
-        let mut dev_info = vk::DeviceCreateInfo::default()
+        let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_extension_names(&enabled_exts)
             .enabled_features(&enabled_features);
-        #[cfg(target_os = "macos")]
-        if has_metal_objects && has_timeline_sem {
-            dev_info = dev_info.push_next(&mut timeline_features);
-        }
 
         // SAFETY: `dev_info` and all referenced arrays live for the duration of `create_device`.
         let device =
@@ -643,20 +578,6 @@ impl VkContext {
         #[cfg(unix)]
         let ext_sem_fd = has_ext_sem_fd
             .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
-        #[cfg(target_os = "macos")]
-        let (ext_metal, metal_device) = if has_metal_objects {
-            let loader = ash::ext::metal_objects::Device::new(&instance, &device);
-            let mut dev_export = vk::ExportMetalDeviceInfoEXT::default();
-            let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut dev_export);
-            // SAFETY: `loader` was created with `VK_EXT_metal_objects` enabled and
-            // `dev_export` remains live for `vkExportMetalObjectsEXT`.
-            unsafe { (loader.fp().export_metal_objects_ext)(loader.device(), &mut info) };
-            let handle = NonNull::new(dev_export.mtl_device).map(MetalObjectHandle);
-            (Some(loader), handle)
-        } else {
-            (None, None)
-        };
-
         Ok(Self {
             _entry: entry,
             instance,
@@ -686,23 +607,38 @@ impl VkContext {
             can_export_dmabuf: has_dmabuf,
             #[cfg(unix)]
             can_export_shared: has_ext_mem_fd && has_ext_sem_fd,
-            #[cfg(target_os = "macos")]
-            ext_metal,
-            #[cfg(target_os = "macos")]
-            metal_device,
-            #[cfg(target_os = "macos")]
-            can_export_metal: has_metal_objects,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            physical_device,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            can_show_pictures,
         })
+    }
+
+    /// The ring of the pictures that the system shows from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn picture_ring(&self) -> Option<forge_gpu_picture::Ring> {
+        if !self.can_show_pictures {
+            return None;
+        }
+        // SAFETY: the device has the extensions, and the renderer frees the ring before it.
+        unsafe { forge_gpu_picture::Ring::new(&self.instance, self.physical_device, &self.device) }
+    }
+
+    /// Records the copy of a finished picture, tightly packed RGBA8, for the system to show.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn cmd_copy_to_picture(
+        &self,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+        src: &Buffer,
+    ) {
+        // SAFETY: the active command buffer is being recorded, and `src` holds the picture.
+        unsafe { ring.copy_buffer(self.active_cmd(), target, src.handle, 0, target.size.0) };
     }
 
     #[cfg(unix)]
     pub(crate) fn sharing_ids(&self) -> Option<([u8; 16], [u8; 16])> {
         self.can_export_shared.then_some((self.device_uuid, self.driver_uuid))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) const fn metal_device(&self) -> Option<MetalObjectHandle> {
-        self.metal_device
     }
 
     pub(crate) fn wait_idle(&self) {
@@ -1681,7 +1617,7 @@ impl VkContext {
         &mut self,
         slot: usize,
         wait_sem: Option<vk::Semaphore>,
-        signal_sem: vk::Semaphore,
+        signal_sem: Option<vk::Semaphore>,
     ) -> Result<(), String> {
         let cmd = self.cmds[slot];
         let fence = self.fences[slot];
@@ -1691,11 +1627,13 @@ impl VkContext {
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
             self.device.reset_fences(&[fence]).map_err(|e| format!("vkResetFences failed: {e}"))?;
-            let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
+            let wait_stages =
+                [vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER];
             let wait_arr;
+            let signals = signal_sem.as_slice();
             let mut submit = vk::SubmitInfo::default()
                 .command_buffers(std::slice::from_ref(&cmd))
-                .signal_semaphores(std::slice::from_ref(&signal_sem));
+                .signal_semaphores(signals);
             if let Some(w) = wait_sem {
                 wait_arr = [w];
                 submit = submit.wait_semaphores(&wait_arr).wait_dst_stage_mask(&wait_stages);
@@ -1703,46 +1641,6 @@ impl VkContext {
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .map_err(|e| format!("vkQueueSubmit(shared) failed: {e}"))?;
-        }
-        self.in_flight[slot] = true;
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn submit_slot_with_timeline_semaphores_async(
-        &mut self,
-        slot: usize,
-        wait: Option<(vk::Semaphore, u64)>,
-        signal: (vk::Semaphore, u64),
-    ) -> Result<(), String> {
-        let cmd = self.cmds[slot];
-        let fence = self.fences[slot];
-        // SAFETY: `cmd` is recording, `fence` is idle, timeline semaphores belong to `self.device`.
-        unsafe {
-            self.device
-                .end_command_buffer(cmd)
-                .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
-            self.device.reset_fences(&[fence]).map_err(|e| format!("vkResetFences failed: {e}"))?;
-            let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
-            let signal_sems = [signal.0];
-            let signal_vals = [signal.1];
-            let wait_sems;
-            let wait_vals;
-            let mut timeline_info =
-                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_vals);
-            let mut submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&cmd))
-                .signal_semaphores(&signal_sems);
-            if let Some((w_sem, w_val)) = wait {
-                wait_sems = [w_sem];
-                wait_vals = [w_val];
-                timeline_info = timeline_info.wait_semaphore_values(&wait_vals);
-                submit = submit.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
-            }
-            submit = submit.push_next(&mut timeline_info);
-            self.device
-                .queue_submit(self.queue, &[submit], fence)
-                .map_err(|e| format!("vkQueueSubmit(metal) failed: {e}"))?;
         }
         self.in_flight[slot] = true;
         Ok(())
@@ -2416,300 +2314,6 @@ impl VkContext {
             },
             fd,
         ))
-    }
-
-    /// Creates a `VkBuffer` backed by an exported `MTLBuffer` plus two
-    /// `VkSemaphore`s backed by exported `MTLSharedEvent`s (`VK_EXT_metal_objects`)
-    /// for zero-copy Vulkan-to-Metal presentation on macOS.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn create_metal_exportable_buffer(
-        &self,
-        size: u64,
-    ) -> Result<(Buffer, MetalExportedHandles), String> {
-        let ext_metal = self
-            .ext_metal
-            .as_ref()
-            .ok_or_else(|| "VK_EXT_metal_objects not enabled".to_string())?;
-
-        let size = size.max(256);
-        let buf_info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::TRANSFER_SRC,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: `self.device` is valid.
-        let handle = unsafe { self.device.create_buffer(&buf_info, None) }
-            .map_err(|e| format!("vkCreateBuffer(metal) failed: {e}"))?;
-        // SAFETY: `handle` belongs to `self.device`.
-        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
-
-        // Prefer Apple Silicon unified memory (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`),
-        // falling back to `DEVICE_LOCAL` on discrete Intel Macs.
-        let mem_idx = match self.find_memory_type(
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ) {
-            Ok(i) => i,
-            Err(e) => {
-                // SAFETY: Clean up `handle` on error.
-                unsafe { self.device.destroy_buffer(handle, None) };
-                return Err(e);
-            }
-        };
-        let is_host_visible = self.mem_props.memory_types[mem_idx as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-
-        let mut export_mem = vk::ExportMetalObjectCreateInfoEXT::default()
-            .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_BUFFER);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_idx)
-            .push_next(&mut export_mem)
-            .push_next(&mut dedicated);
-        // SAFETY: Chained structs stay live for `allocate_memory`.
-        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
-            // SAFETY: Clean up `handle` on allocation failure.
-            unsafe { self.device.destroy_buffer(handle, None) };
-            format!("vkAllocateMemory(metal) failed: {e}")
-        })?;
-        // SAFETY: `memory` satisfies `req` and is unbound.
-        if let Err(e) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
-            // SAFETY: Clean up buffer and memory on bind failure.
-            unsafe {
-                self.device.destroy_buffer(handle, None);
-                self.device.free_memory(memory, None);
-            }
-            return Err(format!("vkBindBufferMemory(metal) failed: {e}"));
-        }
-
-        let mapped = if is_host_visible {
-            // SAFETY: Memory type has `HOST_VISIBLE` on unified-memory Apple Silicon.
-            unsafe { self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }
-                .ok()
-                .and_then(|p| NonNull::new(p.cast::<u8>()))
-        } else {
-            None
-        };
-
-        let make_metal_sem = || -> Result<vk::Semaphore, String> {
-            let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
-                .semaphore_type(vk::SemaphoreType::TIMELINE)
-                .initial_value(0);
-            let mut export_sem = vk::ExportMetalObjectCreateInfoEXT::default()
-                .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_SHARED_EVENT);
-            let sem_info = vk::SemaphoreCreateInfo::default()
-                .push_next(&mut sem_type)
-                .push_next(&mut export_sem);
-            // SAFETY: `self.device` is valid and chained structs outlive the call.
-            unsafe { self.device.create_semaphore(&sem_info, None) }
-                .map_err(|e| format!("vkCreateSemaphore(metal) failed: {e}"))
-        };
-
-        let ready_sem = match make_metal_sem() {
-            Ok(s) => s,
-            Err(e) => {
-                // SAFETY: Clean up buffer and memory on failure.
-                unsafe {
-                    if mapped.is_some() {
-                        self.device.unmap_memory(memory);
-                    }
-                    self.device.destroy_buffer(handle, None);
-                    self.device.free_memory(memory, None);
-                }
-                return Err(e);
-            }
-        };
-        let released_sem = match make_metal_sem() {
-            Ok(s) => s,
-            Err(e) => {
-                // SAFETY: Clean up `ready_sem`, buffer, and memory on failure.
-                unsafe {
-                    self.device.destroy_semaphore(ready_sem, None);
-                    if mapped.is_some() {
-                        self.device.unmap_memory(memory);
-                    }
-                    self.device.destroy_buffer(handle, None);
-                    self.device.free_memory(memory, None);
-                }
-                return Err(e);
-            }
-        };
-
-        let mut buf_export = vk::ExportMetalBufferInfoEXT::default().memory(memory);
-        let mut ready_export = vk::ExportMetalSharedEventInfoEXT::default().semaphore(ready_sem);
-        let mut released_export =
-            vk::ExportMetalSharedEventInfoEXT::default().semaphore(released_sem);
-        let mut export_info = vk::ExportMetalObjectsInfoEXT::default()
-            .push_next(&mut buf_export)
-            .push_next(&mut ready_export)
-            .push_next(&mut released_export);
-        // SAFETY: `VK_EXT_metal_objects` is enabled and all chained structs outlive this call.
-        unsafe { (ext_metal.fp().export_metal_objects_ext)(ext_metal.device(), &mut export_info) };
-
-        let mtl_buffer = NonNull::new(buf_export.mtl_buffer).map(MetalObjectHandle);
-        let ready_event = NonNull::new(ready_export.mtl_shared_event).map(MetalObjectHandle);
-        let released_event = NonNull::new(released_export.mtl_shared_event).map(MetalObjectHandle);
-        let (Some(mtl_buffer), Some(ready_event), Some(released_event)) =
-            (mtl_buffer, ready_event, released_event)
-        else {
-            // SAFETY: Clean up created Vulkan objects when Metal handle export returns null.
-            unsafe {
-                self.device.destroy_semaphore(released_sem, None);
-                self.device.destroy_semaphore(ready_sem, None);
-                if mapped.is_some() {
-                    self.device.unmap_memory(memory);
-                }
-                self.device.destroy_buffer(handle, None);
-                self.device.free_memory(memory, None);
-            }
-            return Err(format!(
-                "vkExportMetalObjectsEXT returned null Metal handle (mtl_buffer={:?}, ready_event={:?}, released_event={:?})",
-                buf_export.mtl_buffer,
-                ready_export.mtl_shared_event,
-                released_export.mtl_shared_event
-            ));
-        };
-
-        Ok((
-            Buffer { handle, memory, size, allocation_size: req.size, dedicated: true, mapped },
-            MetalExportedHandles {
-                mtl_buffer,
-                ready_sem,
-                ready_event,
-                released_sem,
-                released_event,
-            },
-        ))
-    }
-
-    /// Creates a 2D `R8G8B8A8_UNORM` Vulkan image backed by an exported macOS
-    /// `IOSurfaceRef` and `MTLTexture` (`VK_EXT_metal_objects`) for zero-copy
-    /// compositor or Metal texture sharing.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn create_metal_iosurface_image(
-        &self,
-        width: u32,
-        height: u32,
-    ) -> Result<(Image2D, MetalObjectHandle, MetalObjectHandle), String> {
-        let ext_metal = self
-            .ext_metal
-            .as_ref()
-            .ok_or_else(|| "VK_EXT_metal_objects not enabled".to_string())?;
-
-        let w = width.max(1);
-        let h = height.max(1);
-        let mut export_ios = vk::ExportMetalObjectCreateInfoEXT::default()
-            .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_IOSURFACE);
-        let mut export_tex = vk::ExportMetalObjectCreateInfoEXT::default()
-            .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_TEXTURE);
-        let img_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::STORAGE,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut export_ios)
-            .push_next(&mut export_tex);
-        // SAFETY: `self.device` is valid and chained structs outlive `create_image`.
-        let handle = unsafe { self.device.create_image(&img_info, None) }
-            .map_err(|e| format!("vkCreateImage(iosurface) failed: {e}"))?;
-        // SAFETY: `handle` belongs to `self.device`.
-        let req = unsafe { self.device.get_image_memory_requirements(handle) };
-        let mem_idx = match self.find_memory_type(
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            vk::MemoryPropertyFlags::empty(),
-        ) {
-            Ok(i) => i,
-            Err(e) => {
-                // SAFETY: Clean up `handle` on error.
-                unsafe { self.device.destroy_image(handle, None) };
-                return Err(e);
-            }
-        };
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(handle);
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_idx)
-            .push_next(&mut dedicated);
-        // SAFETY: Chained struct outlives `allocate_memory`.
-        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
-            // SAFETY: Clean up `handle` on allocation failure.
-            unsafe { self.device.destroy_image(handle, None) };
-            format!("vkAllocateMemory(iosurface) failed: {e}")
-        })?;
-        // SAFETY: `memory` satisfies `req` and is unbound.
-        if let Err(e) = unsafe { self.device.bind_image_memory(handle, memory, 0) } {
-            // SAFETY: Clean up image and memory on bind failure.
-            unsafe {
-                self.device.destroy_image(handle, None);
-                self.device.free_memory(memory, None);
-            }
-            return Err(format!("vkBindImageMemory(iosurface) failed: {e}"));
-        }
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(handle)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        // SAFETY: `handle` is bound and valid.
-        let view = unsafe { self.device.create_image_view(&view_info, None) }.map_err(|e| {
-            // SAFETY: Clean up image and memory on view failure.
-            unsafe {
-                self.device.destroy_image(handle, None);
-                self.device.free_memory(memory, None);
-            }
-            format!("vkCreateImageView(iosurface) failed: {e}")
-        })?;
-
-        let mut ios_info = vk::ExportMetalIOSurfaceInfoEXT::default().image(handle);
-        let mut tex_info = vk::ExportMetalTextureInfoEXT::default()
-            .image(handle)
-            .plane(vk::ImageAspectFlags::COLOR);
-        let mut export_info = vk::ExportMetalObjectsInfoEXT::default()
-            .push_next(&mut ios_info)
-            .push_next(&mut tex_info);
-        // SAFETY: `VK_EXT_metal_objects` is enabled and chained structs outlive the call.
-        unsafe { (ext_metal.fp().export_metal_objects_ext)(ext_metal.device(), &mut export_info) };
-
-        let img = Image2D {
-            handle,
-            view,
-            memory,
-            width: w,
-            height: h,
-            aspect: vk::ImageAspectFlags::COLOR,
-            layout: vk::ImageLayout::UNDEFINED,
-        };
-        let (Some(ios_handle), Some(tex_handle)) = (
-            NonNull::new(ios_info.io_surface).map(MetalObjectHandle),
-            NonNull::new(tex_info.mtl_texture).map(MetalObjectHandle),
-        ) else {
-            self.destroy_image(img);
-            return Err("vkExportMetalObjectsEXT returned null IOSurface/MTLTexture".into());
-        };
-        Ok((img, ios_handle, tex_handle))
     }
 }
 

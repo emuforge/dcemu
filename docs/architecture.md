@@ -15,7 +15,7 @@ contract layer, and one versioned `forge-state` savestate format.
 | `crates/dc-bus` | Frozen hardware contracts: memory map, clocks, IRQs, DMA, traits, config, extra plug points | `forge-state` |
 | `crates/dc-holly` | HOLLY ASIC, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM | `dc-bus`, `forge-state` |
 | `crates/dc-pvr` | PowerVR2 CLX2 registers, 8 MiB VRAM (64/32-bit), YUV converter, SPG timing, TA parser, texture decoders, 1x software TBDR | `dc-bus`, `forge-state` |
-| `crates/dc-pvr-vk` | Vulkan 1.1 hardware PowerVR2 backend (per-pixel OIT, `1x..=8x` scale, FXAA, AF, 2-in-flight async, lazy VRAM writeback, Linux DMA-BUF / external memory, macOS `VK_EXT_metal_objects` zero-copy Metal) | `dc-bus`, `dc-pvr`, `ash` |
+| `crates/dc-pvr-vk` | Vulkan 1.1 hardware PowerVR2 backend (per-pixel OIT, `1x..=8x` scale, FXAA, AF, 2-in-flight async, lazy VRAM writeback, Linux DMA-BUF / external memory, pictures that Android and macOS show from where they are, by `forge-gpu-picture`) | `dc-bus`, `dc-pvr`, `ash` |
 | `crates/dc-aica` | Yamaha AICA 64-ch PCM/ADPCM, ADSR EG, LFO, 128-step DSP, 2 MiB Wave RAM, RTC, ARM7DI | `dc-bus`, `forge-arm7tdmi`, `forge-state` |
 | `crates/dc-maple` | Maple Bus host, 4-port controllers, VMU (128 KiB flash + 48x32 LCD), Puru Puru rumble, Light Gun, Keyboard, Mouse | `dc-bus`, `forge-state` |
 | `crates/dc-gdrom` | G1 GD-ROM ATA/SPI packet drive, GD-DMA, CD-DA audio, streaming `opened`/`open_with` mounts, multi-disc swap, canonical ID | `dc-bus`, `forge-disc`, `forge-state`, `sha1` |
@@ -75,7 +75,7 @@ scanline loop:
 | HOLLY <-> GD-ROM | `0x005F_7000` ATA/SPI task file + `SB_GD*` G1 GD-DMA -> `ISTEXT::GDROM` / `ISTNRM::GDROM_DMA_DONE` |
 | SH-4 <-> AICA | `0x0070_0000` regs, `0x0071_0000` RTC, `0x0080_0000` 2 MiB Wave RAM + G2 AICA DMA -> `ISTEXT::AICA` |
 | SH-4 <-> `dc-bios` | `on_pc_hook` interception on `0x8C00_00B0..=0x8C00_00E0` syscall vectors, `0x8C00_1000..=0x8C00_10F0` stubs, and 2 MiB BIOS ROM |
-| `apps/dcemu` <-> `dc-pvr-vk` | `PvrBackend::as_any_mut` downcast for Linux DMA-BUF (`Screen::dmabuf_push`) / external-memory (`Screen::share`) and macOS Metal (`VK_EXT_metal_objects` + `MTLSharedEvent`) zero-copy sharing, with direct `read_frame_rgba_into` CPU fallback |
+| `apps/dcemu` <-> `dc-pvr-vk` | `PvrBackend::as_any_mut` downcast for Linux DMA-BUF (`Screen::dmabuf_push`) / external-memory (`Screen::share`) and for Android and macOS pictures (`present_picture`, shown by `forge_app::gpu_picture`), with direct `read_frame_rgba_into` CPU fallback |
 
 ## Live core (`Pace::Own`) and libretro pacing
 

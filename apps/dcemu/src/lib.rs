@@ -47,8 +47,6 @@ use dc_core::{
 #[cfg(feature = "hdpacks")]
 use dc_hdpacks::HdPacks;
 use dc_pvr::SoftwarePvrBackend;
-#[cfg(target_os = "macos")]
-use dc_pvr_vk::MetalBufferExport;
 use dc_pvr_vk::VulkanPvrBackend;
 #[cfg(unix)]
 use dc_pvr_vk::{DmabufFrame, SharedBufferExport, SharedFrame};
@@ -64,8 +62,6 @@ use forge_app::screen::Screen;
 use forge_app::screen::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
 };
-#[cfg(target_os = "macos")]
-use forge_app::screen::{MetalSharedBuffer, MetalSharedPicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Pointer, Setting,
     SoundFeed, Start, Values, Waker,
@@ -795,12 +791,9 @@ struct FrameInbox {
     pending_dmabuf: Vec<DmabufFrame>,
     #[cfg(unix)]
     dmabuf_released_ids: Vec<u32>,
-    #[cfg(target_os = "macos")]
-    new_metal_buffers: Vec<MetalBufferExport>,
-    #[cfg(target_os = "macos")]
-    pending_metal: Vec<(SharedFrame, u64, u64)>,
-    #[cfg(target_os = "macos")]
-    metal_released_ids: Vec<u32>,
+    /// The newest picture that the system shows from where it is.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    picture: Option<forge_app::gpu_picture::Frame>,
 }
 
 type MachineCommand = Box<dyn FnOnce(&mut Machine) + Send>;
@@ -830,8 +823,12 @@ struct SharedState {
     dmabuf_enabled: AtomicBool,
     #[cfg_attr(not(unix), allow(dead_code))]
     sharing_enabled: AtomicBool,
-    #[cfg(target_os = "macos")]
-    metal_enabled: AtomicBool,
+    /// Whether the renderer can make them.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    can_show_pictures: AtomicBool,
+    /// Whether the screen takes them.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures_wanted: AtomicBool,
     waker: Waker,
 }
 
@@ -859,12 +856,8 @@ pub struct DcConsole {
     held_shared_id: Option<u32>,
     #[cfg(unix)]
     dmabuf_in_flight: VecDeque<(u32, std::os::fd::OwnedFd)>,
-    #[cfg(target_os = "macos")]
-    vk_metal_supported: bool,
-    #[cfg(target_os = "macos")]
-    metal_probed: bool,
-    #[cfg(target_os = "macos")]
-    held_metal_id: Option<u32>,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: forge_app::gpu_picture::GpuPictures,
     shared: Arc<SharedState>,
     worker: Option<JoinHandle<()>>,
 }
@@ -896,13 +889,13 @@ impl DcConsole {
             .as_any_mut()
             .downcast_mut::<VulkanPvrBackend>()
             .and_then(|vk| vk.sharing_ids());
-        #[cfg(target_os = "macos")]
-        let vk_metal_supported = machine
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let can_show_pictures = machine
             .pvr
             .backend
             .as_any_mut()
             .downcast_mut::<VulkanPvrBackend>()
-            .is_some_and(|vk| vk.supports_metal_sharing());
+            .is_some_and(|vk| vk.shows_pictures());
 
         // Load persistent VMU flash images from forge-app cards storage.
         if let Ok(Some(bytes)) = start.card(0) {
@@ -944,20 +937,18 @@ impl DcConsole {
                 pending_dmabuf: Vec::new(),
                 #[cfg(unix)]
                 dmabuf_released_ids: Vec::new(),
-                #[cfg(target_os = "macos")]
-                new_metal_buffers: Vec::new(),
-                #[cfg(target_os = "macos")]
-                pending_metal: Vec::new(),
-                #[cfg(target_os = "macos")]
-                metal_released_ids: Vec::new(),
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                picture: None,
             }),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
             audio_drained_at: AtomicU64::new(0),
             dmabuf_enabled: AtomicBool::new(false),
             sharing_enabled: AtomicBool::new(false),
-            #[cfg(target_os = "macos")]
-            metal_enabled: AtomicBool::new(false),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            can_show_pictures: AtomicBool::new(can_show_pictures),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures_wanted: AtomicBool::new(false),
             waker: start.waker().clone(),
         });
 
@@ -989,12 +980,8 @@ impl DcConsole {
             held_shared_id: None,
             #[cfg(unix)]
             dmabuf_in_flight: VecDeque::new(),
-            #[cfg(target_os = "macos")]
-            vk_metal_supported,
-            #[cfg(target_os = "macos")]
-            metal_probed: false,
-            #[cfg(target_os = "macos")]
-            held_metal_id: None,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
             shared,
             worker: Some(worker),
         }
@@ -1075,6 +1062,7 @@ impl FrameClock {
 
     fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
         if self.filling {
+            self.show_after = Duration::ZERO;
             return work;
         }
         self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
@@ -1096,6 +1084,7 @@ impl FrameClock {
             if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 1.25) };
         if self.filling {
             self.over = 0.0;
+            self.show_after = Duration::ZERO;
             self.next = now;
             return now;
         }
@@ -1144,6 +1133,8 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
     let started = Instant::now();
     let mut next_deadline = Instant::now();
     let mut clock = FrameClock::new(next_deadline);
+    #[cfg(target_os = "android")]
+    let mut hints = forge_app::android_perf::Stepped::default();
 
     loop {
         // Wait for running state and service synchronous host commands under the single `gate` mutex
@@ -1183,6 +1174,8 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             }
         }
         if waited {
+            #[cfg(target_os = "android")]
+            hints.rest();
             next_deadline = Instant::now();
             let at = started.elapsed().as_micros() as u64;
             shared.audio_drained_at.store(at, Ordering::Release);
@@ -1262,39 +1255,26 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             machine.extras.vmu_overlay.as_ref().is_some_and(|overlay| overlay.enabled());
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut used_shared = false;
-        #[cfg(target_os = "macos")]
-        if !needs_cpu_overlay && shared.metal_enabled.load(Ordering::Acquire) {
-            let released = {
-                let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                std::mem::take(&mut f.metal_released_ids)
-            };
-            if let Some(vk) = machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>() {
-                if !vk.has_3d_frame() {
-                    let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if !needs_cpu_overlay
+            && shared.pictures_wanted.load(Ordering::Acquire)
+            && let Some(vk) = machine.pvr.backend.as_any_mut().downcast_mut::<VulkanPvrBackend>()
+        {
+            if !vk.has_3d_frame() {
+                let _ = vk.upload_2d_vram_display(&machine.pvr.vram);
+            }
+            match vk.present_picture() {
+                Ok(picture) => {
+                    used_shared = true;
+                    if picture.is_some() {
+                        shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture =
+                            picture;
+                    }
                 }
-                match vk.present_metal(released) {
-                    Ok(opt) => {
-                        used_shared = true;
-                        if let Some(present) = opt {
-                            let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                            if !present.new_buffers.is_empty() {
-                                f.new_metal_buffers = present.new_buffers;
-                                f.pending_metal.clear();
-                                f.metal_released_ids.clear();
-                            }
-                            f.pending_metal.push((
-                                present.frame,
-                                present.ready_value,
-                                present.released_value,
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "macOS Metal zero-copy sharing unavailable ({e}), falling back to copy"
-                        );
-                        shared.metal_enabled.store(false, Ordering::Release);
-                    }
+                Err(e) => {
+                    log::warn!("pictures are copied from now on: {e}");
+                    shared.can_show_pictures.store(false, Ordering::Release);
+                    shared.pictures_wanted.store(false, Ordering::Release);
                 }
             }
         }
@@ -1403,7 +1383,10 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
         let frame_dur = Duration::from_secs_f64(1.0 / frame_rate);
         let samples_per_frame = (f64::from(AUDIO_HZ) / frame_rate).round().max(1.0) as usize;
 
-        if cached_feed.is_some() {
+        #[cfg(target_os = "android")]
+        hints.frame(frame_began.elapsed(), frame_dur);
+        // On a phone, waiting would take the time that a slow frame is made up for with.
+        if !cfg!(target_os = "android") && cached_feed.is_some() {
             let show = frame_began + clock.show_after(frame_began.elapsed(), frame_dur);
             wait_until(&shared, show);
         }
@@ -1603,14 +1586,13 @@ impl Console for DcConsole {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        if screen.supports_metal_sharing() && !self.metal_probed {
-            self.metal_probed = true;
-            if self.vk_metal_supported {
-                self.shared.metal_enabled.store(true, Ordering::Release);
-                log::info!("macOS zero-copy Metal GPU buffer sharing enabled");
-            }
-        }
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures_wanted =
+            self.shared.can_show_pictures.load(Ordering::Acquire) && self.pictures.wanted(screen);
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+        let pictures_wanted = false;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        self.shared.pictures_wanted.store(pictures_wanted, Ordering::Release);
         #[cfg(unix)]
         if screen.accepts_dmabuf() && !self.dmabuf_probed {
             self.dmabuf_probed = true;
@@ -1620,6 +1602,7 @@ impl Console for DcConsole {
         }
         #[cfg(unix)]
         if let Some(app) = screen.sharing()
+            && !pictures_wanted
             && !self.sharing_probed
             && !self.shared.dmabuf_enabled.load(Ordering::Acquire)
         {
@@ -1660,71 +1643,16 @@ impl Console for DcConsole {
             }
         };
 
-        #[cfg(target_os = "macos")]
-        let (new_metal_bufs, metal_q) = {
-            let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            (std::mem::take(&mut f.new_metal_buffers), std::mem::take(&mut f.pending_metal))
-        };
-
-        #[cfg(target_os = "macos")]
-        if (!new_metal_bufs.is_empty() || !metal_q.is_empty()) && screen.supports_metal_sharing() {
-            let mut ok = Ok(());
-            if !new_metal_bufs.is_empty() {
-                let mut exported = Vec::with_capacity(new_metal_bufs.len());
-                for b in new_metal_bufs {
-                    // SAFETY: `VulkanPvrBackend` keeps the exported `MTLBuffer` and
-                    // `MTLSharedEvent` ring alive until `share_metal` retains them.
-                    #[allow(unsafe_code)]
-                    let wrapped = unsafe {
-                        MetalSharedBuffer::from_raw(
-                            b.id,
-                            b.mtl_buffer.as_ptr(),
-                            b.size,
-                            b.ready_event.as_ptr(),
-                            b.released_event.as_ptr(),
-                        )
-                    };
-                    if let Some(buf) = wrapped {
-                        exported.push(buf);
-                    } else {
-                        ok = Err("null Metal object handle exported from Vulkan".into());
-                        break;
-                    }
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        {
+            let picture =
+                self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture.take();
+            if let Some(picture) = picture {
+                let size = picture.size;
+                match self.pictures.show(screen, picture) {
+                    Ok(()) => self.last_size = size,
+                    Err(e) => log::warn!("pictures are copied from now on: {e}"),
                 }
-                if ok.is_ok() {
-                    self.held_metal_id = None;
-                    ok = screen.share_metal(exported);
-                }
-            }
-            if ok.is_ok() {
-                let mut released = Vec::new();
-                for (frame, ready_value, released_value) in metal_q {
-                    let pic = MetalSharedPicture {
-                        id: frame.id,
-                        size: frame.size,
-                        offset: frame.offset as u32,
-                        stride: frame.stride,
-                        ready_value,
-                        released_value,
-                    };
-                    if screen.show_metal(pic).is_ok() {
-                        if let Some(old) = self.held_metal_id.replace(frame.id)
-                            && old != frame.id
-                        {
-                            released.push(old);
-                        }
-                        self.last_size = frame.size;
-                    } else {
-                        self.shared.metal_enabled.store(false, Ordering::Release);
-                        break;
-                    }
-                }
-                if !released.is_empty() {
-                    let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    f.metal_released_ids.extend(released);
-                }
-            } else {
-                self.shared.metal_enabled.store(false, Ordering::Release);
             }
         }
 
@@ -1823,11 +1751,6 @@ impl Console for DcConsole {
         }
 
         if let Some((w, h)) = shown_cpu {
-            #[cfg(target_os = "macos")]
-            if let Some(old_id) = self.held_metal_id.take() {
-                let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                f.metal_released_ids.push(old_id);
-            }
             #[cfg(unix)]
             if let Some(old_id) = self.held_shared_id.take() {
                 let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);

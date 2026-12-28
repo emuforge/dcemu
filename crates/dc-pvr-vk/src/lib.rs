@@ -38,10 +38,6 @@ use dc_pvr::{
 use crate::renderer::{PendingVramWriteback, VkPvrRenderer};
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
-#[cfg(target_os = "macos")]
-pub use crate::share::{MetalBufferExport, MetalPresent};
-#[cfg(target_os = "macos")]
-pub use crate::vulkan::MetalObjectHandle;
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 
 /// Vulkan 1.1 hardware PowerVR2 CLX2 backend implementing [`dc_bus::PvrBackend`].
@@ -423,42 +419,24 @@ impl VulkanPvrBackend {
         self.present_shared(released_ids)
     }
 
-    /// Returns `true` when zero-copy macOS Metal object export
-    /// (`VK_EXT_metal_objects`: `MTLBuffer` + `MTLSharedEvent`) is active on
-    /// MoltenVK.
-    #[cfg(target_os = "macos")]
-    #[inline]
+    /// Whether the system can show this GPU's pictures from where they are (Android and macOS).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
     #[must_use]
-    pub const fn supports_metal_sharing(&self) -> bool {
-        self.renderer.vk.can_export_metal
+    pub const fn shows_pictures(&self) -> bool {
+        self.renderer.shows_pictures()
     }
 
-    /// Returns the borrowed `MTLDevice` handle backing the active MoltenVK
-    /// device when `VK_EXT_metal_objects` is enabled so a Metal host can verify
-    /// device identity before importing [`MetalBufferExport`] handles.
-    #[cfg(target_os = "macos")]
-    #[inline]
-    #[must_use]
-    pub const fn metal_device(&self) -> Option<MetalObjectHandle> {
-        self.renderer.vk.metal_device()
-    }
-
-    /// Presents the latest rendered frame into a 3-slot zero-copy macOS
-    /// `MTLBuffer` + `MTLSharedEvent` ring (`VK_EXT_metal_objects`) without
-    /// CPU RGBA readback.
+    /// The latest frame, for the system to show from where it is, or `None` when there is none, or
+    /// while all pictures are shown or wait to be.
     ///
     /// # Errors
-    /// Returns an error if Metal object export or GPU submission fails.
-    #[cfg(target_os = "macos")]
-    pub fn present_metal(
-        &mut self,
-        released_ids: Vec<u32>,
-    ) -> Result<Option<MetalPresent>, String> {
-        self.renderer.mark_metal_released(&released_ids);
+    /// The GPU shares no pictures, or failed.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn present_picture(&mut self) -> Result<Option<forge_gpu_picture::Frame>, String> {
         if !self.has_3d_frame && !self.has_2d_frame && self.renders == 0 {
             return Ok(None);
         }
-        self.renderer.present_metal()
+        self.renderer.present_picture()
     }
 
     /// Copies the latest rendered RGBA8 frame directly into a caller-provided
@@ -1480,90 +1458,6 @@ mod tests {
             "expected red pixel, got {:?}",
             &direct[o..o + 4]
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_metal_zero_copy_export_and_present() {
-        let cfg = PvrRenderConfig {
-            render_scale: 2,
-            fxaa: false,
-            anisotropy: 4,
-            per_pixel_oit: true,
-            ..PvrRenderConfig::default()
-        };
-        let mut backend = match VulkanPvrBackend::try_new(cfg) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("skipping macOS Metal zero-copy test (no MoltenVK): {e}");
-                return;
-            }
-        };
-        assert!(
-            backend.supports_metal_sharing(),
-            "MoltenVK on macOS must enable VK_EXT_metal_objects"
-        );
-        let mtl_dev = backend.metal_device().expect("exported MTLDevice handle");
-        assert!(!mtl_dev.as_ptr().is_null());
-
-        // Verify IOSurface + MTLTexture export via VK_EXT_metal_objects as well.
-        let (ios_img, ios_handle, tex_handle) = backend
-            .renderer
-            .vk
-            .create_metal_iosurface_image(128, 128)
-            .expect("VK_EXT_metal_objects IOSurface/MTLTexture export");
-        assert!(!ios_handle.as_ptr().is_null());
-        assert!(!tex_handle.as_ptr().is_null());
-        backend.renderer.vk.destroy_image(ios_img);
-
-        let mut vram = vec![0u8; VRAM_SIZE];
-        let palette = [0u32; 1024];
-        let (regs, scene) = make_test_scene(&mut vram, 0x0010_0000);
-        backend.sync_regs(&regs);
-        backend.render_scene(&scene, &mut vram, &palette).expect("render_scene");
-
-        // First present allocates and exports 3 zero-copy MTLBuffer + MTLSharedEvent slots.
-        let p1 = backend.present_metal(Vec::new()).expect("present_metal #1").expect("slot #1");
-        assert_eq!(p1.new_buffers.len(), 3);
-        assert_eq!(p1.frame.size, (128, 128));
-        assert_eq!(p1.frame.stride, 128 * 4);
-        assert_eq!(p1.ready_value, 1);
-        assert_eq!(p1.released_value, 1);
-        for exp in &p1.new_buffers {
-            assert!(!exp.mtl_buffer.as_ptr().is_null());
-            assert!(!exp.ready_event.as_ptr().is_null());
-            assert!(!exp.released_event.as_ptr().is_null());
-            assert!(exp.size >= 128 * 128 * 4);
-        }
-
-        // Wait idle so unified-memory Apple Silicon buffer contents are visible to CPU audit.
-        backend.renderer.wait_all_idle();
-        if let Some(bytes) = backend.renderer.metal_slot_bytes(p1.frame.id) {
-            let off = (50 * 128 + 10) * 4; // Unshadowed red at 2x (10, 50)
-            assert!(
-                bytes[off] > 230 && bytes[off + 1] < 20 && bytes[off + 2] < 20,
-                "expected red in zero-copy exported MTLBuffer, got {:?}",
-                &bytes[off..off + 4]
-            );
-            let green_off = (84 * 128 + 112) * 4; // Textured green at 2x (112, 84)
-            assert!(
-                bytes[green_off] < 20 && bytes[green_off + 1] > 230 && bytes[green_off + 2] < 20,
-                "expected green in zero-copy exported MTLBuffer, got {:?}",
-                &bytes[green_off..green_off + 4]
-            );
-        }
-
-        // Present slots #2 and #3 without reallocation; slot #4 returns None while all 3 are held.
-        let p2 = backend.present_metal(Vec::new()).expect("present_metal #2").expect("slot #2");
-        assert!(p2.new_buffers.is_empty());
-        assert_ne!(p2.frame.id, p1.frame.id);
-        let p3 = backend.present_metal(Vec::new()).expect("present_metal #3").expect("slot #3");
-        assert!(p3.new_buffers.is_empty());
-        assert!(backend.present_metal(Vec::new()).expect("ring full").is_none());
-
-        // Releasing slot #1 marks it reusable immediately (Wait on released_sem skipped in test
-        // because no external Metal host signaled it, so verify fresh slot tracking only).
-        backend.renderer.mark_metal_released(&[p1.frame.id]);
     }
 
     #[test]

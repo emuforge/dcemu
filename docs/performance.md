@@ -51,6 +51,18 @@ and 2-in-flight async Vulkan submission across three platforms:
 - **Android `arm64` (Google Pixel 8 Pro, Tensor G3 + Mali-G715 Vulkan, Android 16):**
   - Katana MMU vertical shooter (2,400f into Stage 1 combat): **`211.3` fps** overall (`198.0` fps over 3,000f); **`178.8` fps** pure Stage 1 combat delta (frames 1,800..3,000, **~3.0x real-time**).
 
+### 3. Android and macOS
+
+- **Pictures:** the renderer copies a finished picture on the GPU into one of four shared images
+  (`forge-gpu-picture`: `AHardwareBuffer` on Android, `IOSurface` on macOS), and the window or a
+  front end shows it from there. No picture goes through the CPU.
+- **Performance hints on Android:** the emulation thread's work of each frame, without its waits,
+  is reported to the system (`forge_app::android_perf`), which chooses the cores and their speed.
+  No thread is bound to a core.
+- **Frames on Android** are shown as soon as they are ready, so that a slow frame can be made up for.
+
+What these gain in dcemu was not measured.
+
 ### Verification
 
 - **SH-4 ISA equivalence:** 228/228 external `SingleStepTests/sh4` instruction groups (`110,470`

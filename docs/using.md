@@ -121,8 +121,8 @@ be toggled live from the settings menu:
 - **Windows (`x86_64` MSVC):** Static-CRT (`+crt-static`) standalone binary and DLLs with native
   Win64 SH-4 + ARMv3 JITs and Vulkan.
 - **macOS (`arm64` Apple Silicon):** Signed `.app` bundle with bundled `libMoltenVK.dylib`,
-  native AArch64+NEON SH-4 + 1:1 ARMv3 JITs (`MAP_JIT`), and zero-copy Metal GPU presentation
-  (`VK_EXT_metal_objects` + `MTLSharedEvent`).
+  native AArch64+NEON SH-4 + 1:1 ARMv3 JITs (`MAP_JIT`), and pictures shown from the
+  GPU's memory (`IOSurface`).
 - **Android (`arm64-v8a`):** NativeActivity APK with Dreamcast touch controls (plus Light Gun
   touch overlay), SAF disc streaming, native AArch64+NEON SH-4 + 1:1 ARMv3 JITs, and Vulkan.
 

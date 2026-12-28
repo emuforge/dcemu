@@ -22,8 +22,6 @@ use dc_pvr::{
 use crate::shaders;
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
-#[cfg(target_os = "macos")]
-use crate::share::{MetalPresent, MetalSharedRing};
 use crate::vulkan::{
     Buffer, BufferMem, ComputeDimsPush, ComputePipeline, GpuVertex, GraphicsPipelineKind, Image2D,
     PvrPushConstants, VkContext,
@@ -355,8 +353,8 @@ pub(crate) struct VkPvrRenderer {
     shared_ring: SharedRing,
     #[cfg(unix)]
     dmabuf_ring: DmabufRing,
-    #[cfg(target_os = "macos")]
-    metal_ring: MetalSharedRing,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: Option<forge_gpu_picture::Ring>,
 }
 
 impl VkPvrRenderer {
@@ -554,7 +552,9 @@ impl VkPvrRenderer {
         )?;
         let readback_full_buf = vk.create_buffer(
             u64::from(scaled_w) * u64::from(scaled_h) * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::HostReadback,
         )?;
 
@@ -588,6 +588,8 @@ impl VkPvrRenderer {
             &readback_full_buf,
         )?;
 
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures = vk.picture_ring();
         Ok(Self {
             vk,
             render_pass,
@@ -644,8 +646,8 @@ impl VkPvrRenderer {
             shared_ring: SharedRing::new(),
             #[cfg(unix)]
             dmabuf_ring: DmabufRing::new(),
-            #[cfg(target_os = "macos")]
-            metal_ring: MetalSharedRing::new(),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures,
         })
     }
 
@@ -798,8 +800,6 @@ impl VkPvrRenderer {
             self.shared_ring.rebind_source(&self.vk, src);
             self.dmabuf_ring.rebind_source(&self.vk, src);
         }
-        #[cfg(target_os = "macos")]
-        self.metal_ring.rebind_source(&self.vk, src);
     }
 
     fn ensure_host_buffer(
@@ -2103,30 +2103,18 @@ impl VkPvrRenderer {
         Ok((w, h))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn mark_metal_released(&mut self, released_ids: &[u32]) {
-        self.metal_ring.mark_released(released_ids);
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) const fn shows_pictures(&self) -> bool {
+        self.pictures.is_some()
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn present_metal(&mut self) -> Result<Option<MetalPresent>, String> {
-        if !self.vk.can_export_metal {
-            return Ok(None);
-        }
-        let w = self.scaled_w;
-        let h = self.scaled_h;
-        let stride = w * 4;
-        let needed = u64::from(stride) * u64::from(h);
-        let src_ref = if self.final_in_post { &self.post_img } else { &self.color_img };
-        let new_buffers =
-            self.metal_ring.ensure_capacity(&self.vk, needed, &self.present_pipe, src_ref)?;
-        if !new_buffers.is_empty() {
-            self.vk.in_flight.fill(false);
-        }
-
-        let Some((id, set, wait_sem, signal_sem)) = self.metal_ring.try_next_slot() else {
-            return Ok(None);
-        };
+    /// The picture, for the system to show from where it is, or `None` while all are shown or wait
+    /// to be.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn present_picture(&mut self) -> Result<Option<forge_gpu_picture::Frame>, String> {
+        let (w, h) = (self.scaled_w, self.scaled_h);
+        let ring = self.pictures.as_mut().ok_or("the GPU shares no pictures")?;
+        let Some(target) = ring.begin((w, h))? else { return Ok(None) };
         let slot = self.next_aux_slot();
         self.vk.begin_slot(slot, 2_000_000_000)?;
         let src = if self.final_in_post { &mut self.post_img } else { &mut self.color_img };
@@ -2138,28 +2126,34 @@ impl VkPvrRenderer {
             vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::SHADER_READ,
         );
+        // The buffer that the picture before was copied from.
+        self.vk.cmd_memory_barrier(
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::SHADER_WRITE,
+        );
         let push = ComputeDimsPush { dims: [w, h, w, 0] };
         self.vk.cmd_dispatch_compute(
             &self.present_pipe,
-            set,
+            self.present_readback_set,
             &push,
             w.div_ceil(16),
             h.div_ceil(16),
         );
-        let ready_value = signal_sem.1;
-        self.vk.submit_slot_with_timeline_semaphores_async(slot, wait_sem, signal_sem)?;
-
-        Ok(Some(MetalPresent {
-            new_buffers,
-            frame: SharedFrame { id, size: (w, h), offset: 0, stride },
-            ready_value,
-            released_value: ready_value,
-        }))
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn metal_slot_bytes(&self, id: u32) -> Option<&[u8]> {
-        self.metal_ring.slot_bytes(id)
+        self.vk.cmd_memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        let ring = self.pictures.as_mut().ok_or("the GPU shares no pictures")?;
+        self.vk.cmd_copy_to_picture(ring, &target, &self.readback_full_buf);
+        self.vk.submit_slot_with_semaphores_async(slot, target.wait, target.signal)?;
+        // The compositor waits for Android's fence. An `IOSurface` has none.
+        #[cfg(target_os = "macos")]
+        self.vk.wait_slot(slot, 2_000_000_000)?;
+        ring.finish(target).map(Some)
     }
 
     #[cfg(unix)]
@@ -2212,7 +2206,7 @@ impl VkPvrRenderer {
             w.div_ceil(16),
             h.div_ceil(16),
         );
-        self.vk.submit_slot_with_semaphores_async(slot, wait_sem, signal_sem)?;
+        self.vk.submit_slot_with_semaphores_async(slot, wait_sem, Some(signal_sem))?;
 
         Ok(Some(SharedPresent {
             new_buffers,
@@ -2270,8 +2264,10 @@ impl Drop for VkPvrRenderer {
             self.shared_ring.destroy_all(&self.vk);
             self.dmabuf_ring.destroy_all(&self.vk);
         }
-        #[cfg(target_os = "macos")]
-        self.metal_ring.destroy_all(&self.vk);
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if let Some(ring) = &mut self.pictures {
+            ring.destroy();
+        }
         for (_, tex) in self.gpu_textures.drain() {
             self.vk.free_descriptor_set(tex.desc_set);
             self.vk.destroy_image(tex.image);

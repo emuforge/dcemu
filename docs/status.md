@@ -2,7 +2,7 @@
 
 `dcemu` is under active development in Milestone 5 (hardening, visual/audio polish, and release
 preparation). Core hardware subsystems, the built-in HLE BIOS with full JIS X 0208 ROMFONT, the
-Vulkan 1.1 OIT renderer (Linux, Windows, macOS MoltenVK zero-copy Metal, and Android), both
+Vulkan 1.1 OIT renderer (Linux, Windows, macOS MoltenVK, and Android), both
 `x86_64` and `aarch64` dynamic recompilers for SH-4 and ARM7DI, Maple Light Gun / Keyboard /
 Mouse / VMU / Puru Puru input, multi-disc swap, and all five app modes are implemented and
 functional; accuracy refinements and automated compatibility database publication are still in
@@ -16,7 +16,7 @@ progress.
 | Hitachi SH-4 dynamic recompiler (x86-64 SSE2 & AArch64+NEON) | `forge-sh4-jit` | Implemented on both `x86_64` (SSE2) and `aarch64` (NEON) with native MMU (`MMUCR.AT == 1`), inline 4 KiB soft-TLB, inline 8 KiB OCRAM, L1+L2 SMC invalidation, and exact idle spin-skip; verified against 228/228 external `SingleStepTests/sh4` groups on both architectures |
 | HOLLY ASIC (bus, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA, 128 KiB FlashROM) | `dc-holly` | Implemented; full `ISTNRM`/`ISTEXT`/`ISTERR` -> `IML2`/`IML4`/`IML6` -> SH-4 IRL matrix and DMA engines wired |
 | PowerVR2 CLX2 (8 MiB 64/32-bit VRAM, YUV converter, SPG, TA parser, 1x software TBDR) | `dc-pvr` | Implemented; supports Opaque, Translucent, and PunchThrough lists, twiddled/VQ/paletted/YUV422/stride textures, `TA_GLOB_TILE_CLIP` + stride clip bounds, and 2D/3D framebuffer scanout. Two-volume modifier shadows and normal bump maps remain simplified |
-| PowerVR2 Vulkan 1.1 hardware renderer | `dc-pvr-vk` | Implemented; per-pixel OIT translucency sorting, `1x..=8x` resolution scaling, FXAA, `2x..=16x` anisotropy, 2-in-flight async frame submission, lazy VRAM writeback, Linux DMA-BUF / external-memory zero-copy presentation, macOS MoltenVK zero-copy Metal sharing (`VK_EXT_metal_objects` + `MTLSharedEvent`), Windows Vulkan, and Android Vulkan |
+| PowerVR2 Vulkan 1.1 hardware renderer | `dc-pvr-vk` | Implemented; per-pixel OIT translucency sorting, `1x..=8x` resolution scaling, FXAA, `2x..=16x` anisotropy, 2-in-flight async frame submission, lazy VRAM writeback, Linux DMA-BUF / external-memory zero-copy presentation, pictures shown from where they are on Android (`AHardwareBuffer`) and macOS (`IOSurface`), Windows Vulkan, and Android Vulkan |
 | Yamaha AICA (64-ch PCM/ADPCM, ADSR EG, LFO, 128-step DSP, RTC, ARM7DI) | `dc-aica`, `forge-arm7tdmi` | Implemented; 2 MiB Wave RAM, 32-bit RTC, ARM7DI with FIQ support and native `x86_64` + 1:1 `aarch64` ARMv3 JIT backends, 64 channels, and 128-step DSP running at 44.1 kHz. Mix level curves and DSP edge cases are under ongoing tuning |
 | Maple Bus (4-port controller, 128 KiB VMU flash + 48x32 LCD, Puru Puru, keyboard, mouse, light gun) | `dc-maple` | Implemented and wired to `dc-core` and `apps/dcemu`: standard controllers, VMU flash/LCD, Puru Puru rumble, desktop mouse + mobile touch Light Gun (`SPG_TRIGGER_POS` latch & off-screen reload), 82-key HID Keyboard passthrough, and relative Mouse passthrough |
 | GD-ROM G1 ATA/SPI drive and disc formats | `dc-gdrom`, `forge-disc` | Implemented; streaming `opened`/`open_with` readers for Redump `.cue`, `.gdi`, `.cdi`, `.chd` (`CHGD` and Redump `CHT2`), `.iso`, `.zip`, `.m3u`, live multi-disc swap, GD-DMA, and CD-DA playback |
@@ -28,7 +28,7 @@ progress.
   per-port Controller / Light Gun / Keyboard / Mouse switching, live multi-disc swap, 4
   default-built zero-cost extras (`dc-widescreen`, `dc-vmu-overlay`, `dc-texupscale`,
   `dc-hdpacks`), persistent VMU cards outside savestates, and Vulkan zero-copy presentation
-  (Linux DMA-BUF / external memory and macOS Metal `VK_EXT_metal_objects`) with automatic CPU
+  (Linux DMA-BUF / external memory and `forge-gpu-picture` on Android and macOS) with automatic CPU
   fallback. Verified on Linux (`x86_64`), Windows 11 MSVC (`x86_64` `+crt-static`), macOS Apple
   Silicon (`arm64` `.app`), and Android (`arm64-v8a` APK).
 - **`forge-c` (`apps/dcemu-core`):** shared library exporting all 38 `emuforge_*` v0.2/v0.5

@@ -18,8 +18,8 @@ extras behind default-on Cargo features of `apps/dcemu` (and `apps/dcemu-libretr
 - **3D and 2D rendering:** selectable `Automatic`, `Vulkan` (`dc-pvr-vk` Vulkan 1.1 hardware
   renderer with per-pixel OIT translucency sorting, `1x..=8x` internal resolution, FXAA,
   `2x..=16x` anisotropic filtering, 2-in-flight async frame submission, lazy VRAM writeback,
-  Linux DMA-BUF / external-memory zero-copy presentation, macOS MoltenVK zero-copy Metal sharing
-  via `VK_EXT_metal_objects` + `MTLSharedEvent`, Android Vulkan, and Windows Vulkan), or
+  Linux DMA-BUF / external-memory zero-copy presentation, pictures shown from where they are
+  on Android and macOS (`forge-gpu-picture`), and Windows Vulkan), or
   `Software` (exact 1x reference TBDR renderer in `dc-pvr`).
 - **Video options:** selectable cable type (`VGA (480p)`, `RGB`, `Composite`), broadcast standard
   (`Auto`, `NTSC`, `PAL`, `PAL60`), region (`Auto`, `Japan`, `USA`, `Europe`), system language

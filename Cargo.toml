@@ -13,17 +13,18 @@ homepage = "https://emuforge.org/emulators/dcemu/"
 publish = false
 
 [workspace.dependencies]
-forge-app = { path = "../forge/crates/forge-app" }
-forge-arm7tdmi = { path = "../forge/crates/forge-arm7tdmi" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-disc = { path = "../forge/crates/forge-disc" }
-forge-firmware = { path = "../forge/crates/forge-firmware" }
-forge-lab = { path = "../forge" }
-forge-libretro = { path = "../forge/crates/forge-libretro" }
-forge-sh4 = { path = "../forge/crates/forge-sh4" }
-forge-sh4-jit = { path = "../forge/crates/forge-sh4-jit" }
-forge-state = { path = "../forge/crates/forge-state" }
-forge-sweep = { path = "../forge/crates/forge-sweep" }
+# What every emuforge emulator shares, pinned to one commit of emuforge/forge.
+forge-app = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-arm7tdmi = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-sh4 = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-sh4-jit = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "f753896454c2f9c4729d133b229bffe946657672" }
 
 ash = "0.38.0"
 log = "0.4.29"

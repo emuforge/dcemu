@@ -313,6 +313,10 @@ pub struct Pvr {
     pub field_num: bool,
     /// SH-4 cycle at which the current scanline began.
     pub line_start_cycle: Cycle,
+    /// Most recent SH-4 cycle passed to [`Self::step_to`].
+    last_step_cycle: Cycle,
+    /// Deferred SH-4 cycle at which `PVR_RENDER_DONE_ALL` will fire after `STARTRENDER`.
+    pending_render_done_at: Option<Cycle>,
     /// Active pluggable rendering backend (Software or Vulkan).
     pub backend: Box<dyn PvrBackend>,
     /// True when core registers or fog table changed since last `backend.sync_regs`.
@@ -339,6 +343,8 @@ impl Pvr {
             total_lines: 525,
             field_num: false,
             line_start_cycle: 0,
+            last_step_cycle: 0,
+            pending_render_done_at: None,
             backend,
             backend_regs_dirty: true,
             is_software_backend,
@@ -362,6 +368,8 @@ impl Pvr {
         self.total_lines = defaults.spg_total_lines();
         self.field_num = false;
         self.line_start_cycle = 0;
+        self.last_step_cycle = 0;
+        self.pending_render_done_at = None;
         self.backend.sync_regs(&self.regs, &self.fog_table);
         self.backend_regs_dirty = false;
         self.backend.list_init();
@@ -539,7 +547,16 @@ impl Pvr {
                 } else {
                     self.backend.start_render_with_extras(&mut self.vram, &self.palette, extras);
                 }
-                irqs.raise_normal(PVR_RENDER_DONE_ALL);
+                // Defer END_OF_RENDER by realistic tile-render latency (~160 us / 32,000
+                // SH-4 cycles) once SPG stepping is active so Kamui2 games (e.g., MvC2)
+                // finish setting their post-STARTRENDER in-progress flag before the ISR fires.
+                const RENDER_DONE_LATENCY_CYCLES: u64 = 32_000;
+                if self.last_step_cycle > 0 {
+                    self.pending_render_done_at =
+                        Some(self.last_step_cycle.saturating_add(RENDER_DONE_LATENCY_CYCLES));
+                } else {
+                    irqs.raise_normal(PVR_RENDER_DONE_ALL);
+                }
             }
             _ => {}
         }
@@ -660,6 +677,13 @@ impl Pvr {
     ///
     /// Returns `true` when a vertical blank-in boundary was crossed.
     pub fn step_to(&mut self, now: Cycle, irqs: &mut dyn IrqController) -> bool {
+        self.last_step_cycle = now;
+        if let Some(due) = self.pending_render_done_at
+            && now >= due
+        {
+            self.pending_render_done_at = None;
+            irqs.raise_normal(PVR_RENDER_DONE_ALL);
+        }
         let spg_ctrl = self.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
         let frame_cycles = if (spg_ctrl & (1 << 7)) != 0 {
             SH4_CYCLES_PER_PAL_FRAME
@@ -755,7 +779,7 @@ impl Pvr {
 
 impl Stateful for Pvr {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"PVR2", 2, |io, version| {
+        io.section(*b"PVR2", 3, |io, version| {
             self.vram.state(io);
             for p in &mut self.palette {
                 p.state(io);
@@ -773,6 +797,20 @@ impl Stateful for Pvr {
                 self.field_num.state(io);
                 self.ta.state(io);
                 self.yuv.state(io);
+            }
+            if version >= 3 {
+                self.last_step_cycle.state(io);
+                let mut has_pending = self.pending_render_done_at.is_some();
+                let mut pending_due = self.pending_render_done_at.unwrap_or(0);
+                has_pending.state(io);
+                pending_due.state(io);
+                if io.loading() {
+                    self.pending_render_done_at =
+                        if has_pending { Some(pending_due) } else { None };
+                }
+            } else if io.loading() {
+                self.last_step_cycle = self.line_start_cycle;
+                self.pending_render_done_at = None;
             }
         });
         if io.loading() {
@@ -2486,6 +2524,73 @@ mod tests {
         assert_eq!(
             &frame.rgba[(63 * 64 + 63) * 4..(63 * 64 + 63) * 4 + 4],
             &[0x33, 0x66, 0x99, 0xFF]
+        );
+    }
+
+    #[test]
+    fn ta_pcw_overrides_stale_isp_texture_bit_for_crazy_taxi_rings() {
+        let mut ta = TaParser::new();
+        let mut scene = PvrScene::new();
+        ta.list_init(&mut scene);
+
+        // Non-textured Translucent global parameter (PCW.Texture = 0), but with
+        // stale ISP[25] = 1 (0x8300_0000) and dummy TCW = 0x0400_0000 (Crazy Taxi
+        // customer pickup circle pattern). PCW must override ISP flags.
+        let mut pkt = [0u8; 32];
+        let pcw = (4u32 << 29) | (2u32 << 24); // ParaType=4, ListType=Translucent, Texture=0
+        pkt[0..4].copy_from_slice(&pcw.to_le_bytes());
+        pkt[4..8].copy_from_slice(&0x8300_0000u32.to_le_bytes()); // stale texture/offset bits
+        pkt[8..12].copy_from_slice(&0x3058_0440u32.to_le_bytes());
+        pkt[12..16].copy_from_slice(&0x0400_0000u32.to_le_bytes());
+        let ev = ta.submit_packet(&pkt, &mut scene);
+        assert_eq!(ev, TaPacketEvent::None);
+        assert_eq!(scene.translucent.len(), 1);
+        assert!(
+            !scene.translucent[0].params.isp.texture,
+            "PCW.Texture=0 must override stale ISP bit 25"
+        );
+        assert!(!scene.translucent[0].params.isp.offset);
+    }
+
+    #[test]
+    fn fb_w_sof1_bit24_writes_64bit_vram_rtt_and_defers_end_of_render_irq() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Advance SPG once so PVR knows cycle-stepped execution is active.
+        pvr.step_to(10_000, &mut irqs);
+        irqs.normal = 0;
+
+        // Render 16x16 pure orange to 64-bit VRAM (bit 24 set, Rez RTT pattern).
+        let rtt_addr_64 = 0x0018_0000u32;
+        pvr.write_reg(reg_offset::FB_X_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0001, &mut irqs); // RGB565
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 4, &mut irqs); // 16*2/8
+        pvr.write_reg(reg_offset::FB_W_SOF1, 0x0100_0000 | rtt_addr_64, &mut irqs);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x00F8_8000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        // END_OF_RENDER must NOT fire synchronously at 0 cycles (MvC2 Kamui2 race).
+        assert_eq!(
+            irqs.normal & PVR_RENDER_DONE_ALL,
+            0,
+            "END_OF_RENDER must be deferred past STARTRENDER"
+        );
+        pvr.step_to(20_000, &mut irqs);
+        assert_eq!(irqs.normal & PVR_RENDER_DONE_ALL, 0);
+        pvr.step_to(45_000, &mut irqs);
+        assert_eq!(irqs.normal & PVR_RENDER_DONE_ALL, PVR_RENDER_DONE_ALL);
+
+        // Verify the rendered 16x16 image is readable via 64-bit non-twiddled texture decode.
+        let tcw = TcwWord::from_raw((1 << 27) | (1 << 26) | (rtt_addr_64 >> 3)); // RGB565 non-twiddled
+        let decoded =
+            decode_texture(tcw, 16, 16, 0, PaletteFormat::Argb1555, &pvr.vram, &pvr.palette);
+        let px = &decoded.rgba[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        assert!(
+            px[0] > 230 && (115..=145).contains(&px[1]) && px[2] < 16,
+            "expected orange 64-bit RTT texel, got {px:?}"
         );
     }
 }

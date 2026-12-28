@@ -719,10 +719,13 @@ pub struct PvrScene {
     pub palette_format: PaletteFormat,
     /// Non-twiddled texture stride in pixels (`TEXT_CONTROL`).
     pub text_stride_pixels: u32,
-    /// Render target field 1 start address in 32-bit VRAM (`FB_W_SOF1`).
+    /// Render target field 1 start address in VRAM (`FB_W_SOF1 & 0x007F_FFFC`).
     pub fb_w_sof1: u32,
-    /// Render target field 2 start address in 32-bit VRAM (`FB_W_SOF2`).
+    /// Render target field 2 start address in VRAM (`FB_W_SOF2 & 0x007F_FFFC`).
     pub fb_w_sof2: u32,
+    /// True when `FB_W_SOF1` bit 24 (`0x0100_0000`) routes writeback to 64-bit
+    /// interleaved texture VRAM (Render-To-Texture).
+    pub fb_w_64bit: bool,
     /// Render target write format control (`FB_W_CTRL`).
     pub fb_w_ctrl: FbWriteCtrl,
     /// Render target row stride in bytes (`FB_W_LINESTRIDE * 8`).
@@ -774,6 +777,7 @@ impl PvrScene {
             text_stride_pixels: 0,
             fb_w_sof1: 0,
             fb_w_sof2: 0,
+            fb_w_64bit: false,
             fb_w_ctrl: FbWriteCtrl::default(),
             fb_w_linestride_bytes: 0,
             scaler_interlace: false,
@@ -857,6 +861,7 @@ impl PvrScene {
         self.text_stride_pixels = regs.text_stride_pixels();
         self.fb_w_sof1 = regs.fb_w_sof1();
         self.fb_w_sof2 = regs.fb_w_sof2();
+        self.fb_w_64bit = regs.fb_w_is_64bit();
         self.fb_w_ctrl = regs.fb_w_ctrl();
         self.fb_w_linestride_bytes = regs.fb_w_linestride_bytes();
         self.scaler_interlace = regs.scaler_interlace();
@@ -924,17 +929,18 @@ pub fn resolve_render_bounds(
     } else {
         1024
     };
-    let fb_w = if scene.tile_clip_programmed && tile_w > 0 {
+    let fb_w = if !scene.fb_w_64bit && scene.tile_clip_programmed && tile_w > 0 {
         tile_w.min(stride_cap_x).max(max_x + 1).clamp(1, 1024)
     } else {
         (max_x + 1).clamp(1, 1024)
     };
-    let fb_h = if scene.tile_clip_programmed && tile_h > 0 {
+    let fb_h = if !scene.fb_w_64bit && scene.tile_clip_programmed && tile_h > 0 {
         let target_h = if scene.fb_r_height > 0 { scene.fb_r_height } else { tile_h };
         target_h.max(max_y + 1).min(tile_h).clamp(1, 1024)
     } else {
         (max_y + 1).clamp(1, 1024)
     };
+    let ws_scale = if scene.fb_w_64bit { None } else { ws_scale };
     if let Some(scale) = ws_scale {
         // Full-width clips expand across the entire framebuffer; partial clips scale around center.
         if min_x <= 1 && max_x + 2 >= fb_w {

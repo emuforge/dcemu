@@ -15,7 +15,7 @@ use crate::texture::{
 };
 use crate::vram::{
     VramDirtyTracker, vram_read_u8_32, vram_read_u16_32, vram_read_u32_32, vram_write_u8_32,
-    vram_write_u16_32, vram_write_u32_32,
+    vram_write_u8_64, vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
 };
 
 /// Pixel flag: surviving opaque pixel belongs to a `shadow_affected` polygon.
@@ -1001,7 +1001,8 @@ impl SoftwareRasterizer {
         };
         let sof1 = scene.fb_w_sof1;
         let sof2 = scene.fb_w_sof2;
-        let interlace = scene.scaler_interlace && sof2 != 0 && sof2 != sof1;
+        let is_64bit = scene.fb_w_64bit;
+        let interlace = !is_64bit && scene.scaler_interlace && sof2 != 0 && sof2 != sof1;
 
         for y in min_y..=max_y {
             let row_addr = if interlace {
@@ -1018,9 +1019,13 @@ impl SoftwareRasterizer {
                 let dither_delta =
                     if ctrl.dither { (BAYER_4X4[y & 3][x & 3] - 8) as f32 / 16.0 } else { 0.0 };
                 let dst_addr = row_addr.wrapping_add(((x - min_x) * bpp) as u32);
-                pack_pixel_to_vram(vram, dst_addr, col, ctrl, dither_delta);
+                pack_pixel_to_vram(vram, dst_addr, is_64bit, col, ctrl, dither_delta);
             }
-            dirty.mark_dirty_32(row_addr, (clip_w * bpp) as u32);
+            if is_64bit {
+                dirty.mark_dirty_64(row_addr, (clip_w * bpp) as u32);
+            } else {
+                dirty.mark_dirty_32(row_addr, (clip_w * bpp) as u32);
+            }
         }
     }
 }
@@ -1203,7 +1208,8 @@ const fn expand5_concat(v: u16, concat: u8) -> u8 {
 #[inline]
 fn pack_pixel_to_vram(
     vram: &mut [u8],
-    addr32: u32,
+    addr: u32,
+    is_64bit: bool,
     col: [f32; 4],
     ctrl: crate::regs::FbWriteCtrl,
     dither: f32,
@@ -1213,52 +1219,74 @@ fn pack_pixel_to_vram(
     let b8 = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
     let a8 = (col[3].clamp(0.0, 1.0) * 255.0).round() as u8;
 
+    let write_u8 = |vram: &mut [u8], a: u32, v: u8| {
+        if is_64bit {
+            vram_write_u8_64(vram, a, v);
+        } else {
+            vram_write_u8_32(vram, a, v);
+        }
+    };
+    let write_u16 = |vram: &mut [u8], a: u32, v: u16| {
+        if is_64bit {
+            vram_write_u16_64(vram, a, v);
+        } else {
+            vram_write_u16_32(vram, a, v);
+        }
+    };
+    let write_u32 = |vram: &mut [u8], a: u32, v: u32| {
+        if is_64bit {
+            vram_write_u32_64(vram, a, v);
+        } else {
+            vram_write_u32_32(vram, a, v);
+        }
+    };
+
     match ctrl.pack_mode {
         FbWriteFormat::Krgb0555 => {
             let r5 = quantize_channel(col[0], 31.0, dither);
             let g5 = quantize_channel(col[1], 31.0, dither);
             let b5 = quantize_channel(col[2], 31.0, dither);
             let k = u16::from(ctrl.k_val & 0x80) << 8;
-            vram_write_u16_32(vram, addr32, k | (r5 << 10) | (g5 << 5) | b5);
+            write_u16(vram, addr, k | (r5 << 10) | (g5 << 5) | b5);
         }
         FbWriteFormat::Rgb565 => {
             let r5 = quantize_channel(col[0], 31.0, dither);
             let g6 = quantize_channel(col[1], 63.0, dither);
             let b5 = quantize_channel(col[2], 31.0, dither);
-            vram_write_u16_32(vram, addr32, (r5 << 11) | (g6 << 5) | b5);
+            write_u16(vram, addr, (r5 << 11) | (g6 << 5) | b5);
         }
         FbWriteFormat::Argb4444 => {
             let a4 = quantize_channel(col[3], 15.0, dither);
             let r4 = quantize_channel(col[0], 15.0, dither);
             let g4 = quantize_channel(col[1], 15.0, dither);
             let b4 = quantize_channel(col[2], 15.0, dither);
-            vram_write_u16_32(vram, addr32, (a4 << 12) | (r4 << 8) | (g4 << 4) | b4);
+            write_u16(vram, addr, (a4 << 12) | (r4 << 8) | (g4 << 4) | b4);
         }
         FbWriteFormat::Argb1555 => {
             let r5 = quantize_channel(col[0], 31.0, dither);
             let g5 = quantize_channel(col[1], 31.0, dither);
             let b5 = quantize_channel(col[2], 31.0, dither);
             let a1 = if a8 >= ctrl.alpha_threshold { 0x8000u16 } else { 0 };
-            vram_write_u16_32(vram, addr32, a1 | (r5 << 10) | (g5 << 5) | b5);
+            write_u16(vram, addr, a1 | (r5 << 10) | (g5 << 5) | b5);
         }
         FbWriteFormat::Rgb888 => {
-            vram_write_u8_32(vram, addr32, b8);
-            vram_write_u8_32(vram, addr32.wrapping_add(1), g8);
-            vram_write_u8_32(vram, addr32.wrapping_add(2), r8);
+            write_u8(vram, addr, b8);
+            write_u8(vram, addr.wrapping_add(1), g8);
+            write_u8(vram, addr.wrapping_add(2), r8);
         }
         FbWriteFormat::Krgb0888 => {
             let word = (u32::from(ctrl.k_val) << 24)
                 | (u32::from(r8) << 16)
                 | (u32::from(g8) << 8)
                 | u32::from(b8);
-            vram_write_u32_32(vram, addr32, word);
+            write_u32(vram, addr, word);
         }
         FbWriteFormat::Argb8888 => {
             let word = (u32::from(a8) << 24)
                 | (u32::from(r8) << 16)
                 | (u32::from(g8) << 8)
                 | u32::from(b8);
-            vram_write_u32_32(vram, addr32, word);
+            write_u32(vram, addr, word);
         }
     }
 }

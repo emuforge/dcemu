@@ -357,11 +357,12 @@ impl TaParser {
         let uv16 = (pcw & 1) != 0;
 
         let mut isp = IspWord::from_raw(read_u32(pkt, 4));
-        // Mirror TA ObjControl bits onto ISP flags so both stay synchronized.
-        isp.texture |= texture;
-        isp.offset |= offset;
-        isp.gouraud |= gouraud;
-        isp.uv16 |= uv16;
+        // On PowerVR2 TA hardware, PCW ObjControl bits [3:0] are authoritative
+        // and overwrite the corresponding ISP/TSP instruction word flags.
+        isp.texture = texture;
+        isp.offset = offset;
+        isp.gouraud = gouraud;
+        isp.uv16 = uv16;
 
         self.global.list_type = Some(list_type);
         self.global.is_sprite = false;
@@ -427,10 +428,10 @@ impl TaParser {
         let uv16 = (pcw & 1) != 0;
 
         let mut isp = IspWord::from_raw(read_u32(pkt, 4));
-        isp.texture |= texture;
-        isp.offset |= offset;
-        isp.gouraud |= gouraud;
-        isp.uv16 |= uv16;
+        isp.texture = texture;
+        isp.offset = offset;
+        isp.gouraud = gouraud;
+        isp.uv16 = uv16;
 
         let tsp = TspWord::from_raw(read_u32(pkt, 8));
         let tcw = TcwWord::from_raw(read_u32(pkt, 12));
@@ -495,8 +496,8 @@ impl TaParser {
         let offset = (pcw & (1 << 2)) != 0;
 
         let mut isp = IspWord::from_raw(read_u32(pkt, 4));
-        isp.texture |= texture;
-        isp.offset |= offset;
+        isp.texture = texture;
+        isp.offset = offset;
         isp.uv16 = texture;
         let tsp = TspWord::from_raw(read_u32(pkt, 8));
         let tcw = TcwWord::from_raw(read_u32(pkt, 12));

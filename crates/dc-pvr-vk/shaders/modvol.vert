@@ -14,6 +14,7 @@ layout(push_constant) uniform Push {
 void main() {
     float ndc_x = (a_pos.x / pc.vp_fog.x) * 2.0 - 1.0;
     float ndc_y = (a_pos.y / pc.vp_fog.y) * 2.0 - 1.0;
-    float ndc_z = clamp(a_pos.z / (a_pos.z + 1.0), 0.0, 1.0);
+    // Screen-linear 1/W depth pre-scaled on CPU to [0, 1], matching pvr.vert.
+    float ndc_z = a_pos.z;
     gl_Position = vec4(ndc_x, ndc_y, ndc_z, 1.0);
 }

@@ -15,7 +15,8 @@ use dc_pvr::{
     CullingMode, DepthMode, FbWriteCtrl, FbWriteFormat, FilterMode, ModifierVolumeMode,
     PolygonParams, PvrScene, RenderExtras, SceneDrawGroup, TcwWord, TextureCache, TextureCacheKey,
     TspWord, VRAM_MASK, VramDirtyTracker, apply_widescreen_x, resolve_render_bounds,
-    texture_byte_size, vram_write_u8_32, vram_write_u16_32, vram_write_u32_32,
+    texture_byte_size, vram_write_u8_32, vram_write_u8_64, vram_write_u16_32, vram_write_u16_64,
+    vram_write_u32_32, vram_write_u32_64,
 };
 
 use crate::shaders;
@@ -52,6 +53,7 @@ const OIT_MAX_NODES_CAP: u32 = 4 * 1024 * 1024;
 pub(crate) struct PendingVramWriteback {
     pub(crate) fb_w_sof1: u32,
     pub(crate) fb_w_sof2: u32,
+    pub(crate) fb_w_64bit: bool,
     pub(crate) fb_w_ctrl: FbWriteCtrl,
     pub(crate) fb_w_linestride_bytes: usize,
     pub(crate) scaler_interlace: bool,
@@ -88,8 +90,10 @@ impl PendingVramWriteback {
         } else {
             (base_w as usize) * bpp
         };
-        let interlace =
-            scene.scaler_interlace && scene.fb_w_sof2 != 0 && scene.fb_w_sof2 != scene.fb_w_sof1;
+        let interlace = !scene.fb_w_64bit
+            && scene.scaler_interlace
+            && scene.fb_w_sof2 != 0
+            && scene.fb_w_sof2 != scene.fb_w_sof1;
         let (range1_start, range1_len, range2_start, range2_len) = if interlace {
             let field_rows = clip_h.div_ceil(2);
             let span = (field_rows.saturating_sub(1) * stride + row_bytes) as u32;
@@ -101,6 +105,7 @@ impl PendingVramWriteback {
         Self {
             fb_w_sof1: scene.fb_w_sof1,
             fb_w_sof2: scene.fb_w_sof2,
+            fb_w_64bit: scene.fb_w_64bit,
             fb_w_ctrl: scene.fb_w_ctrl,
             fb_w_linestride_bytes: scene.fb_w_linestride_bytes,
             scaler_interlace: scene.scaler_interlace,
@@ -124,6 +129,13 @@ impl PendingVramWriteback {
         if len == 0 {
             return false;
         }
+        if self.fb_w_64bit {
+            let half_len = (self.range1_len >> 1).saturating_add(4);
+            let low_start = (self.range1_start >> 1) & 0x003F_FFFC;
+            let off = offset32 & VRAM_MASK;
+            return vram_ranges_overlap(low_start, half_len, off, len)
+                || vram_ranges_overlap(0x0040_0000 | low_start, half_len, off, len);
+        }
         vram_ranges_overlap(self.range1_start, self.range1_len, offset32 & VRAM_MASK, len)
             || (self.range2_len > 0
                 && vram_ranges_overlap(
@@ -135,7 +147,7 @@ impl PendingVramWriteback {
     }
 
     /// Checks whether a 64-bit interleaved VRAM range `[addr64 .. addr64 + byte_len)`
-    /// overlaps this pending 32-bit VRAM framebuffer writeback in either SDRAM bank.
+    /// overlaps this pending framebuffer writeback.
     #[inline]
     pub(crate) fn overlaps_64(&self, addr64: u32, byte_len: u32) -> bool {
         if byte_len == 0 {
@@ -143,6 +155,14 @@ impl PendingVramWriteback {
         }
         if byte_len >= VRAM_SIZE as u32 {
             return true;
+        }
+        if self.fb_w_64bit {
+            return vram_ranges_overlap(
+                self.range1_start,
+                self.range1_len,
+                addr64 & VRAM_MASK,
+                byte_len,
+            );
         }
         let start = addr64 & VRAM_MASK;
         let half_len = (byte_len >> 1).saturating_add(4);
@@ -1068,6 +1088,31 @@ impl VkPvrRenderer {
             }
         }
 
+        // Compute exact screen-linear 1/W -> [0, 1] scale for D32_SFLOAT depth.
+        // A linear mapping keeps coplanar 3D geometry (decals, crosswalks, shadow
+        // volumes) perfectly flat in the Vulkan depth buffer without the concave
+        // curvature distortion of inv_w / (inv_w + 1).
+        let mut max_inv_w = 1.0_f32;
+        for v in &scene.vertices {
+            if v.inv_w.is_finite() && v.inv_w > max_inv_w {
+                max_inv_w = v.inv_w;
+            }
+        }
+        for t in &scene.opaque_mod_triangles {
+            for v in t.verts {
+                if v[2].is_finite() && v[2] > max_inv_w {
+                    max_inv_w = v[2];
+                }
+            }
+        }
+        if scene.background.present
+            && scene.background.depth.is_finite()
+            && scene.background.depth > max_inv_w
+        {
+            max_inv_w = scene.background.depth;
+        }
+        let inv_z_scale = 0.9999_f32 / max_inv_w.clamp(1.0, 1.0e6);
+
         // Build GPU vertex & index arrays into persistent scratch buffers (zero heap allocs).
         let vp_w = base_w as f32;
         scratch.gpu_verts.reserve(scene.vertices.len() + 4);
@@ -1077,8 +1122,9 @@ impl VkPvrRenderer {
             } else {
                 v.x
             };
+            let ndc_z = (v.inv_w.max(0.0) * inv_z_scale).clamp(0.0, 1.0);
             scratch.gpu_verts.push(GpuVertex {
-                pos_z: [x, v.y, v.inv_w, 0.0],
+                pos_z: [x, v.y, v.inv_w, ndc_z],
                 uv: [v.u, v.v, v.u1, v.v1],
                 base0: v.base_color,
                 off0: v.offset_color,
@@ -1129,32 +1175,33 @@ impl VkPvrRenderer {
             } else {
                 let b_idx = scratch.gpu_verts.len() as u32;
                 let z = bg.depth.max(0.0);
+                let ndc_z = (z * inv_z_scale).clamp(0.0, 1.0);
                 let c0 = bg.vertices[0].base_color;
                 let c1 = bg.vertices[1].base_color;
                 let c2 = bg.vertices[2].base_color;
                 scratch.gpu_verts.push(GpuVertex {
-                    pos_z: [0.0, 0.0, z, 0.0],
+                    pos_z: [0.0, 0.0, z, ndc_z],
                     uv: [bg.vertices[0].u, bg.vertices[0].v, 0.0, 0.0],
                     base0: c0,
                     off0: bg.vertices[0].offset_color,
                     ..Default::default()
                 });
                 scratch.gpu_verts.push(GpuVertex {
-                    pos_z: [base_w as f32, 0.0, z, 0.0],
+                    pos_z: [base_w as f32, 0.0, z, ndc_z],
                     uv: [bg.vertices[1].u, bg.vertices[1].v, 0.0, 0.0],
                     base0: c1,
                     off0: bg.vertices[1].offset_color,
                     ..Default::default()
                 });
                 scratch.gpu_verts.push(GpuVertex {
-                    pos_z: [base_w as f32, base_h as f32, z, 0.0],
+                    pos_z: [base_w as f32, base_h as f32, z, ndc_z],
                     uv: [bg.vertices[2].u, bg.vertices[2].v, 0.0, 0.0],
                     base0: c2,
                     off0: bg.vertices[2].offset_color,
                     ..Default::default()
                 });
                 scratch.gpu_verts.push(GpuVertex {
-                    pos_z: [0.0, base_h as f32, z, 0.0],
+                    pos_z: [0.0, base_h as f32, z, ndc_z],
                     uv: [bg.vertices[0].u, bg.vertices[2].v, 0.0, 0.0],
                     base0: c2,
                     off0: bg.vertices[2].offset_color,
@@ -1196,16 +1243,14 @@ impl VkPvrRenderer {
         }
 
         for t in &scene.opaque_mod_triangles {
-            if has_ws {
-                for v in t.verts {
-                    scratch.mod_verts.push([
-                        apply_widescreen_x(v[0], v[2], vp_w, false, ws_scale),
-                        v[1],
-                        v[2],
-                    ]);
-                }
-            } else {
-                scratch.mod_verts.extend_from_slice(&t.verts);
+            for v in t.verts {
+                let x = if has_ws {
+                    apply_widescreen_x(v[0], v[2], vp_w, false, ws_scale)
+                } else {
+                    v[0]
+                };
+                let ndc_z = (v[2].max(0.0) * inv_z_scale).clamp(0.0, 1.0);
+                scratch.mod_verts.push([x, v[1], ndc_z]);
             }
         }
         if !scratch.mod_verts.is_empty() {
@@ -1491,8 +1536,7 @@ impl VkPvrRenderer {
             );
         }
 
-        let bg_depth_ndc =
-            (scene.background.depth / (scene.background.depth + 1.0)).clamp(0.0, 1.0);
+        let bg_depth_ndc = (scene.background.depth.max(0.0) * inv_z_scale).clamp(0.0, 1.0);
         self.vk.cmd_begin_render_pass(
             self.render_pass,
             self.framebuffer,
@@ -2483,7 +2527,8 @@ fn pack_rgba_to_vram(
         if pending.fb_w_linestride_bytes > 0 { pending.fb_w_linestride_bytes } else { fb_w * bpp };
     let sof1 = pending.fb_w_sof1;
     let sof2 = pending.fb_w_sof2;
-    let interlace = pending.scaler_interlace && sof2 != 0 && sof2 != sof1;
+    let is_64bit = pending.fb_w_64bit;
+    let interlace = !is_64bit && pending.scaler_interlace && sof2 != 0 && sof2 != sof1;
     let vram_mask = vram.len().saturating_sub(1);
 
     for y in min_y..=max_y {
@@ -2497,7 +2542,7 @@ fn pack_rgba_to_vram(
         let src_start = (y * fb_w + min_x) * 4;
         let src_end = src_start + clip_w * 4;
         let dst_off = (row_addr as usize) & vram_mask;
-        if src_end <= rgba_1x.len() && dst_off + row_bytes <= vram.len() {
+        if !is_64bit && src_end <= rgba_1x.len() && dst_off + row_bytes <= vram.len() {
             let src_row = &rgba_1x[src_start..src_end];
             let dst_row = &mut vram[dst_off..dst_off + row_bytes];
             match ctrl.pack_mode {
@@ -2580,7 +2625,7 @@ fn pack_rgba_to_vram(
             }
             continue;
         }
-        // Wrapping fallback when a row straddles the 8 MiB VRAM boundary.
+        // 64-bit interleaved RTT path or wrapping fallback when a row straddles 8 MiB.
         for x in min_x..=max_x {
             let src = (y * fb_w + x) * 4;
             if src + 4 > rgba_1x.len() {
@@ -2598,19 +2643,31 @@ fn pack_rgba_to_vram(
                         | (u16::from(r >> 3) << 10)
                         | (u16::from(g >> 3) << 5)
                         | u16::from(b >> 3);
-                    vram_write_u16_32(vram, dst_addr, px);
+                    if is_64bit {
+                        vram_write_u16_64(vram, dst_addr, px);
+                    } else {
+                        vram_write_u16_32(vram, dst_addr, px);
+                    }
                 }
                 FbWriteFormat::Rgb565 => {
                     let px =
                         (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
-                    vram_write_u16_32(vram, dst_addr, px);
+                    if is_64bit {
+                        vram_write_u16_64(vram, dst_addr, px);
+                    } else {
+                        vram_write_u16_32(vram, dst_addr, px);
+                    }
                 }
                 FbWriteFormat::Argb4444 => {
                     let px = (u16::from(a >> 4) << 12)
                         | (u16::from(r >> 4) << 8)
                         | (u16::from(g >> 4) << 4)
                         | u16::from(b >> 4);
-                    vram_write_u16_32(vram, dst_addr, px);
+                    if is_64bit {
+                        vram_write_u16_64(vram, dst_addr, px);
+                    } else {
+                        vram_write_u16_32(vram, dst_addr, px);
+                    }
                 }
                 FbWriteFormat::Argb1555 => {
                     let a1 = if a >= ctrl.alpha_threshold { 0x8000u16 } else { 0 };
@@ -2618,26 +2675,44 @@ fn pack_rgba_to_vram(
                         | (u16::from(r >> 3) << 10)
                         | (u16::from(g >> 3) << 5)
                         | u16::from(b >> 3);
-                    vram_write_u16_32(vram, dst_addr, px);
+                    if is_64bit {
+                        vram_write_u16_64(vram, dst_addr, px);
+                    } else {
+                        vram_write_u16_32(vram, dst_addr, px);
+                    }
                 }
                 FbWriteFormat::Rgb888 => {
-                    vram_write_u8_32(vram, dst_addr, b);
-                    vram_write_u8_32(vram, dst_addr.wrapping_add(1), g);
-                    vram_write_u8_32(vram, dst_addr.wrapping_add(2), r);
+                    if is_64bit {
+                        vram_write_u8_64(vram, dst_addr, b);
+                        vram_write_u8_64(vram, dst_addr.wrapping_add(1), g);
+                        vram_write_u8_64(vram, dst_addr.wrapping_add(2), r);
+                    } else {
+                        vram_write_u8_32(vram, dst_addr, b);
+                        vram_write_u8_32(vram, dst_addr.wrapping_add(1), g);
+                        vram_write_u8_32(vram, dst_addr.wrapping_add(2), r);
+                    }
                 }
                 FbWriteFormat::Krgb0888 => {
                     let w = (u32::from(ctrl.k_val) << 24)
                         | (u32::from(r) << 16)
                         | (u32::from(g) << 8)
                         | u32::from(b);
-                    vram_write_u32_32(vram, dst_addr, w);
+                    if is_64bit {
+                        vram_write_u32_64(vram, dst_addr, w);
+                    } else {
+                        vram_write_u32_32(vram, dst_addr, w);
+                    }
                 }
                 FbWriteFormat::Argb8888 => {
                     let w = (u32::from(a) << 24)
                         | (u32::from(r) << 16)
                         | (u32::from(g) << 8)
                         | u32::from(b);
-                    vram_write_u32_32(vram, dst_addr, w);
+                    if is_64bit {
+                        vram_write_u32_64(vram, dst_addr, w);
+                    } else {
+                        vram_write_u32_32(vram, dst_addr, w);
+                    }
                 }
             }
         }
@@ -2650,6 +2725,10 @@ fn pack_rgba_to_vram(
         dirty.mark_dirty_32(sof2, span as u32);
     } else {
         let span = clip_h.saturating_sub(1) * stride + row_bytes;
-        dirty.mark_dirty_32(sof1, span as u32);
+        if is_64bit {
+            dirty.mark_dirty_64(sof1, span as u32);
+        } else {
+            dirty.mark_dirty_32(sof1, span as u32);
+        }
     }
 }

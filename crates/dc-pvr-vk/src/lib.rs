@@ -208,6 +208,9 @@ impl VulkanPvrBackend {
     }
 
     fn is_likely_display_target(&self, pending: &PendingVramWriteback) -> bool {
+        if pending.fb_w_64bit {
+            return false;
+        }
         let sof1 = pending.fb_w_sof1;
         if sof1 == self.regs.fb_r_sof1()
             || (sof1 != 0 && sof1 == self.regs.fb_r_sof2())
@@ -311,8 +314,14 @@ impl VulkanPvrBackend {
             &self.dirty,
             extras,
         )?;
+        let is_rtt_64 = pending.fb_w_64bit;
         self.pending_writeback = Some(pending);
-        self.has_3d_frame = true;
+        if is_rtt_64 {
+            self.flush_vram_writeback(vram);
+            self.has_3d_frame = false;
+        } else {
+            self.has_3d_frame = true;
+        }
         self.renders = self.renders.wrapping_add(1);
         Ok(())
     }
@@ -321,7 +330,8 @@ impl VulkanPvrBackend {
         let Some(pending) = self.pending_writeback else {
             return;
         };
-        let needs_flush = pending.scene_samples_overlap(next_scene)
+        let needs_flush = next_scene.fb_w_64bit
+            || pending.scene_samples_overlap(next_scene)
             || (pending.fb_w_sof1 != next_scene.fb_w_sof1
                 && !self.is_likely_display_target(&pending));
         if needs_flush {
@@ -533,7 +543,8 @@ impl PvrBackend for VulkanPvrBackend {
         }
         self.scene.populate_render_state(&self.regs, vram);
         if let Some(pending) = self.pending_writeback {
-            let needs_flush = pending.scene_samples_overlap(&self.scene)
+            let needs_flush = self.scene.fb_w_64bit
+                || pending.scene_samples_overlap(&self.scene)
                 || (pending.fb_w_sof1 != self.scene.fb_w_sof1
                     && !self.is_likely_display_target(&pending));
             if needs_flush {
@@ -552,8 +563,17 @@ impl PvrBackend for VulkanPvrBackend {
             &self.dirty,
             &mut render_extras,
         ) {
+            let is_rtt_64 = pending.fb_w_64bit;
             self.pending_writeback = Some(pending);
-            self.has_3d_frame = true;
+            if is_rtt_64 {
+                // 64-bit VRAM targets (FB_W_SOF1 bit 24) are off-screen Render-To-Texture
+                // passes: flush into 64-bit texture VRAM immediately and do not present
+                // the off-screen RTT buffer directly to the display.
+                self.flush_vram_writeback(vram);
+                self.has_3d_frame = false;
+            } else {
+                self.has_3d_frame = true;
+            }
             self.renders = self.renders.wrapping_add(1);
         }
     }
@@ -1544,5 +1564,114 @@ mod tests {
         // Releasing slot #1 marks it reusable immediately (Wait on released_sem skipped in test
         // because no external Metal host signaled it, so verify fresh slot tracking only).
         backend.renderer.mark_metal_released(&[p1.frame.id]);
+    }
+
+    #[test]
+    fn vulkan_64bit_rtt_writeback_and_linear_depth_ordering() {
+        let mut backend = match VulkanPvrBackend::try_new(PvrRenderConfig {
+            render_scale: 1,
+            fxaa: false,
+            anisotropy: 1,
+            ..PvrRenderConfig::default()
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+
+        // 1. Render-To-Texture to 64-bit VRAM (FB_W_SOF1 bit 24 = 0x0100_0000, Rez pattern).
+        let rtt_addr_64 = 0x0020_0000u32;
+        let mut rtt_regs = PvrRegs::default();
+        rtt_regs.set(reg_offset::FB_W_CTRL, 0x0000_0001); // RGB565
+        rtt_regs.set(reg_offset::FB_W_LINESTRIDE, 4); // 16 px * 2B / 8 = 4
+        rtt_regs.set(reg_offset::FB_W_SOF1, 0x0100_0000 | rtt_addr_64);
+        rtt_regs.set(reg_offset::FB_X_CLIP, 15 << 16);
+        rtt_regs.set(reg_offset::FB_Y_CLIP, 15 << 16);
+        rtt_regs.set(reg_offset::TA_GLOB_TILE_CLIP, (19 << 16) | 19);
+        rtt_regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (479 << 10) | 319);
+
+        let mut rtt_scene = PvrScene::new();
+        rtt_scene.populate_render_state(&rtt_regs, &vram);
+        assert!(rtt_scene.fb_w_64bit);
+        rtt_scene.background.present = false;
+        rtt_scene.background.clear_color = [0.0, 1.0, 0.0, 1.0]; // Pure green
+        backend.sync_regs(&rtt_regs);
+        backend.render_scene(&rtt_scene, &mut vram, &palette).expect("render 64-bit RTT scene");
+        // 64-bit RTT writes immediately into 64-bit interleaved VRAM without presenting RTT.
+        let tcw = TcwWord::from_raw((1 << 27) | (1 << 26) | (rtt_addr_64 >> 3)); // RGB565 non-twiddled
+        let decoded = dc_pvr::decode_texture(
+            tcw,
+            16,
+            16,
+            0,
+            dc_pvr::PaletteFormat::Argb1555,
+            &vram,
+            &palette,
+        );
+        let px = &decoded.rgba[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        assert!(
+            px[0] < 16 && px[1] > 230 && px[2] < 16,
+            "expected green 64-bit RTT texel, got {px:?}"
+        );
+
+        // 2. Verify exact screen-linear 1/W depth: a small green quad slightly in front
+        // of a large tilted red quad spanning inv_w = 0.01..1.0 must win the depth test.
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_W_CTRL, 0x0000_0001);
+        regs.set(reg_offset::FB_W_LINESTRIDE, 16); // 64 px * 2B / 8
+        regs.set(reg_offset::FB_W_SOF1, 0x0000_0000);
+        regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&regs, &vram);
+        scene.background.present = true;
+        scene.background.depth = 0.0001;
+        scene.background.clear_color = [0.0, 0.0, 0.0, 1.0];
+
+        // Large tilted red quad from y=0 (inv_w=0.01) to y=64 (inv_w=1.0).
+        // True screen-linear inv_w at y=32 is 0.505.
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let v0 = scene.vertices.len() as u32;
+        scene.vertices.extend_from_slice(&[
+            SceneVertex { x: 0.0, y: 0.0, inv_w: 0.01, base_color: red, ..Default::default() },
+            SceneVertex { x: 64.0, y: 0.0, inv_w: 0.01, base_color: red, ..Default::default() },
+            SceneVertex { x: 64.0, y: 64.0, inv_w: 1.0, base_color: red, ..Default::default() },
+            SceneVertex { x: 0.0, y: 64.0, inv_w: 1.0, base_color: red, ..Default::default() },
+        ]);
+        scene.indices.extend_from_slice(&[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]);
+        let mut p_red = PolygonParams::default();
+        p_red.isp.depth_mode = DepthMode::GreaterOrEqual;
+        p_red.tsp.fog_mode = FogMode::Disabled;
+        scene.opaque.push(SceneDrawGroup { params: p_red, index_start: 0, index_count: 6 });
+
+        // Small blue quad at y=28..36 with inv_w=0.45 (BEHIND true road 0.505, so red MUST win!).
+        // Under old non-linear inv_w/(inv_w+1), road at y=32 got 0.255 while blue got 0.310 (wrong!).
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let v1 = scene.vertices.len() as u32;
+        scene.vertices.extend_from_slice(&[
+            SceneVertex { x: 24.0, y: 28.0, inv_w: 0.45, base_color: blue, ..Default::default() },
+            SceneVertex { x: 40.0, y: 28.0, inv_w: 0.45, base_color: blue, ..Default::default() },
+            SceneVertex { x: 40.0, y: 36.0, inv_w: 0.45, base_color: blue, ..Default::default() },
+            SceneVertex { x: 24.0, y: 36.0, inv_w: 0.45, base_color: blue, ..Default::default() },
+        ]);
+        scene.indices.extend_from_slice(&[v1, v1 + 1, v1 + 2, v1, v1 + 2, v1 + 3]);
+        scene.opaque.push(SceneDrawGroup { params: p_red, index_start: 6, index_count: 6 });
+
+        backend.sync_regs(&regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("render linear depth test");
+        let mut out = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut out);
+        let mid = (32 * 64 + 32) * 4;
+        assert!(
+            out.rgba[mid] > 230 && out.rgba[mid + 2] < 20,
+            "expected red front plane to beat blue behind plane at linear inv_w=0.505 > 0.45, got {:?}",
+            &out.rgba[mid..mid + 4]
+        );
     }
 }

@@ -485,6 +485,15 @@ impl PvrRegs {
         self.get(reg_offset::FB_W_SOF2) & 0x007F_FFFC
     }
 
+    /// Returns `true` when `FB_W_SOF1` bit 24 (`0x0100_0000`) is set, routing
+    /// `STARTRENDER` writeback through the 64-bit interleaved VRAM texture path
+    /// (used for Render-To-Texture passes such as Rez).
+    #[inline]
+    #[must_use]
+    pub fn fb_w_is_64bit(&self) -> bool {
+        (self.get(reg_offset::FB_W_SOF1) & 0x0100_0000) != 0
+    }
+
     /// Returns inclusive `(min_x, max_x)` from `FB_X_CLIP`.
     #[inline]
     #[must_use]

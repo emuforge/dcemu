@@ -83,6 +83,7 @@ struct RunOpts {
     taps: Vec<(u16, u64)>,
     trace_syscalls: bool,
     firmware_path: Option<PathBuf>,
+    load_state: Option<PathBuf>,
 }
 
 fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, String> {
@@ -105,6 +106,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         taps: Vec::new(),
         trace_syscalls: false,
         firmware_path: None,
+        load_state: None,
     };
     let mut i = 0;
     while i < rest.len() {
@@ -260,6 +262,11 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
                 opts.firmware_path = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--load-state" => {
+                let val = rest.get(i + 1).ok_or("--load-state requires a path")?;
+                opts.load_state = Some(PathBuf::from(val));
+                i += 2;
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
     }
@@ -357,6 +364,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let opts = parse_run_opts(&args[1..], 60)?;
     let mut machine = open_machine(path, &opts)?;
     machine.bios.record_boundary_events = opts.trace_syscalls;
+
+    if let Some(state_path) = opts.load_state.as_deref() {
+        let raw = std::fs::read(state_path)
+            .map_err(|e| format!("failed to read state {}: {e}", state_path.display()))?;
+        let slice = if raw.starts_with(b"DCEM") {
+            &raw[..]
+        } else if let Some(off) = raw.windows(4).position(|w| w == b"DCEM") {
+            &raw[off..]
+        } else {
+            return Err(format!("no DCEM state payload found in {}", state_path.display()));
+        };
+        machine.load_state(slice)?;
+    }
 
     if let Some(dir) = opts.screenshot_dir.as_ref() {
         std::fs::create_dir_all(dir)

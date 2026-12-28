@@ -533,16 +533,17 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // so commands passing `params_ptr = 0` or stack pointers near a page
             // boundary never cause spurious TLB faults.
             let param_count: usize = match cmd {
+                gdc_cmd::REQSTAT => 4,
                 gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ | gdc_cmd::GETSCD => 3,
                 gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
                 | gdc_cmd::GETTOC
                 | gdc_cmd::GETTOC2
                 | gdc_cmd::GETSES => 2,
-                gdc_cmd::SEEK | gdc_cmd::GET_VERS | gdc_cmd::REQSTAT => 1,
+                gdc_cmd::SEEK | gdc_cmd::GET_VERS => 1,
                 _ => 0,
             };
-            let mut params = [0u32; 3];
+            let mut params = [0u32; 4];
             if param_count > 0 && p_ptr != 0 {
                 for (i, slot) in params.iter_mut().take(param_count).enumerate() {
                     let Ok(opt) = ctx.read_guest_u32(p_ptr.wrapping_add((i as u32) * 4)) else {
@@ -551,7 +552,15 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     *slot = opt.unwrap_or(0);
                 }
             }
-            let [p0, p1, p2] = params;
+            let [p0, p1, p2, p3] = params;
+
+            // On real Dreamcast BIOS, the GDC command server executes one
+            // command at a time and returns 0 (busy / queue full) if a caller
+            // attempts to enqueue another command while a prior command handle
+            // has not yet been retired via GET_CMD_STAT or READ_ABORT.
+            if bios.gdc.last_cmd_id != 0 && bios.gdc.last_cmd_status != 0 {
+                return 0;
+            }
 
             let cmd_id = bios.gdc.next_cmd_id;
             bios.gdc.next_cmd_id = bios.gdc.next_cmd_id.wrapping_add(1).max(1);
@@ -710,23 +719,35 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::REQSTAT => {
-                    // Output 4 u32 words to p0: [drive_state, disc_type, fad, track/flags]
-                    if p0 != 0 {
-                        let disc_type = match ctx.disc.as_deref().map(|d| d.kind()) {
-                            Some(DiscKind::GdRom) => 0x80u32,
-                            Some(DiscKind::CdRom) => 0x10u32,
-                            _ => 0x00u32,
-                        };
-                        let mut buf = [0u8; 16];
-                        buf[0..4].copy_from_slice(&bios.gdc.drive_state.to_le_bytes());
-                        buf[4..8].copy_from_slice(&disc_type.to_le_bytes());
-                        buf[8..12].copy_from_slice(&bios.gdc.current_fad.to_le_bytes());
-                        match ctx.write_guest_bytes(p0, &buf) {
-                            Ok(true) => bios.gdc.last_bytes_transferred = 16,
-                            Ok(false) => {}
-                            Err(()) => return 0,
+                    // `REQ_STAT` (`cmd = 36`) writes 4 individual `u32` status words
+                    // to the 4 output pointers `params[0..4]`:
+                    //   *p0 = drive_state (0=Busy, 1=Pause, 2=Standby, 3=Play, 6=Open, 7=NoDisc)
+                    //   *p1 = (disc_format_nibble << 4) | repeat_count (e.g. 0x80 for GD-ROM)
+                    //   *p2 = (ctrl << 28) | (adr << 24) | (fad & 0x00FF_FFFF)
+                    //   *p3 = (track << 8) | index (or 0)
+                    let disc_type = match ctx.disc.as_deref().map(|d| d.kind()) {
+                        Some(DiscKind::GdRom) => 0x80u32,
+                        Some(DiscKind::CdRom) => 0x10u32,
+                        _ => 0x00u32,
+                    };
+                    let words = [
+                        bios.gdc.drive_state,
+                        disc_type,
+                        (0x41u32 << 24) | (bios.gdc.current_fad & 0x00FF_FFFF),
+                        0x0000_0301u32,
+                    ];
+                    let ptrs = [p0, p1, p2, p3];
+                    let mut written = 0u32;
+                    for (ptr, word) in ptrs.into_iter().zip(words) {
+                        if ptr != 0 {
+                            match ctx.write_guest_bytes(ptr, &word.to_le_bytes()) {
+                                Ok(true) => written += 4,
+                                Ok(false) => {}
+                                Err(()) => return 0,
+                            }
                         }
                     }
+                    bios.gdc.last_bytes_transferred = written;
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::GETSES => {

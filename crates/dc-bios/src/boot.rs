@@ -28,8 +28,13 @@ pub const BOOT_INITIAL_VBR: u32 = 0x8C00_F400;
 /// `IP.BIN` Bootstrap 1 entry point (`0x8C00_B800`, used to boot Windows CE
 /// `0WINCEOS.BIN` images cleanly).
 pub const IP_BIN_BOOTSTRAP1_PC: u32 = 0x8C00_B800;
-/// Default initial SH-4 status register (`MD=1, IMASK=15, BL=0, RB=0`).
-pub const BOOT_INITIAL_SR: u32 = 0x4000_00F0;
+/// Default initial SH-4 status register (`MD=1, RB=1, BL=0, IMASK=15`),
+/// matching the Dreamcast BIOS / `IP.BIN` handoff state (SH-4 hardware reset
+/// `0x7000_00F0` with `BL` cleared). Katana/Shinobi startup only clears
+/// `IMASK` and its IRQ handler and Ninja Z-clipper assume normal execution
+/// runs in register bank 1 (`SR.RB = 1`, borrowing bank 0 as temporary
+/// scratch and setting `SR.RB = 1` on return).
+pub const BOOT_INITIAL_SR: u32 = 0x6000_00F0;
 /// Default initial SH-4 `FPSCR` (`DN=1, RM=01`).
 pub const BOOT_INITIAL_FPSCR: u32 = 0x0004_0001;
 

@@ -1071,4 +1071,196 @@ mod tests {
         let icon0 = BIOS_FONT_ROM_OFFSET + ROMFONT_ICONS_OFFSET;
         assert!(rom[icon0..icon0 + FULL_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
     }
+
+    #[test]
+    fn boot_initial_sr_selects_register_bank_1() {
+        // Dreamcast BIOS / IP.BIN hands off with MD=1, RB=1, BL=0, IMASK=15
+        // (0x6000_00F0). Katana/Shinobi games such as Sonic Adventure keep
+        // SR.RB=1 during normal execution and temporarily clear SR.RB=0 to
+        // borrow bank 0 as scratch in Ninja Z-clipping routines before
+        // unconditionally restoring SR.RB=1 on return.
+        assert_eq!(BOOT_INITIAL_SR, 0x6000_00F0);
+        assert_ne!(BOOT_INITIAL_SR & (1 << 30), 0, "MD must be set");
+        assert_ne!(BOOT_INITIAL_SR & (1 << 29), 0, "RB must be set (bank 1)");
+        assert_eq!(BOOT_INITIAL_SR & (1 << 28), 0, "BL must be clear");
+        assert_eq!(BOOT_INITIAL_SR & 0xF0, 0xF0, "IMASK must be 15");
+
+        let payload = [0x09u8, 0x00, 0x0B, 0x00];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &payload);
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let booted = boot_disc(&mut disc, &mut ram).expect("boot 1ST_READ.BIN");
+        assert_eq!(booted.sr, 0x6000_00F0);
+    }
+
+    #[test]
+    fn gdc_reqstat_writes_four_individual_u32_outputs_without_clobbering_adjacent_globals() {
+        // WinCE gdrom.dll (e.g. Resident Evil 2) passes four separate u32 output
+        // pointers in descending order [0x8C02_6140, 0x8C02_613C, 0x8C02_6138, 0x8C02_6134]
+        // to GDCCMD_REQ_STAT (cmd = 36). Writing a contiguous 16-byte struct to
+        // params[0] would both leave params[1..4] unwritten and clobber adjacent
+        // driver globals at 0x8C02_6144..0x8C02_614F.
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &[0x09, 0x00, 0x0B, 0x00]);
+
+        let p0 = 0x8C02_6140u32;
+        let p1 = 0x8C02_613Cu32;
+        let p2 = 0x8C02_6138u32;
+        let p3 = 0x8C02_6134u32;
+        let sentinel0 = 0x0003_0124u32;
+        let sentinel1 = 0x0CFC_ACE6u32;
+        let sentinel2 = 0x0CFC_AD1Eu32;
+        ram[0x02_6144..0x02_6148].copy_from_slice(&sentinel0.to_le_bytes());
+        ram[0x02_6148..0x02_614C].copy_from_slice(&sentinel1.to_le_bytes());
+        ram[0x02_614C..0x02_6150].copy_from_slice(&sentinel2.to_le_bytes());
+
+        let params_va = 0x8C02_6000u32;
+        for (i, ptr) in [p0, p1, p2, p3].into_iter().enumerate() {
+            let off = 0x02_6000 + i * 4;
+            ram[off..off + 4].copy_from_slice(&ptr.to_le_bytes());
+        }
+
+        let mut regs = [0u32; 16];
+        regs[4] = gdc_cmd::REQSTAT;
+        regs[5] = params_va;
+        regs[6] = 0;
+        regs[7] = 0; // REQ_CMD
+        let mut ctx = SyscallContext {
+            r: &mut regs,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0000,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
+            raise_gdrom_dma_irq: false,
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        let cmd_id = regs[0];
+        assert_ne!(cmd_id, 0);
+
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(read_u32(&ram, 0x02_6140), 2, "p0 must receive drive_state (Standby)");
+        assert_eq!(read_u32(&ram, 0x02_613C), 0x80, "p1 must receive GD-ROM disc format");
+        assert_eq!(read_u32(&ram, 0x02_6138) & 0x00FF_FFFF, 45_150, "p2 must receive current FAD");
+        assert_eq!(read_u32(&ram, 0x02_6134), 0x0301, "p3 must receive track/index");
+        assert_eq!(read_u32(&ram, 0x02_6144), sentinel0, "p0+4 must not be clobbered");
+        assert_eq!(read_u32(&ram, 0x02_6148), sentinel1, "p0+8 must not be clobbered");
+        assert_eq!(read_u32(&ram, 0x02_614C), sentinel2, "p0+12 must not be clobbered");
+    }
+
+    #[test]
+    fn gdc_req_cmd_returns_busy_zero_while_previous_command_unretired() {
+        // Shinobi gdFs (e.g. Jet Set Radio) relies on GDCCMD_REQ_CMD returning 0
+        // (busy / queue full) when an asynchronous DMAREAD handle has not yet been
+        // retired via GET_CMD_STAT, so periodic GETSCD polls do not displace the
+        // active DMAREAD handle before gdFsExecServer polls it.
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0x09, 0x00, 0x0B, 0x00]);
+
+        // Issue DMAREAD of 1 sector at GD_HD_START_FAD into 0x0C03_0000.
+        let dma_params = 0x8C02_0000u32;
+        ram[0x02_0000..0x02_0004].copy_from_slice(&GD_HD_START_FAD.to_le_bytes());
+        ram[0x02_0004..0x02_0008].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x02_0008..0x02_000C].copy_from_slice(&0x0C03_0000u32.to_le_bytes());
+
+        let mut regs = [0u32; 16];
+        regs[4] = gdc_cmd::DMAREAD;
+        regs[5] = dma_params;
+        regs[6] = 0;
+        regs[7] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        let dma_id = regs[0];
+        assert_ne!(dma_id, 0);
+
+        // Interleaved GETSCD while DMAREAD is unretired must return 0 (busy)
+        // and leave `dma_id` intact.
+        let scd_params = 0x8C02_0040u32;
+        ram[0x02_0040..0x02_0044].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x02_0044..0x02_0048].copy_from_slice(&14u32.to_le_bytes());
+        ram[0x02_0048..0x02_004C].copy_from_slice(&0x8C02_0100u32.to_le_bytes());
+        regs = [0u32; 16];
+        regs[4] = gdc_cmd::GETSCD;
+        regs[5] = scd_params;
+        regs[6] = 0;
+        regs[7] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert_eq!(regs[0], 0, "interleaved REQ_CMD must return 0 while prior handle is unretired");
+
+        // Polling GET_CMD_STAT(dma_id) must report COMPLETED (2) and retire it.
+        regs = [0u32; 16];
+        regs[4] = dma_id;
+        regs[5] = 0x8C02_0200;
+        regs[6] = 0;
+        regs[7] = 1; // GET_CMD_STAT
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert_eq!(regs[0], 2, "DMAREAD handle must complete with status 2");
+
+        // Now that DMAREAD is retired, GETSCD must succeed with a new handle.
+        regs = [0u32; 16];
+        regs[4] = gdc_cmd::GETSCD;
+        regs[5] = scd_params;
+        regs[6] = 0;
+        regs[7] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert_ne!(regs[0], 0, "GETSCD must succeed once prior handle is retired");
+    }
 }

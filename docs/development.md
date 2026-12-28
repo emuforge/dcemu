@@ -79,7 +79,41 @@ Supported `dcemu-dev run` flags:
 - `--dump-wav PATH`
 - `--trace-audio`
 - `--trace-syscalls`
+- `--load-state PATH` (loads an `EMUFORG` `.state` file or raw `DCEM` savestate before stepping)
+- `--save-state PATH` (writes a raw `DCEM` savestate after running `--frames N`)
 - `--firmware PATH` (loads an owner's local 2 MiB Boot ROM dump for local comparison only)
+
+## Troubleshooting tools (`tools/`)
+
+Three zero-dependency Python 3 utilities live in `tools/` for offline triage and regression checks:
+
+- `tools/inspect_state.py`: inspect an `EMUFORG` `.state` file or raw `DCEM` savestate without
+  needing a disc image. Verifies the FNV-1a checksum, lists every `forge-state` section, decodes
+  SH-4 CPU/MMU state, PVR2 registers, AICA active channels and ARM7 state, GD-ROM status, and HLE
+  BIOS/GDC fields, and can extract RAM/VRAM/Wave RAM blobs (`--dump-ram`, `--dump-vram`,
+  `--dump-wave-ram`, `--json`):
+
+  ```
+  python3 tools/inspect_state.py path/to/slot0.state --regs
+  ```
+
+- `tools/compare_backends.py`: run `dcemu-dev` across `--gpu sw` vs `--gpu vk` (`--mode gpu`),
+  `--cpu interp` vs `--cpu jit` (`--mode cpu`), or custom flags (`--mode custom`), comparing
+  telemetry and captured PNG screenshots (SHA-256, non-black %, changed pixel %, max/mean RGB
+  diff, PSNR, and optional `--diff-dir` heatmaps):
+
+  ```
+  python3 tools/compare_backends.py path/to/game.cue \
+    --mode gpu --frames 180 --screenshot-at 60,120,180 --diff-dir /tmp/dcemu-diff
+  ```
+
+- `tools/diff_audio.py`: inspect a single 16-bit PCM WAV dump from `dcemu-dev --dump-wav` (RMS
+  dBFS, peak, clipping, DC offset, max sample jump, silence gaps) or compare two WAV dumps
+  sample-by-sample with windowed RMS deltas:
+
+  ```
+  python3 tools/diff_audio.py /tmp/a.wav /tmp/b.wav --window-ms 500
+  ```
 
 ### Opt-in `firmware` feature (developer-only)
 

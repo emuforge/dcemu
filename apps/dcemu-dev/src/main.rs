@@ -35,9 +35,11 @@ usage:
                      [--vmu-overlay off|top-right|bottom-right|top-left|bottom-left]
                      [--texupscale off|2x|4x]
                      [--hdpacks DIR] [--dump-textures DIR]
-                     [--screenshot-at F] [--screenshot-dir DIR]
+                     [--tap BTN:FRAME[,BTN:FRAME...]]
+                     [--screenshot-at F[,F...]] [--screenshot-dir DIR]
                      [--dump-wav PATH] [--trace-audio]
                      [--trace-syscalls] [--firmware PATH]
+                     [--load-state PATH] [--save-state PATH]
   dcemu-dev reload GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
 ";
 
@@ -84,6 +86,7 @@ struct RunOpts {
     trace_syscalls: bool,
     firmware_path: Option<PathBuf>,
     load_state: Option<PathBuf>,
+    save_state: Option<PathBuf>,
 }
 
 fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, String> {
@@ -107,6 +110,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         trace_syscalls: false,
         firmware_path: None,
         load_state: None,
+        save_state: None,
     };
     let mut i = 0;
     while i < rest.len() {
@@ -265,6 +269,11 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
             "--load-state" => {
                 let val = rest.get(i + 1).ok_or("--load-state requires a path")?;
                 opts.load_state = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--save-state" => {
+                let val = rest.get(i + 1).ok_or("--save-state requires a path")?;
+                opts.save_state = Some(PathBuf::from(val));
                 i += 2;
             }
             other => return Err(format!("unknown option '{other}'")),
@@ -466,6 +475,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     if let Some(wav_path) = opts.dump_wav.as_deref() {
         write_wav_stereo_i16(wav_path, 44_100, &wav_pcm)?;
+    }
+    if let Some(save_path) = opts.save_state.as_deref() {
+        let bytes = machine.save_state();
+        std::fs::write(save_path, bytes)
+            .map_err(|e| format!("failed to write state {}: {e}", save_path.display()))?;
     }
 
     machine.capture_frame(&mut frame);

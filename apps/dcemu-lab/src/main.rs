@@ -19,20 +19,32 @@ const USAGE: &str = "\
 usage:
   dcemu-lab identify GAME...
   dcemu-lab sweep GAME... [--frames N]
+  dcemu-lab help
 ";
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Some((command, rest)) = args.split_first() else {
+        print!("{USAGE}");
+        return Ok(());
+    };
+    match command.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("dcemu-lab {} ({LAB_COMMIT})", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "identify" => cmd_identify(rest),
+        "sweep" => cmd_sweep(rest),
+        other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    let result = match args[0].as_str() {
-        "identify" => cmd_identify(&args[1..]),
-        "sweep" => cmd_sweep(&args[1..]),
-        other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
-    };
-    match result {
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("dcemu-lab: {msg}");
@@ -93,4 +105,22 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    #[test]
+    fn help_and_version_commands_succeed() {
+        for flag in ["help", "--help", "-h", "--version", "-V"] {
+            assert!(run(&[flag.to_owned()]).is_ok(), "flag '{flag}' should succeed");
+        }
+        assert!(run(&[]).is_ok());
+    }
+
+    #[test]
+    fn unknown_subcommand_returns_error() {
+        assert!(run(&["bogus".to_owned()]).is_err());
+    }
 }

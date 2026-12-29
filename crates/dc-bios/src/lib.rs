@@ -1689,6 +1689,27 @@ mod tests {
         let ses2_fad = u32::from_le_bytes(ram[0x2_0220..0x2_0224].try_into().unwrap());
         assert_eq!(tr, 2);
         assert_eq!(ses2_fad, 13_986);
+
+        // GET_DRV_STAT (r7=4) reports CD-ROM XA / MIL-CD disc type 0x20 (matching retail BIOS).
+        let mut r_stat = [0u32; 16];
+        r_stat[4] = 0x8C02_0240;
+        r_stat[6] = 0;
+        r_stat[7] = 4;
+        let mut ctx_stat = SyscallContext {
+            r: &mut r_stat,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0000,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
+            raise_gdrom_dma_irq: false,
+            write_phys: None,
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx_stat);
+        assert_eq!(u32::from_le_bytes(ram[0x2_0240..0x2_0244].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(ram[0x2_0244..0x2_0248].try_into().unwrap()), 0x20);
     }
 
     #[test]

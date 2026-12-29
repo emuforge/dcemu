@@ -863,7 +863,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     //   *p3 = (track << 8) | index (or 0)
                     let disc_type = match ctx.disc.as_deref().map(|d| d.kind()) {
                         Some(DiscKind::GdRom) => 0x80u32,
-                        Some(DiscKind::CdRom) => 0x10u32,
+                        Some(DiscKind::CdRom) => 0x20u32,
                         _ => 0x00u32,
                     };
                     let words = [
@@ -1032,9 +1032,11 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         }
         4 => {
             // GDCCMD_GET_DRV_STAT(out_buf=r4 -> [drive_state, disc_type])
+            // Verified via forge-firmware against Dreamcast BIOS v1.01d:
+            // GD-ROM = 0x80, CD-ROM XA / MIL-CD = 0x20, CD-DA = 0x00.
             let disc_type = match ctx.disc.as_deref().map(|d| d.kind()) {
                 Some(DiscKind::GdRom) => 0x80u32,
-                Some(DiscKind::CdRom) => 0x10u32,
+                Some(DiscKind::CdRom) => 0x20u32,
                 Some(DiscKind::CdDa) => 0x00u32,
                 Some(DiscKind::None) | None => 0x00u32,
             };

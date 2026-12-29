@@ -624,8 +624,11 @@ version = "0.1.0"
 dependencies = [
  "dc-bus",
  "dc-core",
+ "dc-pvr",
+ "dc-pvr-vk",
  "forge-lab",
- "forge-sweep",
+ "jpeg-encoder",
+ "serde",
  "serde_json",
 ]
 
@@ -948,17 +951,6 @@ dependencies = [
 name = "forge-state"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=b70174f32f262a86980924cce6dbfa5cb117ac57#b70174f32f262a86980924cce6dbfa5cb117ac57"
-
-[[package]]
-name = "forge-sweep"
-version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=b70174f32f262a86980924cce6dbfa5cb117ac57#b70174f32f262a86980924cce6dbfa5cb117ac57"
-dependencies = [
- "forge-lab",
- "jpeg-encoder",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "forge-zip"

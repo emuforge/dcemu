@@ -25,7 +25,6 @@ forge-libretro = { git = "https://github.com/emuforge/forge", rev = "b70174f32f2
 forge-sh4 = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 forge-sh4-jit = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-sweep = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 
 ash = "0.38.0"
 log = "0.4.29"

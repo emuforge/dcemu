@@ -127,12 +127,16 @@ cargo run -p dcemu-dev --features firmware -- firmware /path/to/local/dump.bin
 
 ## Unattended compatibility lab (`dcemu-lab`)
 
-`dcemu-lab` always runs the pure software core with zero optional extras enabled (Commandment 8)
-and opens game files strictly read-only:
+`dcemu-lab` runs base hardware settings with zero optional extras enabled (Commandment 8),
+defaults to `--cpu auto --gpu software` for portable CI safety, supports `--gpu vulkan` for
+hardware-accelerated local sweeps, and opens all game files strictly read-only:
 
 ```
-cargo run --release -p dcemu-lab -- identify path/to/game.cue
-cargo run --release -p dcemu-lab -- sweep path/to/game.cue --frames 60
+cargo run --release -p dcemu-lab -- identify path/to/games/ [--count 40]
+cargo run --release -p dcemu-lab -- sweep path/to/games/ --jobs 6 --seconds 30 --gpu vulkan --out /tmp/dcemu-sweep
+cargo run --release -p dcemu-lab -- summary --out /tmp/dcemu-sweep
+cargo run --release -p dcemu-lab -- reload path/to/game.chd --frames 60
+cargo run --release -p dcemu-lab -- pack /tmp/dcemu-pack --database ../dcemu-compatibility --out /tmp/dcemu-sweep
 ```
 
 ## Verifying `dcemu-libretro` with `forge-libretro-check`

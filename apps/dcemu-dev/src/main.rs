@@ -644,13 +644,31 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("scif: {}", machine.telemetry.scif_output.trim());
     }
     if opts.trace_syscalls && !machine.bios.boundary_events.is_empty() {
-        let n = machine.bios.boundary_events.len();
-        println!("syscalls logged ({n}, showing first 20):");
-        for ev in machine.bios.boundary_events.iter().take(20) {
-            println!(
-                "  {:?} pc=0x{:08X} pr=0x{:08X} args=[0x{:X},0x{:X},0x{:X},0x{:X}] -> r0=0x{:X}",
-                ev.syscall, ev.pc, ev.pr, ev.args[0], ev.args[1], ev.args[2], ev.args[3], ev.result
-            );
+        let evs = &machine.bios.boundary_events;
+        let n = evs.len();
+        let ranges = if n <= 40 { [0..n, 0..0] } else { [0..15, (n - 25)..n] };
+        println!("syscalls logged ({n}):");
+        for (ri, range) in ranges.into_iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            if ri > 0 {
+                println!("  ... ({} omitted) ...", n - 40);
+            }
+            for i in range {
+                let ev = &evs[i];
+                println!(
+                    "  [{i:4}] {:?} pc=0x{:08X} pr=0x{:08X} args=[0x{:X},0x{:X},0x{:X},0x{:X}] -> r0=0x{:X}",
+                    ev.syscall,
+                    ev.pc,
+                    ev.pr,
+                    ev.args[0],
+                    ev.args[1],
+                    ev.args[2],
+                    ev.args[3],
+                    ev.result
+                );
+            }
         }
     }
     Ok(())

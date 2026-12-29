@@ -1334,7 +1334,8 @@ impl forge_sh4::Bus for SystemBus<'_> {
             let r7 = regs[7];
             let mut mmu_fault = None;
 
-            let gdc_p_va = if syscall == BiosSyscall::GdromMisc && r7 == 0 {
+            let gdc_p_va = if syscall == BiosSyscall::GdromMisc && (r7 == 0 || r7 == 6 || r7 == 12)
+            {
                 let read_p = |cpu: &mut Sh4, delta: u32| -> Option<u32> {
                     let phys = cpu.translate_va(r5.wrapping_add(delta), false).ok()?;
                     let p = phys & PHYS_MASK;
@@ -1345,18 +1346,23 @@ impl forge_sh4::Bus for SystemBus<'_> {
                         None
                     }
                 };
-                match r4 {
-                    16 | 17 | 24 | 37 | 38 => read_p(cpu, 8), // PIOREAD/DMAREAD/READ dst = p2
-                    18 | 19 | 34 | 35 => read_p(cpu, 4),      // GETTOC/GETSCD/GETSES dst = p1
-                    36 | 40 => read_p(cpu, 0),                // REQSTAT/GET_VERS dst = p0
-                    _ => None,
+                if r7 == 6 || r7 == 12 {
+                    read_p(cpu, 0) // REQ_DMA_TRANS / REQ_PIO_TRANS dst = params[0]
+                } else {
+                    match r4 {
+                        16 | 17 | 28 => read_p(cpu, 8), // PIOREAD/DMAREAD/READ dst = p2
+                        18 | 19 | 35 => read_p(cpu, 4), // GETTOC/GETSES dst = p1
+                        34 => read_p(cpu, 8),           // GETSCD dst = p2
+                        36 | 40 => read_p(cpu, 0),      // REQSTAT/GET_VERS dst = p0
+                        _ => None,
+                    }
                 }
             } else {
                 None
             };
 
             let pr = cpu.pr;
-            let (tlb_fault, raise_gdrom_dma_irq, pending_cdda) = {
+            let (tlb_fault, raise_gdrom_dma_irq, pending_cdda, pending_pio_cb) = {
                 let mut translate = |va: u32, is_write: bool| -> Result<u32, ()> {
                     match cpu.translate_va(va, is_write) {
                         Ok(phys) => Ok(phys),
@@ -1385,7 +1391,12 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     raise_gdrom_dma_irq: false,
                 };
                 self.bios.handle_syscall(syscall, &mut ctx);
-                (ctx.tlb_fault, ctx.raise_gdrom_dma_irq, self.bios.gdc.pending_cdda.take())
+                (
+                    ctx.tlb_fault,
+                    ctx.raise_gdrom_dma_irq,
+                    self.bios.gdc.pending_cdda.take(),
+                    self.bios.gdc.pending_pio_callback.take(),
+                )
             };
 
             if tlb_fault {
@@ -1412,7 +1423,14 @@ impl forge_sh4::Bus for SystemBus<'_> {
             }
 
             cpu.r = regs;
-            cpu.pc = cpu.pr;
+            if let Some((cb_pc, cb_param)) = pending_pio_cb {
+                // Tail-call the registered PIO completion callback `cb(param)` so
+                // its `rts` returns directly to `EXEC_SERVER`'s caller (`cpu.pr`).
+                cpu.r[4] = cb_param;
+                cpu.pc = cb_pc;
+            } else {
+                cpu.pc = cpu.pr;
+            }
 
             // Record Main RAM destination written by the syscall for JIT SMC safety.
             let mut record_dirty = |va: u32, len: u32| {
@@ -1439,10 +1457,15 @@ impl forge_sh4::Bus for SystemBus<'_> {
             };
             match syscall {
                 BiosSyscall::GdromMisc => {
-                    if let Some(dst_va) = gdc_p_va
-                        && self.bios.gdc.last_bytes_transferred > 0
-                    {
-                        record_dirty(dst_va, self.bios.gdc.last_bytes_transferred);
+                    if let Some(dst_va) = gdc_p_va {
+                        let dirty_len = if r7 == 6 || r7 == 12 {
+                            self.bios.gdc.stream_last_chunk
+                        } else {
+                            self.bios.gdc.last_bytes_transferred
+                        };
+                        if dirty_len > 0 {
+                            record_dirty(dst_va, dirty_len);
+                        }
                     }
                 }
                 BiosSyscall::FlashRom => {

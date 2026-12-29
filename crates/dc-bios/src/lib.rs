@@ -1191,6 +1191,89 @@ mod tests {
     }
 
     #[test]
+    fn gdc_pioread_stream_ex_check_pio_trans_and_callback_dispatch() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &[0x09, 0x00, 0x0B, 0x00]);
+        let mut sec0 = [0u8; 2048];
+        let mut sec1 = [0u8; 2048];
+        sec0.fill(0xA5);
+        sec1.fill(0x5A);
+        disc.sectors.insert(45_200, sec0);
+        disc.sectors.insert(45_201, sec1);
+
+        let call = |bios: &mut Bios,
+                    ram: &mut [u8],
+                    flash: &mut [u8],
+                    disc: &mut SyntheticDisc,
+                    r4: u32,
+                    r5: u32,
+                    r7: u32|
+         -> u32 {
+            let mut r = [0u32; 16];
+            r[4] = r4;
+            r[5] = r5;
+            r[7] = r7;
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01DE_1000,
+                ram,
+                flash,
+                disc: Some(disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            r[0]
+        };
+
+        // REQ_CMD(PIOREAD_STREAM_EX = 0x27, [fad=45200, count=2]) -> cmd_id
+        ram[0x02_0000..0x02_0004].copy_from_slice(&45_200u32.to_le_bytes());
+        ram[0x02_0004..0x02_0008].copy_from_slice(&2u32.to_le_bytes());
+        let id = call(
+            &mut bios,
+            &mut ram,
+            &mut flash,
+            &mut disc,
+            gdc_cmd::PIOREAD_STREAM_EX,
+            0x8C02_0000,
+            0,
+        );
+        assert_ne!(id, 0);
+        assert_eq!(call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0020, 1), 3);
+
+        // Register PIO completion callback (r7 = 11).
+        call(&mut bios, &mut ram, &mut flash, &mut disc, 0x01DE_5724, 0x0003_0124, 11);
+
+        // CHECK_PIO_TRANS (r7 = 13) reports 4096 ready bytes.
+        call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0040, 13);
+        let ready = u32::from_le_bytes(ram[0x02_0040..0x02_0044].try_into().unwrap());
+        assert_eq!(ready, 4096);
+
+        // REQ_PIO_TRANS (r7 = 12) transfers first 2048 bytes to 0x8C03_0000.
+        ram[0x02_0050..0x02_0054].copy_from_slice(&0x8C03_0000u32.to_le_bytes());
+        ram[0x02_0054..0x02_0058].copy_from_slice(&2048u32.to_le_bytes());
+        assert_eq!(call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0050, 12), 0);
+        assert!(ram[0x03_0000..0x03_0800].iter().all(|&b| b == 0xA5));
+
+        // EXEC_SERVER (r7 = 2) emits the registered PIO callback tail-call.
+        call(&mut bios, &mut ram, &mut flash, &mut disc, 0, 0, 2);
+        assert_eq!(bios.gdc.pending_pio_callback.take(), Some((0x01DE_5724, 0x0003_0124)));
+
+        // Second CHECK_PIO_TRANS reports 2048 bytes remaining, REQ_PIO_TRANS completes stream.
+        call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0040, 13);
+        assert_eq!(u32::from_le_bytes(ram[0x02_0040..0x02_0044].try_into().unwrap()), 2048);
+        ram[0x02_0050..0x02_0054].copy_from_slice(&0x8C04_0000u32.to_le_bytes());
+        ram[0x02_0054..0x02_0058].copy_from_slice(&2048u32.to_le_bytes());
+        assert_eq!(call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0050, 12), 0);
+        assert!(ram[0x04_0000..0x04_0800].iter().all(|&b| b == 0x5A));
+        assert_eq!(call(&mut bios, &mut ram, &mut flash, &mut disc, id, 0x8C02_0020, 1), 2);
+    }
+
+    #[test]
     fn gdc_reqstat_writes_four_individual_u32_outputs_without_clobbering_adjacent_globals() {
         // WinCE gdrom.dll (e.g. Resident Evil 2) passes four separate u32 output
         // pointers in descending order [0x8C02_6140, 0x8C02_613C, 0x8C02_6138, 0x8C02_6134]

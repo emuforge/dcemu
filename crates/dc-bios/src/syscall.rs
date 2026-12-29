@@ -84,6 +84,8 @@ pub mod gdc_cmd {
     pub const PIOREAD_STREAM: u32 = 37;
     /// Streaming DMA read.
     pub const DMAREAD_STREAM: u32 = 38;
+    /// Extended streaming PIO read (`0x27`, used by WinCE `gdrom.dll` scatter-gather PIO).
+    pub const PIOREAD_STREAM_EX: u32 = 39;
     /// Query GD-ROM BIOS / GDC firmware version string (`0x28`).
     pub const GET_VERS: u32 = 40;
 }
@@ -131,6 +133,8 @@ pub struct GdcState {
     pub pio_callback: u32,
     /// Registered PIO callback user parameter.
     pub pio_callback_param: u32,
+    /// True when a `REQ_PIO_TRANS` chunk completed and `EXEC_SERVER` should invoke `pio_callback`.
+    pub pio_callback_pending: bool,
     /// Current playback/drive state (`2` = Standby, `3` = Play, `1` = Pause).
     pub drive_state: u32,
     /// Current FAD head position.
@@ -151,6 +155,8 @@ pub struct GdcState {
     pub stream_last_chunk: u32,
     /// Transient CD-DA action drained by `dc-core` right after syscall dispatch.
     pub pending_cdda: Option<CddaCommand>,
+    /// Transient `(callback_pc, param)` tail-call drained by `dc-core` on `EXEC_SERVER`.
+    pub pending_pio_callback: Option<(u32, u32)>,
 }
 
 impl Default for GdcState {
@@ -173,6 +179,7 @@ impl GdcState {
             dma_callback_param: 0,
             pio_callback: 0,
             pio_callback_param: 0,
+            pio_callback_pending: false,
             drive_state: 2, // Standby
             current_fad: 45_150,
             stream_active: false,
@@ -183,6 +190,7 @@ impl GdcState {
             stream_offset: 0,
             stream_last_chunk: 0,
             pending_cdda: None,
+            pending_pio_callback: None,
         }
     }
 }
@@ -198,6 +206,7 @@ impl Stateful for GdcState {
         self.dma_callback_param.state(io);
         self.pio_callback.state(io);
         self.pio_callback_param.state(io);
+        self.pio_callback_pending.state(io);
         self.drive_state.state(io);
         self.current_fad.state(io);
         self.stream_active.state(io);
@@ -567,6 +576,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 | gdc_cmd::GETSCD => 3,
                 gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
+                | gdc_cmd::PIOREAD_STREAM_EX
                 | gdc_cmd::GETTOC
                 | gdc_cmd::GETTOC2
                 | gdc_cmd::GETSES => 2,
@@ -681,7 +691,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
                 }
-                gdc_cmd::PIOREAD_STREAM | gdc_cmd::DMAREAD_STREAM => {
+                gdc_cmd::PIOREAD_STREAM | gdc_cmd::DMAREAD_STREAM | gdc_cmd::PIOREAD_STREAM_EX => {
                     // Streaming read (`params = [fad, count, 0]`): opens a cursor
                     // drained in chunks via `REQ_DMA_TRANS` (r7=6) / `REQ_PIO_TRANS` (r7=12).
                     let fad = p0;
@@ -935,7 +945,16 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 0
             }
         }
-        2 => 0, // GDCCMD_EXEC_SERVER (MAINLOOP)
+        2 => {
+            // GDCCMD_EXEC_SERVER (MAINLOOP): fire pending PIO completion callback
+            // registered via SET_PIO_CALLBACK (r7=11) after REQ_PIO_TRANS (r7=12).
+            if bios.gdc.pio_callback_pending && bios.gdc.pio_callback != 0 {
+                bios.gdc.pio_callback_pending = false;
+                bios.gdc.pending_pio_callback =
+                    Some((bios.gdc.pio_callback, bios.gdc.pio_callback_param));
+            }
+            0
+        }
         3 => {
             // GDCCMD_INIT_SYSTEM
             bios.gdc = GdcState::new();
@@ -967,10 +986,10 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             let is_dma = ctx.r[7] == 6;
             handle_stream_transfer(bios, ctx, is_dma)
         }
-        7 | 13 => {
-            // CHECK_DMA_TRANS (r7=7) / CHECK_PIO_TRANS (r7=13):
-            //   r4 = cmd_id, r5 = out_ptr (optional u32 remaining bytes for current chunk)
-            // Transfers complete synchronously inside REQ_*_TRANS, so remaining is 0.
+        7 => {
+            // CHECK_DMA_TRANS (r7=7):
+            //   r4 = cmd_id, r5 = out_ptr (optional u32 remaining bytes for current DMA chunk).
+            // DMA chunks complete synchronously inside REQ_DMA_TRANS, so remaining is 0.
             let out_ptr = ctx.r[5];
             if out_ptr != 0 {
                 let zero = 0u32.to_le_bytes();
@@ -980,9 +999,30 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             }
             0
         }
+        13 => {
+            // CHECK_PIO_TRANS (r7=13):
+            //   r4 = cmd_id, r5 = out_ptr (u32 bytes ready in the PIO stream buffer).
+            // WinCE gdrom.dll polls CHECK_PIO_TRANS before calling REQ_PIO_TRANS (r7=12)
+            // and transfers `min(sg_entry_len, *out_ptr)` bytes; returning 0 causes it to
+            // clear the PIO callback and stall forever.
+            let out_ptr = ctx.r[5];
+            let ready = if ctx.r[4] == bios.gdc.last_cmd_id
+                && bios.gdc.stream_active
+                && !bios.gdc.stream_is_dma
+            {
+                bios.gdc.stream_total_bytes.saturating_sub(bios.gdc.stream_offset)
+            } else {
+                0
+            };
+            if out_ptr != 0 && ctx.write_guest_bytes(out_ptr, &ready.to_le_bytes()).is_err() {
+                return 0;
+            }
+            0
+        }
         8 => {
             // READ_ABORT
             bios.gdc.stream_active = false;
+            bios.gdc.pio_callback_pending = false;
             bios.gdc.last_cmd_status = 0;
             0
         }
@@ -1026,6 +1066,9 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // SET_PIO_CALLBACK(callback=r4, param=r5)
             bios.gdc.pio_callback = ctx.r[4];
             bios.gdc.pio_callback_param = ctx.r[5];
+            if ctx.r[4] == 0 {
+                bios.gdc.pio_callback_pending = false;
+            }
             0
         }
         _ => 0,
@@ -1157,6 +1200,8 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
     }
     if is_dma {
         ctx.raise_gdrom_dma_irq = true;
+    } else if bios.gdc.pio_callback != 0 {
+        bios.gdc.pio_callback_pending = true;
     }
     0
 }

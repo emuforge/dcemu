@@ -830,7 +830,6 @@ impl Pvr {
             (vblank_raw & 0x3FF, (vblank_raw >> 16) & 0x3FF)
         };
         let hblank_raw = self.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
-        let hblank_configured = hblank_raw != 0;
         let hblank_comp = hblank_raw & 0x3FF;
         let hblank_mode = (hblank_raw >> 12) & 3;
         let interlace = (spg_ctrl & (1 << 4)) != 0;
@@ -856,15 +855,18 @@ impl Pvr {
                 irqs.raise_normal(istnrm::VBLANK_OUT);
             }
 
-            if hblank_configured {
-                let fire_hblank = match hblank_mode {
-                    0 => self.scanline == hblank_comp,
-                    1 => hblank_comp > 0 && self.scanline.is_multiple_of(hblank_comp),
-                    _ => true,
-                };
-                if fire_hblank {
-                    irqs.raise_normal(istnrm::HBLANK_IN);
-                }
+            // On PowerVR2 SPG hardware, `SPG_HBLANK_INT` has no enable bit:
+            // mode 0 with `line_comp_val == 0` (the reset value `0x0000_0000`)
+            // still raises `HBLANK_IN` on scanline 0 every frame. KallistiOS
+            // unmasks `IML2NRM[5]` (`HBLANK_IN`) with `SPG_HBLANK_INT == 0` to
+            // drive its Maple bus polling loop.
+            let fire_hblank = match hblank_mode {
+                0 => self.scanline == hblank_comp,
+                1 => hblank_comp > 0 && self.scanline.is_multiple_of(hblank_comp),
+                _ => true,
+            };
+            if fire_hblank {
+                irqs.raise_normal(istnrm::HBLANK_IN);
             }
         }
         vblank_crossed
@@ -2921,5 +2923,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spg_hblank_int_zero_fires_hblank_on_scanline_zero() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+        assert_eq!(pvr.read_reg(reg_offset::SPG_HBLANK_INT), 0);
+
+        // Advance one full NTSC frame (~3.33M SH-4 cycles) so scanline wraps to 0.
+        pvr.step_to(SH4_CYCLES_PER_NTSC_FRAME + 10_000, &mut irqs);
+        assert_ne!(
+            irqs.normal & istnrm::HBLANK_IN,
+            0,
+            "SPG_HBLANK_INT=0 (mode 0, line 0) must raise HBLANK_IN when scanline wraps to 0"
+        );
     }
 }

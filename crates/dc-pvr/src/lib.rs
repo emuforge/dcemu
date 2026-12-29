@@ -527,10 +527,9 @@ impl Pvr {
                 }
                 if (val & 2) != 0 {
                     // Bit 1: Core / ISP / TSP soft reset.
-                    self.scene.clear();
-                    self.stashed_scenes.clear();
-                    self.backend.invalidate_caches();
-                    self.backend.list_init();
+                    // Resets the rendering pipeline state only; VRAM and already-binned
+                    // TA scenes (in `self.scene` / `self.stashed_scenes`) remain intact.
+                    self.pending_render_done_at = None;
                 }
             }
             reg_offset::SPG_LOAD => {
@@ -2937,6 +2936,60 @@ mod tests {
             irqs.normal & istnrm::HBLANK_IN,
             0,
             "SPG_HBLANK_INT=0 (mode 0, line 0) must raise HBLANK_IN when scanline wraps to 0"
+        );
+    }
+
+    #[test]
+    fn softreset_core_bit1_preserves_stashed_ta_scene() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Configure 16x16 RGB565 render target at 0x200000.
+        pvr.write_reg(reg_offset::FB_W_CTRL, 1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 4, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_X_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, (1 << 2) | 1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (15 << 10) | 7, &mut irqs);
+
+        // Bin a blue quad into Bank 0 (TA_ISP_BASE = 0x000000).
+        pvr.write_reg(reg_offset::TA_ISP_BASE, 0x0000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        let isp = (DepthMode::Always as u32) << 29;
+        let tsp = (FogMode::Disabled as u32) << 22;
+        pvr.submit_ta_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut irqs);
+        let mut v = |x: f32, y: f32, eos: bool| {
+            let mut pkt = [0u8; 32];
+            write_u32_le(&mut pkt, 0, (7 << 29) | (u32::from(eos) << 28));
+            write_f32_le(&mut pkt, 4, x);
+            write_f32_le(&mut pkt, 8, y);
+            write_f32_le(&mut pkt, 12, 0.5f32);
+            write_u32_le(&mut pkt, 24, 0xFF00_00FF);
+            pvr.submit_ta_packet(&pkt, &mut irqs);
+        };
+        v(0.0, 0.0, false);
+        v(16.0, 0.0, false);
+        v(0.0, 16.0, false);
+        v(16.0, 16.0, true);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        // Double-buffer switch to Bank 1 + Core soft reset (SOFTRESET bit 1) before STARTRENDER(Bank 0).
+        pvr.write_reg(reg_offset::TA_ISP_BASE, 0x0040_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::SOFTRESET, 2, &mut irqs);
+        pvr.write_reg(reg_offset::SOFTRESET, 0, &mut irqs);
+        pvr.write_reg(reg_offset::PARAM_BASE, 0x0000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        let o = (8 * 16 + 8) * 4;
+        assert!(
+            frame.rgba[o + 2] > 230,
+            "SOFTRESET bit 1 must not wipe stashed VRAM TA scenes, got {:?}",
+            &frame.rgba[o..o + 4]
         );
     }
 }

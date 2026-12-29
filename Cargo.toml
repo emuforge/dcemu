@@ -62,3 +62,17 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+# Local path patches for unpushed forge changes (replace with pinned rev once forge is pushed).
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../forge/crates/forge-app" }
+forge-arm7tdmi = { path = "../forge/crates/forge-arm7tdmi" }
+forge-c = { path = "../forge/crates/forge-c" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-firmware = { path = "../forge/crates/forge-firmware" }
+forge-gpu-picture = { path = "../forge/crates/forge-gpu-picture" }
+forge-lab = { path = "../forge" }
+forge-libretro = { path = "../forge/crates/forge-libretro" }
+forge-sh4 = { path = "../forge/crates/forge-sh4" }
+forge-sh4-jit = { path = "../forge/crates/forge-sh4-jit" }
+forge-state = { path = "../forge/crates/forge-state" }

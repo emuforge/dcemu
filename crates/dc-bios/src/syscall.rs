@@ -676,12 +676,12 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 gdc_cmd::REQSTAT => 4,
                 gdc_cmd::PIOREAD
                 | gdc_cmd::DMAREAD
-                | gdc_cmd::READ
                 | gdc_cmd::PLAY
                 | gdc_cmd::PLAY2
                 | gdc_cmd::GETSCD
                 | gdc_cmd::GETSES => 3,
-                gdc_cmd::PIOREAD_STREAM
+                gdc_cmd::READ
+                | gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
                 | gdc_cmd::PIOREAD_STREAM_EX
                 | gdc_cmd::GETTOC
@@ -717,7 +717,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             bios.gdc.stream_chunk_progress = 0;
 
             match cmd {
-                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ => {
+                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD => {
                     let fad = p0;
                     let count = p1;
                     let dst_va = p2;
@@ -872,6 +872,18 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 gdc_cmd::SEEK => {
                     bios.gdc.current_fad = p0;
                     bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::READ => {
+                    // `GDCCMD_READ` (cmd 28 / 0x1C) pre-reads `[fad, count]` sectors into
+                    // the GD-ROM drive's internal buffer without transferring to SH-4 RAM.
+                    // Never treat `params[2]` as a guest destination pointer (MMU games
+                    // such as Majo no Ochakai pass `params[2] = 0` while VA 0 is mapped).
+                    if ctx.disc.is_some() {
+                        bios.gdc.current_fad = p0.wrapping_add(p1);
+                        bios.gdc.last_cmd_status = 2;
+                    } else {
+                        bios.gdc.last_cmd_status = -1;
+                    }
                 }
                 gdc_cmd::GET_VERS => {
                     const GDC_VER: &[u8] = b"GDC Version 1.10 1999-03-31\0\0\0\0\0";

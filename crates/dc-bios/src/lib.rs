@@ -1833,4 +1833,52 @@ mod tests {
         assert_eq!(&ram[0x8125..0x812E], b"GD-ROM1/2");
         assert_eq!(&ram[0x8140..0x814A], b"T17704N   ");
     }
+
+    #[test]
+    fn gdc_cmd_read_prereads_without_writing_guest_ram() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0xAAu8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0x09, 0x00, 0x0B, 0x00]);
+
+        // Params at 0x8C02_0000: [fad = 45150, count = 1, p2 = 0x0000_0000]
+        ram[0x02_0000..0x02_0004].copy_from_slice(&45_150u32.to_le_bytes());
+        ram[0x02_0004..0x02_0008].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x02_0008..0x02_000C].copy_from_slice(&0u32.to_le_bytes());
+
+        // Map VA 0 -> physical 0x0C01_1000 (simulating an MMU game with VA 0 mapped).
+        let mut translate = |va: u32, _is_write: bool| -> Result<u32, ()> {
+            if va < 0x1000 {
+                Ok(0x0C01_1000 + va)
+            } else {
+                Ok(va & 0x1FFF_FFFF)
+            }
+        };
+
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::READ;
+        r[5] = 0x8C02_0000;
+        r[6] = 0;
+        r[7] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C02_0FC6,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: Some(&mut translate),
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert_ne!(r[0], 0);
+        assert_eq!(bios.gdc.current_fad, 45_151);
+        assert_eq!(bios.gdc.last_cmd_status, 2);
+        // Guest RAM at 0x0C01_1000 (mapped from VA 0) must remain completely untouched.
+        assert!(ram[0x01_1000..0x01_1800].iter().all(|&b| b == 0xAA));
+    }
 }

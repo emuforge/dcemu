@@ -1428,7 +1428,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     read_p(cpu, 0) // REQ_DMA_TRANS / REQ_PIO_TRANS dst = params[0]
                 } else {
                     match r4 {
-                        16 | 17 | 28 => read_p(cpu, 8), // PIOREAD/DMAREAD/READ dst = p2
+                        16 | 17 => read_p(cpu, 8),      // PIOREAD/DMAREAD dst = p2
                         18 | 19 | 35 => read_p(cpu, 4), // GETTOC/GETSES dst = p1
                         34 => read_p(cpu, 8),           // GETSCD dst = p2
                         36 | 40 => read_p(cpu, 0),      // REQSTAT/GET_VERS dst = p0

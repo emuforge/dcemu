@@ -281,6 +281,10 @@ fn copy_sysinfo_to_ram(ram: &mut [u8], flash: &[u8]) {
     }
 }
 
+/// Physical-memory write callback `(phys_addr, bytes) -> bool` for non-RAM
+/// G1 GD-DMA / PIO targets such as 64-bit/32-bit VRAM and AICA Wave RAM.
+pub type PhysWriteHook<'a> = &'a mut dyn FnMut(u32, &[u8]) -> bool;
+
 /// Mutable view of machine state passed into [`dispatch_syscall`] by `dc-core`.
 pub struct SyscallContext<'a> {
     /// SH-4 general-purpose registers `R0..R15` (read args `R1`, `R4..R7`; writes `R0`).
@@ -308,6 +312,10 @@ pub struct SyscallContext<'a> {
     /// Synchronous `DMAREAD` (`cmd = 17`) does not raise the IRQ because Katana
     /// games poll `GET_CMD_STAT` rather than clearing `ISTNRM[14]` themselves.
     pub raise_gdrom_dma_irq: bool,
+    /// Optional physical-memory write hook `(phys_addr, bytes) -> bool` for
+    /// non-RAM G1 GD-DMA / PIO targets such as 64-bit VRAM (`0x0400_0000`),
+    /// 32-bit VRAM (`0x0500_0000`), and AICA Wave RAM (`0x0080_0000`).
+    pub write_phys: Option<PhysWriteHook<'a>>,
 }
 
 #[inline]
@@ -316,20 +324,70 @@ fn phys_to_ram_off(phys: u32) -> Option<usize> {
     if (0x0C00_0000..0x0D00_0000).contains(&p) { Some((p - 0x0C00_0000) as usize) } else { None }
 }
 
+/// Returns `true` for physical G1 GD-DMA target ranges (Main RAM, 64-bit VRAM,
+/// 32-bit VRAM, and AICA Wave RAM) that bypass SH-4 MMU translation when passed
+/// directly to `DMAREAD` / `REQ_DMA_TRANS`.
+#[inline]
+fn is_non_ram_dma_phys(phys: u32) -> bool {
+    let p = phys & 0x1FFF_FFFF;
+    (0x0400_0000..0x0480_0000).contains(&p)
+        || (0x0500_0000..0x0580_0000).contains(&p)
+        || (0x0080_0000..0x00A0_0000).contains(&p)
+}
+
+#[inline]
+fn direct_dma_phys_addr(is_dma: bool, dst_va: u32) -> Option<u32> {
+    if !is_dma {
+        return None;
+    }
+    let is_direct = dst_va >= 0x8000_0000
+        || (0x0C00_0000..0x0D00_0000).contains(&dst_va)
+        || (0x0400_0000..0x0480_0000).contains(&dst_va)
+        || (0x0500_0000..0x0580_0000).contains(&dst_va)
+        || (0x0080_0000..0x00A0_0000).contains(&dst_va);
+    if is_direct {
+        let p = dst_va & 0x1FFF_FFFF;
+        if phys_to_ram_off(p).is_some() || is_non_ram_dma_phys(p) { Some(p) } else { None }
+    } else {
+        None
+    }
+}
+
 impl SyscallContext<'_> {
-    fn translate_ram_off(&mut self, va: u32, is_write: bool) -> Result<Option<usize>, ()> {
-        let phys = if let Some(ref mut tr) = self.translate_va {
+    fn translate_phys(&mut self, va: u32, is_write: bool) -> Result<u32, ()> {
+        if let Some(ref mut tr) = self.translate_va {
             match tr(va, is_write) {
-                Ok(p) => p,
+                Ok(p) => Ok(p & 0x1FFF_FFFF),
                 Err(()) => {
                     self.tlb_fault = true;
-                    return Err(());
+                    Err(())
                 }
             }
         } else {
-            va & 0x1FFF_FFFF
-        };
-        Ok(phys_to_ram_off(phys))
+            Ok(va & 0x1FFF_FFFF)
+        }
+    }
+
+    fn translate_ram_off(&mut self, va: u32, is_write: bool) -> Result<Option<usize>, ()> {
+        Ok(phys_to_ram_off(self.translate_phys(va, is_write)?))
+    }
+
+    /// Writes `data` directly to a physical address (Main RAM or non-RAM target
+    /// such as 64-bit/32-bit VRAM or AICA Wave RAM via `write_phys`).
+    fn write_phys_bytes(&mut self, phys: u32, data: &[u8]) -> bool {
+        if let Some(off) = phys_to_ram_off(phys) {
+            if off.saturating_add(data.len()) > self.ram.len() {
+                return false;
+            }
+            self.ram[off..off + data.len()].copy_from_slice(data);
+            return true;
+        }
+        if is_non_ram_dma_phys(phys)
+            && let Some(ref mut hook) = self.write_phys
+        {
+            return hook(phys & 0x1FFF_FFFF, data);
+        }
+        false
     }
 
     /// Probes every 4 KiB page covered by `[va .. va + len)` so multi-page
@@ -343,10 +401,12 @@ impl SyscallContext<'_> {
         while remaining > 0 {
             let page_rem = 0x1000 - ((cur_va as usize) & 0xFFF);
             let step = remaining.min(page_rem);
-            let Some(off) = self.translate_ram_off(cur_va, is_write)? else {
-                return Ok(false);
-            };
-            if off.saturating_add(step) > self.ram.len() {
+            let phys = self.translate_phys(cur_va, is_write)?;
+            if let Some(off) = phys_to_ram_off(phys) {
+                if off.saturating_add(step) > self.ram.len() {
+                    return Ok(false);
+                }
+            } else if !(is_write && is_non_ram_dma_phys(phys) && self.write_phys.is_some()) {
                 return Ok(false);
             }
             cur_va = cur_va.wrapping_add(step as u32);
@@ -383,10 +443,10 @@ impl SyscallContext<'_> {
         while pos < data.len() {
             let page_rem = 0x1000 - ((cur_va as usize) & 0xFFF);
             let step = (data.len() - pos).min(page_rem);
-            let Some(off) = self.translate_ram_off(cur_va, true)? else {
+            let phys = self.translate_phys(cur_va, true)?;
+            if !self.write_phys_bytes(phys, &data[pos..pos + step]) {
                 return Ok(false);
-            };
-            self.ram[off..off + step].copy_from_slice(&data[pos..pos + step]);
+            }
             cur_va = cur_va.wrapping_add(step as u32);
             pos += step;
         }
@@ -632,18 +692,10 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     let dst_va = p2;
                     let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
                     let is_dma = cmd == gdc_cmd::DMAREAD;
-                    // G1 GD-DMA targets physical Main RAM directly (Katana gdFs passes
-                    // physical `0x0Cxx_xxxx` even with MMUCR.AT=1, e.g. Ikaruga/Rez).
-                    // Use direct physical addressing when `dst_va` is already in
-                    // physical Main RAM or P1/P2 Main RAM; otherwise translate through
-                    // the SH-4 MMU (e.g. WinCE P0 virtual buffers like `0x08xx_xxxx`).
-                    let direct_phys_off = if is_dma
-                        && (dst_va >= 0x8000_0000 || (0x0C00_0000..0x0D00_0000).contains(&dst_va))
-                    {
-                        phys_to_ram_off(dst_va)
-                    } else {
-                        None
-                    };
+                    // G1 GD-DMA targets physical Main RAM, VRAM (0x0400_0000 / 0x0500_0000),
+                    // or AICA Wave RAM (0x0080_0000) directly even with MMUCR.AT=1
+                    // (e.g. Ikaruga/Rez RAM reads and WinCE Rainbow Six VRAM textures).
+                    let direct_phys = direct_dma_phys_addr(is_dma, dst_va);
 
                     let mut ok = false;
                     let start_sec = bios.gdc.read_progress.min(count);
@@ -668,13 +720,13 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                                 break;
                             }
                             let slice: &[u8] = if sec_size == 2352 { &raw } else { &user };
-                            if let Some(base_off) = direct_phys_off {
-                                let dst = base_off + (i as usize) * sec_size;
-                                if dst + sec_size > ctx.ram.len() {
+                            if let Some(base_phys) = direct_phys {
+                                let dst_phys =
+                                    base_phys.wrapping_add(i.wrapping_mul(sec_size as u32));
+                                if !ctx.write_phys_bytes(dst_phys, slice) {
                                     ok = false;
                                     break;
                                 }
-                                ctx.ram[dst..dst + sec_size].copy_from_slice(slice);
                             } else {
                                 let cur_va = dst_va.wrapping_add(i.wrapping_mul(sec_size as u32));
                                 match ctx.write_guest_bytes(cur_va, slice) {
@@ -1124,12 +1176,7 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
         return 0;
     }
 
-    let direct_phys_off =
-        if is_dma && (dst_va >= 0x8000_0000 || (0x0C00_0000..0x0D00_0000).contains(&dst_va)) {
-            phys_to_ram_off(dst_va)
-        } else {
-            None
-        };
+    let direct_phys = direct_dma_phys_addr(is_dma, dst_va);
 
     if ctx.disc.is_none() {
         bios.gdc.stream_active = false;
@@ -1168,13 +1215,12 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
             &user[in_sec..in_sec + take]
         };
 
-        if let Some(base_off) = direct_phys_off {
-            let dst = base_off + moved;
-            if dst + take > ctx.ram.len() {
+        if let Some(base_phys) = direct_phys {
+            let dst_phys = base_phys.wrapping_add(moved as u32);
+            if !ctx.write_phys_bytes(dst_phys, slice) {
                 ok = false;
                 break;
             }
-            ctx.ram[dst..dst + take].copy_from_slice(slice);
         } else {
             let cur_va = dst_va.wrapping_add(moved as u32);
             match ctx.write_guest_bytes(cur_va, slice) {

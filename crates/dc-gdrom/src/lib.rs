@@ -862,7 +862,8 @@ impl Gdrom {
     }
 
     /// Executes a HOLLY G1 GD-DMA transfer (`SB_GDSTAR`, `SB_GDLEN`) into Dreamcast
-    /// Main RAM, raising `ISTNRM[14]` (`GDROM_DMA_DONE`) and `ISTEXT[0]` upon completion.
+    /// Executes a HOLLY G1 GD-DMA transfer (`SB_GDST = 1`) into Main RAM,
+    /// raising `ISTNRM[14]` (`GDROM_DMA_DONE`) and `ISTEXT[0]` upon completion.
     ///
     /// Returns the actual number of bytes written (`SB_GDLEND`).
     pub fn run_g1_dma(
@@ -873,8 +874,33 @@ impl Gdrom {
         irqs: &mut dyn IrqController,
     ) -> u32 {
         let ram_mask = ram.len().saturating_sub(1);
+        self.run_g1_dma_with(sb_gdstar, sb_gdlen, irqs, |phys, chunk| {
+            if ram.is_empty() {
+                return;
+            }
+            let mut dst_off = (phys as usize) & ram_mask;
+            for &b in chunk {
+                ram[dst_off & ram_mask] = b;
+                dst_off = dst_off.wrapping_add(1);
+            }
+        })
+    }
+
+    /// Executes a HOLLY G1 GD-DMA transfer (`SB_GDST = 1`) forwarding each
+    /// physical chunk `(phys_addr, bytes)` to `write_chunk` (supporting Main
+    /// RAM, 64-bit/32-bit VRAM, and AICA Wave RAM targets).
+    pub fn run_g1_dma_with<F>(
+        &mut self,
+        sb_gdstar: u32,
+        sb_gdlen: u32,
+        irqs: &mut dyn IrqController,
+        mut write_chunk: F,
+    ) -> u32
+    where
+        F: FnMut(u32, &[u8]),
+    {
         let mut remaining = sb_gdlen as usize;
-        let mut dst_off = (sb_gdstar as usize) & ram_mask;
+        let mut cur_phys = sb_gdstar & 0x1FFF_FFFF;
         let mut total = 0usize;
         let mut scratch = [0u8; 2352];
 
@@ -884,12 +910,8 @@ impl Gdrom {
             if got == 0 {
                 break;
             }
-            for &b in &scratch[..got] {
-                if !ram.is_empty() {
-                    ram[dst_off & ram_mask] = b;
-                    dst_off = dst_off.wrapping_add(1);
-                }
-            }
+            write_chunk(cur_phys, &scratch[..got]);
+            cur_phys = cur_phys.wrapping_add(got as u32);
             total += got;
             remaining -= got;
         }

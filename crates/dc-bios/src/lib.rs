@@ -331,6 +331,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], BIOS_FONT_VIRTUAL_ADDR);
@@ -347,6 +348,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::FontRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -367,6 +369,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::FlashRom, &mut ctx);
         assert_eq!(r[0], 0);
@@ -399,6 +402,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 1); // cmd id 1
@@ -502,6 +506,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -574,6 +579,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = r[0];
@@ -594,6 +600,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 2);
@@ -612,6 +619,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 0);
@@ -668,6 +676,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(ctx.tlb_fault);
@@ -697,6 +706,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -836,6 +846,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -862,6 +873,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -892,6 +904,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(ctx.tlb_fault);
@@ -918,6 +931,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -948,6 +962,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -974,6 +989,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -1001,6 +1017,7 @@ mod tests {
                 translate_va: Some(&mut tr),
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             assert!(!ctx.tlb_fault);
@@ -1151,6 +1168,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             let id = r[0];
@@ -1168,6 +1186,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx2);
         };
@@ -1225,6 +1244,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             r[0]
@@ -1306,6 +1326,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
@@ -1347,6 +1368,7 @@ mod tests {
                     translate_va: Some(&mut tr),
                     tlb_fault: false,
                     raise_gdrom_dma_irq: false,
+                    write_phys: None,
                 };
                 bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
                 ctx.tlb_fault
@@ -1414,6 +1436,7 @@ mod tests {
             translate_va: None,
             tlb_fault: false,
             raise_gdrom_dma_irq: false,
+            write_phys: None,
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         let cmd_id = regs[0];
@@ -1464,6 +1487,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
@@ -1492,6 +1516,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
@@ -1514,6 +1539,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
@@ -1536,6 +1562,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
@@ -1596,6 +1623,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
             let cmd_id = regs[0];
@@ -1616,6 +1644,7 @@ mod tests {
                 translate_va: None,
                 tlb_fault: false,
                 raise_gdrom_dma_irq: false,
+                write_phys: None,
             };
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx2);
         };
@@ -1633,5 +1662,82 @@ mod tests {
         let ses2_fad = u32::from_le_bytes(ram[0x2_0220..0x2_0224].try_into().unwrap());
         assert_eq!(tr, 2);
         assert_eq!(ses2_fad, 13_986);
+    }
+
+    #[test]
+    fn gdc_dmaread_stream_targets_vram_via_write_phys() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut vram_writes: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut disc = SyntheticDisc {
+            kind: DiscKind::GdRom,
+            tracks: vec![TrackEntry {
+                number: 3,
+                start_fad: 45_150,
+                end_fad: 45_200,
+                is_data: true,
+                high_density: true,
+            }],
+            sectors: [(45_150, [0x5Au8; 2048])].into_iter().collect(),
+        };
+
+        // Open DMAREAD_STREAM (0x26) for 1 sector at FAD 45150.
+        ram[0x2_0000..0x2_0004].copy_from_slice(&45_150u32.to_le_bytes());
+        ram[0x2_0004..0x2_0008].copy_from_slice(&1u32.to_le_bytes());
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::DMAREAD_STREAM;
+        r[5] = 0x8C02_0000;
+        r[7] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        let cmd_id = r[0];
+        assert_ne!(cmd_id, 0);
+
+        // Stream directly into 64-bit VRAM physical address 0x0433_A600 (WinCE pattern).
+        ram[0x2_0010..0x2_0014].copy_from_slice(&0x0433_A600u32.to_le_bytes());
+        ram[0x2_0014..0x2_0018].copy_from_slice(&2048u32.to_le_bytes());
+        let mut r2 = [0u32; 16];
+        r2[4] = cmd_id;
+        r2[5] = 0x8C02_0010;
+        r2[7] = 6; // REQ_DMA_TRANS
+        let raised = {
+            let mut hook = |phys: u32, data: &[u8]| -> bool {
+                vram_writes.push((phys, data.to_vec()));
+                true
+            };
+            let mut ctx = SyscallContext {
+                r: &mut r2,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: Some(&mut hook),
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            ctx.raise_gdrom_dma_irq
+        };
+        assert_eq!(r2[0], 0);
+        assert!(raised, "REQ_DMA_TRANS to 64-bit VRAM must raise GDROM_DMA_DONE");
+        assert_eq!(vram_writes.len(), 1);
+        assert_eq!(vram_writes[0].0, 0x0433_A600);
+        assert_eq!(vram_writes[0].1, vec![0x5Au8; 2048]);
     }
 }

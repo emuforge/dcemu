@@ -622,8 +622,51 @@ impl Machine {
                     self.telemetry.maple_dmas += 1;
                 }
                 HollyEvent::G1GdromDma(req) => {
-                    let transferred =
-                        self.gdrom.run_g1_dma(req.dst, req.len, &mut self.ram, &mut self.holly.irq);
+                    let ram = &mut self.ram;
+                    let pvr = &mut self.pvr;
+                    let aica = &mut self.aica;
+                    let transferred = self.gdrom.run_g1_dma_with(
+                        req.dst,
+                        req.len,
+                        &mut self.holly.irq,
+                        |phys, chunk| {
+                            let p = phys & PHYS_MASK;
+                            if (VRAM_64_BASE..=VRAM_64_END).contains(&p) {
+                                let off = p - VRAM_64_BASE;
+                                dc_pvr::vram_write_bytes_64(&mut pvr.vram, off, chunk);
+                                pvr.dirty.mark_dirty_64(off, chunk.len() as u32);
+                                let low = ((off & dc_pvr::VRAM_MASK) >> 1) & 0x003F_FFFC;
+                                let half = ((chunk.len() as u32) >> 1).saturating_add(4);
+                                if low.saturating_add(half) > 0x0040_0000 {
+                                    pvr.backend.on_vram_write(0, dc_bus::map::VRAM_SIZE as u32);
+                                } else {
+                                    pvr.backend.on_vram_write(low, half);
+                                    pvr.backend.on_vram_write(0x0040_0000 | low, half);
+                                }
+                            } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p) {
+                                let off = p - VRAM_32_BASE;
+                                dc_pvr::vram_write_bytes_32(&mut pvr.vram, off, chunk);
+                                pvr.dirty.mark_dirty_32(off, chunk.len() as u32);
+                                pvr.backend.on_vram_write(off, chunk.len() as u32);
+                            } else if (AICA_RAM_BASE..AICA_RAM_BASE + AICA_RAM_SIZE as u32)
+                                .contains(&p)
+                            {
+                                let aica_ram = aica.wave_ram_mut();
+                                let aica_mask = aica_ram.len().saturating_sub(1);
+                                let base = (p - AICA_RAM_BASE) as usize;
+                                for (i, &b) in chunk.iter().enumerate() {
+                                    aica_ram[(base + i) & aica_mask] = b;
+                                }
+                            } else {
+                                let ram_mask = ram.len().saturating_sub(1);
+                                let mut dst_off = (p as usize) & ram_mask;
+                                for &b in chunk {
+                                    ram[dst_off & ram_mask] = b;
+                                    dst_off = dst_off.wrapping_add(1);
+                                }
+                            }
+                        },
+                    );
                     self.holly.finish_g1_dma(transferred);
                     self.telemetry.g1_dmas += 1;
                     self.invalidate_ram_range(req.dst, transferred);
@@ -1379,6 +1422,42 @@ impl forge_sh4::Bus for SystemBus<'_> {
                         self.bios.gdc.drive_state = 2;
                     }
                 }
+                let pvr = &mut *self.pvr;
+                let aica = &mut *self.aica;
+                let mut write_phys = |phys: u32, data: &[u8]| -> bool {
+                    let p = phys & PHYS_MASK;
+                    if (VRAM_64_BASE..=VRAM_64_END).contains(&p) {
+                        let off = p - VRAM_64_BASE;
+                        dc_pvr::vram_write_bytes_64(&mut pvr.vram, off, data);
+                        pvr.dirty.mark_dirty_64(off, data.len() as u32);
+                        let low = ((off & dc_pvr::VRAM_MASK) >> 1) & 0x003F_FFFC;
+                        let half = ((data.len() as u32) >> 1).saturating_add(4);
+                        if low.saturating_add(half) > 0x0040_0000 {
+                            pvr.backend.on_vram_write(0, dc_bus::map::VRAM_SIZE as u32);
+                        } else {
+                            pvr.backend.on_vram_write(low, half);
+                            pvr.backend.on_vram_write(0x0040_0000 | low, half);
+                        }
+                        return true;
+                    }
+                    if (VRAM_32_BASE..=VRAM_32_END).contains(&p) {
+                        let off = p - VRAM_32_BASE;
+                        dc_pvr::vram_write_bytes_32(&mut pvr.vram, off, data);
+                        pvr.dirty.mark_dirty_32(off, data.len() as u32);
+                        pvr.backend.on_vram_write(off, data.len() as u32);
+                        return true;
+                    }
+                    if (AICA_RAM_BASE..AICA_RAM_BASE + AICA_RAM_SIZE as u32).contains(&p) {
+                        let aica_ram = aica.wave_ram_mut();
+                        let aica_mask = aica_ram.len().saturating_sub(1);
+                        let base = (p - AICA_RAM_BASE) as usize;
+                        for (i, &b) in data.iter().enumerate() {
+                            aica_ram[(base + i) & aica_mask] = b;
+                        }
+                        return true;
+                    }
+                    false
+                };
                 let mut ctx = SyscallContext {
                     r: &mut regs,
                     pc,
@@ -1389,6 +1468,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     translate_va: Some(&mut translate),
                     tlb_fault: false,
                     raise_gdrom_dma_irq: false,
+                    write_phys: Some(&mut write_phys),
                 };
                 self.bios.handle_syscall(syscall, &mut ctx);
                 (

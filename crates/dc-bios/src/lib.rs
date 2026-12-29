@@ -768,6 +768,11 @@ mod tests {
         //   blk[7] = language (1 = English), blk[8] = audio (0 = Stereo), blk[9] = autostart (0 = On).
         let blk = &flash[0x1C040..0x1C080];
         assert_eq!(u16::from_le_bytes([blk[0], blk[1]]), 0x0005);
+        assert_ne!(
+            u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]),
+            0,
+            "SYSCONFIG timestamp must be initialized so retail BIOS skips Date/Time setup"
+        );
         assert_eq!(blk[7], Language::English as u8);
         assert_eq!(blk[8], 0);
         assert_eq!(blk[9], 0);

@@ -112,6 +112,7 @@ pub fn init_clean_flash(
     let p2_blk1 = 0x1C000 + 64;
     let mut blk = [0u8; 64];
     blk[0..2].copy_from_slice(&0x0005u16.to_le_bytes()); // block_id = SYSCONFIG
+    blk[2..6].copy_from_slice(&1_543_276_800u32.to_le_bytes()); // valid saved timestamp (1998-11-27)
     blk[7] = language as u8;
     blk[8] = 0; // Stereo
     blk[9] = 0; // Auto-start On

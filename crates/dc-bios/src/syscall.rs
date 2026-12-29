@@ -153,6 +153,13 @@ pub struct GdcState {
     pub stream_offset: u32,
     /// Byte count moved by the most recent `REQ_DMA_TRANS` / `REQ_PIO_TRANS`.
     pub stream_last_chunk: u32,
+    /// Bytes already written within an in-progress `REQ_*_TRANS` chunk before a
+    /// guest SH-4 TLB miss (resumed on retry so >256 KiB transfers never thrash
+    /// the 64-entry UTLB).
+    pub stream_chunk_progress: u32,
+    /// Sectors already written within an in-progress `PIOREAD`/`DMAREAD`/`READ`
+    /// command before a guest SH-4 TLB miss.
+    pub read_progress: u32,
     /// Transient CD-DA action drained by `dc-core` right after syscall dispatch.
     pub pending_cdda: Option<CddaCommand>,
     /// Transient `(callback_pc, param)` tail-call drained by `dc-core` on `EXEC_SERVER`.
@@ -189,6 +196,8 @@ impl GdcState {
             stream_total_bytes: 0,
             stream_offset: 0,
             stream_last_chunk: 0,
+            stream_chunk_progress: 0,
+            read_progress: 0,
             pending_cdda: None,
             pending_pio_callback: None,
         }
@@ -216,6 +225,8 @@ impl Stateful for GdcState {
         self.stream_total_bytes.state(io);
         self.stream_offset.state(io);
         self.stream_last_chunk.state(io);
+        self.stream_chunk_progress.state(io);
+        self.read_progress.state(io);
     }
 }
 
@@ -425,7 +436,11 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
         }
     };
     if ctx.tlb_fault {
+        let chunk_prog = bios.gdc.stream_chunk_progress;
+        let read_prog = bios.gdc.read_progress;
         bios.gdc = saved_gdc;
+        bios.gdc.stream_chunk_progress = chunk_prog;
+        bios.gdc.read_progress = read_prog;
         ctx.raise_gdrom_dma_irq = false;
         return;
     }
@@ -603,13 +618,12 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             }
 
             let cmd_id = bios.gdc.next_cmd_id;
-            bios.gdc.next_cmd_id = bios.gdc.next_cmd_id.wrapping_add(1).max(1);
-            bios.gdc.last_cmd_id = cmd_id;
             bios.gdc.last_bytes_transferred = 0;
             bios.gdc.stream_active = false;
             bios.gdc.stream_offset = 0;
             bios.gdc.stream_total_bytes = 0;
             bios.gdc.stream_last_chunk = 0;
+            bios.gdc.stream_chunk_progress = 0;
 
             match cmd {
                 gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ => {
@@ -617,7 +631,6 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     let count = p1;
                     let dst_va = p2;
                     let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
-                    let total_bytes = (count as usize).saturating_mul(sec_size);
                     let is_dma = cmd == gdc_cmd::DMAREAD;
                     // G1 GD-DMA targets physical Main RAM directly (Katana gdFs passes
                     // physical `0x0Cxx_xxxx` even with MMUCR.AT=1, e.g. Ikaruga/Rez).
@@ -632,25 +645,13 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                         None
                     };
 
-                    // Pre-probe all destination pages when writing through MMU so a
-                    // TLB miss aborts atomically before advancing GDC state.
-                    if direct_phys_off.is_none() {
-                        match ctx.probe_guest_pages(dst_va, total_bytes, true) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                bios.gdc.last_cmd_status = -1;
-                                return cmd_id;
-                            }
-                            Err(()) => return 0,
-                        }
-                    }
-
                     let mut ok = false;
+                    let start_sec = bios.gdc.read_progress.min(count);
                     if ctx.disc.is_some() {
                         ok = true;
                         let mut raw = [0u8; 2352];
                         let mut user = [0u8; 2048];
-                        for i in 0..count {
+                        for i in start_sec..count {
                             let read_res = if sec_size == 2352 {
                                 ctx.disc
                                     .as_deref_mut()
@@ -682,12 +683,20 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                                         ok = false;
                                         break;
                                     }
-                                    Err(()) => return 0,
+                                    Err(()) => {
+                                        // Preserve progress so retries resume at sector `i`
+                                        // instead of thrashing the 64-entry SH-4 UTLB.
+                                        bios.gdc.read_progress = i;
+                                        return 0;
+                                    }
                                 }
                             }
-                            bios.gdc.last_bytes_transferred += sec_size as u32;
-                            bios.gdc.current_fad = fad + i + 1;
                         }
+                    }
+                    bios.gdc.read_progress = 0;
+                    if ok {
+                        bios.gdc.last_bytes_transferred = count.saturating_mul(sec_size as u32);
+                        bios.gdc.current_fad = fad.wrapping_add(count);
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
                 }
@@ -914,6 +923,8 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     bios.gdc.last_cmd_status = 2;
                 }
             }
+            bios.gdc.next_cmd_id = bios.gdc.next_cmd_id.wrapping_add(1).max(1);
+            bios.gdc.last_cmd_id = cmd_id;
             cmd_id
         }
         1 => {
@@ -1022,6 +1033,8 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         8 => {
             // READ_ABORT
             bios.gdc.stream_active = false;
+            bios.gdc.stream_chunk_progress = 0;
+            bios.gdc.read_progress = 0;
             bios.gdc.pio_callback_pending = false;
             bios.gdc.last_cmd_status = 0;
             0
@@ -1112,20 +1125,9 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
             None
         };
 
-    if direct_phys_off.is_none() {
-        match ctx.probe_guest_pages(dst_va, len as usize, true) {
-            Ok(true) => {}
-            Ok(false) => {
-                bios.gdc.stream_active = false;
-                bios.gdc.last_cmd_status = -1;
-                return u32::MAX;
-            }
-            Err(()) => return 0,
-        }
-    }
-
     if ctx.disc.is_none() {
         bios.gdc.stream_active = false;
+        bios.gdc.stream_chunk_progress = 0;
         bios.gdc.last_cmd_status = -1;
         return u32::MAX;
     }
@@ -1133,8 +1135,8 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
     let sec_size = if bios.gdc.stream_sec_size == 2352 { 2352usize } else { 2048usize };
     let mut raw = [0u8; 2352];
     let mut user = [0u8; 2048];
-    let mut moved = 0usize;
     let total = len as usize;
+    let mut moved = (bios.gdc.stream_chunk_progress as usize).min(total);
     let start_off = bios.gdc.stream_offset as usize;
     let mut ok = true;
 
@@ -1175,12 +1177,19 @@ fn handle_stream_transfer(bios: &mut Bios, ctx: &mut SyscallContext<'_>, is_dma:
                     ok = false;
                     break;
                 }
-                Err(()) => return 0,
+                Err(()) => {
+                    // Save intra-chunk progress so retries after WinCE refills
+                    // the UTLB resume at `moved` instead of re-probing evicted
+                    // earlier pages in >256 KiB transfers.
+                    bios.gdc.stream_chunk_progress = moved as u32;
+                    return 0;
+                }
             }
         }
         moved += take;
     }
 
+    bios.gdc.stream_chunk_progress = 0;
     if !ok {
         bios.gdc.stream_active = false;
         bios.gdc.last_cmd_status = -1;

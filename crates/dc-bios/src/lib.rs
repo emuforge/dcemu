@@ -1274,6 +1274,103 @@ mod tests {
     }
 
     #[test]
+    fn gdc_stream_transfer_resumes_past_evicted_tlb_pages_for_large_reads() {
+        // Simulate a 32-entry LRU TLB on a 68-page (272 KiB) REQ_PIO_TRANS.
+        // Without intra-chunk resume progress, re-probing from page 0 after
+        // page 32 evicts page 0 would livelock forever (observed in WinCE Troia).
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &[0x09, 0x00, 0x0B, 0x00]);
+        let num_sectors = 136u32; // 136 * 2048 = 278,528 B = 68 x 4 KiB pages
+        for s in 0..num_sectors {
+            let mut buf = [0u8; 2048];
+            buf.fill((s & 0xFF) as u8);
+            disc.sectors.insert(45_300 + s, buf);
+        }
+
+        // Open PIOREAD_STREAM_EX for 136 sectors.
+        ram[0x02_0000..0x02_0004].copy_from_slice(&45_300u32.to_le_bytes());
+        ram[0x02_0004..0x02_0008].copy_from_slice(&num_sectors.to_le_bytes());
+        let mut r = [0u32; 16];
+        r[4] = gdc_cmd::PIOREAD_STREAM_EX;
+        r[5] = 0x8C02_0000;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x01D5_1000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        let id = r[0];
+        assert_ne!(id, 0);
+
+        // params = [dst_va = 0x0C01_0000, len = 278_528]
+        ram[0x02_0050..0x02_0054].copy_from_slice(&0x0C01_0000u32.to_le_bytes());
+        ram[0x02_0054..0x02_0058].copy_from_slice(&(num_sectors * 2048).to_le_bytes());
+
+        let mut tlb: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let mut faults = 0u32;
+        loop {
+            let mut r = [0u32; 16];
+            r[4] = id;
+            r[5] = 0x8C02_0050;
+            r[7] = 12; // REQ_PIO_TRANS
+            let mut fault_va = None;
+            let mut tr = |va: u32, _w: bool| -> Result<u32, ()> {
+                if va >= 0x8000_0000 {
+                    return Ok(va & 0x1FFF_FFFF);
+                }
+                let page = va & !0xFFF;
+                if tlb.contains(&page) {
+                    Ok(0x0C00_0000 + (va - 0x0C00_0000) + 0x0010_0000)
+                } else {
+                    fault_va = Some(page);
+                    Err(())
+                }
+            };
+            let tlb_fault = {
+                let mut ctx = SyscallContext {
+                    r: &mut r,
+                    pc: stubs::GDROM_MISC,
+                    pr: 0x01D5_188A,
+                    ram: &mut ram,
+                    flash: &mut flash,
+                    disc: Some(&mut disc),
+                    translate_va: Some(&mut tr),
+                    tlb_fault: false,
+                    raise_gdrom_dma_irq: false,
+                };
+                bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+                ctx.tlb_fault
+            };
+            if !tlb_fault {
+                assert_eq!(r[0], 0);
+                break;
+            }
+            faults += 1;
+            assert!(faults <= 80, "livelocked on UTLB eviction after {faults} faults");
+            if let Some(p) = fault_va {
+                if tlb.len() >= 32 {
+                    tlb.pop_front();
+                }
+                tlb.push_back(p);
+            }
+        }
+        assert_eq!(faults, 68);
+        assert_eq!(bios.gdc.stream_chunk_progress, 0);
+        assert_eq!(ram[0x11_0000], 0);
+        assert_eq!(ram[0x11_0000 + 135 * 2048], 135);
+    }
+
+    #[test]
     fn gdc_reqstat_writes_four_individual_u32_outputs_without_clobbering_adjacent_globals() {
         // WinCE gdrom.dll (e.g. Resident Evil 2) passes four separate u32 output
         // pointers in descending order [0x8C02_6140, 0x8C02_613C, 0x8C02_6138, 0x8C02_6134]

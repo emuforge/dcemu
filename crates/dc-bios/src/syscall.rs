@@ -187,7 +187,7 @@ impl GdcState {
             pio_callback: 0,
             pio_callback_param: 0,
             pio_callback_pending: false,
-            drive_state: 2, // Standby
+            drive_state: 1, // Pause (disc spun up & ready, matching retail BIOS GET_DRV_STAT)
             current_fad: 45_150,
             stream_active: false,
             stream_is_dma: false,
@@ -573,13 +573,14 @@ fn handle_flashrom(ctx: &mut SyscallContext<'_>) -> u32 {
             }
         }
         1 => {
-            // FLASHROM_READ(pos=r4, buf=r5, len=r6) -> bytes read or -1
+            // FLASHROM_READ(pos=r4, buf=r5, len=r6) -> 0 on success, -1 on error
+            // (verified via forge-firmware boundary comparison on Dreamcast BIOS v1.01d).
             let pos = ctx.r[4] as usize;
             let len = ctx.r[6] as usize;
             if pos.saturating_add(len) <= FLASH_SIZE {
                 let data = ctx.flash[pos..pos + len].to_vec();
                 if ctx.write_guest_bytes(ctx.r[5], &data).unwrap_or(false) {
-                    return len as u32;
+                    return 0;
                 }
             }
             u32::MAX

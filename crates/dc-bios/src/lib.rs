@@ -377,6 +377,28 @@ mod tests {
             u32::from_le_bytes([ram[0x20000], ram[0x20001], ram[0x20002], ram[0x20003]]),
             0x1C000
         );
+
+        // FLASHROM_READ(pos = 0x1C000, buf = 0x8C02_0040, len = 0x40) -> returns 0 on success
+        r = [0u32; 16];
+        r[4] = 0x1C000;
+        r[5] = 0x8C02_0040;
+        r[6] = 0x40;
+        r[7] = 1;
+        let mut ctx_fr = SyscallContext {
+            r: &mut r,
+            pc: stubs::FLASHROM,
+            pr: 0x8C01_0010,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: None,
+            translate_va: None,
+            tlb_fault: false,
+            raise_gdrom_dma_irq: false,
+            write_phys: None,
+        };
+        bios.handle_syscall(BiosSyscall::FlashRom, &mut ctx_fr);
+        assert_eq!(r[0], 0, "FLASHROM_READ must return 0 on success");
+        assert_eq!(&ram[0x20040..0x20050], &flash[0x1C000..0x1C010]);
         assert_eq!(
             u32::from_le_bytes([ram[0x20004], ram[0x20005], ram[0x20006], ram[0x20007]]),
             0x4000
@@ -407,7 +429,7 @@ mod tests {
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 1); // cmd id 1
         assert_eq!(&ram[0x30000..0x3000F], b"SEGA SEGAKATANA");
-        assert_eq!(bios.boundary_events.len(), 4);
+        assert_eq!(bios.boundary_events.len(), 5);
     }
 
     #[test]
@@ -1445,7 +1467,7 @@ mod tests {
         let read_u32 = |buf: &[u8], off: usize| -> u32 {
             u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
         };
-        assert_eq!(read_u32(&ram, 0x02_6140), 2, "p0 must receive drive_state (Standby)");
+        assert_eq!(read_u32(&ram, 0x02_6140), 1, "p0 must receive drive_state (Pause/ready)");
         assert_eq!(read_u32(&ram, 0x02_613C), 0x80, "p1 must receive GD-ROM disc format");
         assert_eq!(read_u32(&ram, 0x02_6138) & 0x00FF_FFFF, 45_150, "p2 must receive current FAD");
         assert_eq!(read_u32(&ram, 0x02_6134), 0x0301, "p3 must receive track/index");

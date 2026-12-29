@@ -18,10 +18,11 @@ use std::path::Path;
 use dc_bios::stubs;
 use dc_bus::config::{CpuMode, GpuMode, PowerOn, Region};
 use dc_bus::map::{BIOS_SIZE, MAIN_RAM_BASE, MAIN_RAM_SIZE, PHYS_MASK};
-use dc_bus::traits::{ControllerInput, MaplePort};
+use dc_bus::traits::{ControllerInput, MaplePort, PvrBackend};
 use dc_core::{BusWatch, Machine, SharedDiscSource};
 use dc_gdrom::{ForgeDiscSource, detect_format, iso9660::identify_disc};
 use dc_pvr::SoftwarePvrBackend;
+use dc_pvr_vk::VulkanPvrBackend;
 use forge_firmware::{Call, Known, Memory, Options, Register, Watched, Write};
 
 /// Known good Sega Dreamcast 2 MiB Boot ROM SHA-1 hashes (facts only).
@@ -403,17 +404,23 @@ pub fn run(game_path: &Path, firmware_path: &Path, args: &CompareArgs) -> Result
     let shared_disc = SharedDiscSource::new(Box::new(raw_disc));
     let region = WatchedDreamcast::infer_region(&id.area_symbols);
 
-    // Phase 1: fast-forward the retail Boot ROM IPL with SH-4 JIT + Software PVR
-    // until execution reaches the game's boot binary (`0x8C01_0000+`). Use Composite
-    // cable so non-VGA games also boot cleanly under the retail BIOS.
+    // Phase 1: fast-forward the retail Boot ROM IPL with SH-4 JIT + Vulkan GPU
+    // (falling back to Software PVR) until execution reaches the game's boot
+    // binary (`0x8C01_0000+`). Use Composite cable so non-VGA games also boot
+    // cleanly under the retail BIOS.
+    let (gpu_mode, backend): (GpuMode, Box<dyn PvrBackend>) =
+        match VulkanPvrBackend::try_new(PowerOn::default().render) {
+            Ok(vk) => (GpuMode::Vulkan, Box::new(vk)),
+            Err(_) => (GpuMode::Software, Box::new(SoftwarePvrBackend::new())),
+        };
     let power_on = PowerOn {
         cpu: CpuMode::Automatic,
-        gpu: GpuMode::Software,
+        gpu: gpu_mode,
         cable: dc_bus::config::CableType::Composite,
         region,
         ..PowerOn::default()
     };
-    let mut boot_machine = Machine::new(power_on, Box::new(SoftwarePvrBackend::new()));
+    let mut boot_machine = Machine::new(power_on, backend);
     boot_machine.set_external_bios(Some(dump))?;
     boot_machine.load_disc_source(Box::new(shared_disc.clone()), id)?;
 

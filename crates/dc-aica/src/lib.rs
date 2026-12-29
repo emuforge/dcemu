@@ -16,10 +16,11 @@ use dc_bus::traits::AicaInterface;
 use forge_arm7tdmi::{Arm7Jit, Arm7Tdmi, ArmArch, ArmBus};
 use forge_state::{StateIo, Stateful};
 
-/// Maximum ARM7DI cycles accumulated before flushing a JIT horizon batch
-/// (32 audio samples = 16,384 ARM7 cycles ~= 0.72 ms; flushed immediately on
-/// any enabled FIQ, SH-4 AICA register access, audio drain, or savestate).
-const ARM7_BATCH_CYCLES: i32 = ARM_CYCLES_PER_SAMPLE * 32;
+/// Maximum ARM7DI cycles accumulated before flushing a JIT slice (1 audio sample
+/// = 512 ARM7 cycles so ARM7 sound drivers such as WinCE `SNDCORE.dll` that poll
+/// `CA` at `0x0080_2814` immediately after `KYONEX` observe advancing sample
+/// positions instead of a 32-sample frozen `CA`).
+const ARM7_BATCH_CYCLES: i32 = ARM_CYCLES_PER_SAMPLE;
 
 use crate::channel::Channel;
 use crate::dsp::Dsp;
@@ -1740,5 +1741,54 @@ mod tests {
             "KRS=15 instant attack still starts in SGC=Attack at t=0"
         );
         assert_eq!(s1_mon0 & 0x1FFF, 0, "KRS=15 instant attack starts at 0 dB attenuation");
+    }
+
+    #[test]
+    fn arm7_sees_ca_advance_every_sample_without_32_sample_freeze() {
+        // WinCE SNDCORE.dll's ARM7 driver keys on a voice and shortly after polls
+        // CA (0x0080_2814), killing the channel if CA does not advance. Verify that
+        // stepping 2 audio samples lets the ARM7 observe CA > 0 (not frozen across
+        // a 32-sample batch horizon).
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Configure slot 0 with a 64-sample looping PCM16 voice and select MSLC=0.
+        aica.write_reg(0x04, 4, 0x2000, 0);
+        aica.write_reg(0x0C, 4, 64, 0);
+        aica.write_reg(0x10, 4, 31, 0);
+        aica.write_reg(0x14, 4, 0x3C00, 0);
+        aica.write_reg(0x24, 4, 0x0F00, 0);
+        aica.write_reg(0x280C, 4, 0, 0); // MSLC = 0
+        aica.write_reg(0x00, 4, (1 << 15) | (1 << 14) | (1 << 9), 0); // KYONEX|KYONB|LPCTL
+
+        // Tiny ARMv3 program at 0x0000:
+        //   r0 = 0x0080_2814 (CA)
+        //   r1 = 0x0000_0100 (Wave RAM log slot)
+        // loop:
+        //   ldr r2, [r0]
+        //   str r2, [r1]
+        //   b loop
+        let prog: [u32; 7] = [
+            0xE59F_0010, // ldr r0, [pc, #16] -> 0x0018
+            0xE59F_1010, // ldr r1, [pc, #16] -> 0x001C
+            0xE590_2000, // ldr r2, [r0]
+            0xE581_2000, // str r2, [r1]
+            0xEAFF_FFFC, // b -8 (back to ldr r2)
+            0x0000_0000,
+            0x0080_2814,
+        ];
+        for (i, word) in prog.iter().enumerate() {
+            aica.wave_ram[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        aica.wave_ram[0x1C..0x20].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        // Release ARM7 from reset.
+        aica.write_reg(0x2C00, 4, 0, 0);
+
+        step_samples(&mut aica, &mut irqs, 4);
+        let observed_ca = u32::from_le_bytes(aica.wave_ram[0x100..0x104].try_into().unwrap());
+        assert!(
+            observed_ca >= 2,
+            "ARM7 must observe advancing CA within 4 samples, got {observed_ca}"
+        );
     }
 }

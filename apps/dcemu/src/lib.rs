@@ -1751,16 +1751,16 @@ impl Console for DcConsole {
         }
 
         if let Some((w, h)) = shown_cpu {
-            #[cfg(unix)]
-            if let Some(old_id) = self.held_shared_id.take() {
-                let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                f.released_ids.push(old_id);
-            }
             let needed = (w * h * 4) as usize;
             if w > 0 && h > 0 && self.present_rgba.len() >= needed {
                 let dst = screen.pixels(w, h);
                 if dst.len() == needed {
                     dst.copy_from_slice(&self.present_rgba[..needed]);
+                }
+                #[cfg(unix)]
+                if let Some(old_id) = self.held_shared_id.take() {
+                    let mut f = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    f.released_ids.push(old_id);
                 }
                 self.last_size = (w, h);
             }

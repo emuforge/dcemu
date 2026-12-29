@@ -9,6 +9,7 @@ pub mod spi;
 
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use dc_bus::clock::{AUDIO_HZ, Cycle, SH4_HZ};
 use dc_bus::config::DiscSpeed;
@@ -211,6 +212,45 @@ impl DiscSource for ForgeDiscSource {
         self.disc
             .read_user_sector(lba, out)
             .map_err(|e| format!("data sector read failed at FAD {fad}: {e}"))
+    }
+}
+
+/// Cloneable shared [`DiscSource`] backed by `Arc<Mutex<...>>` so developer
+/// boundary-comparison tools can clone a machine state without re-opening the disc.
+#[derive(Clone)]
+pub struct SharedDiscSource {
+    inner: Arc<Mutex<Box<dyn DiscSource>>>,
+    kind: DiscKind,
+    tracks: Vec<TrackEntry>,
+}
+
+impl SharedDiscSource {
+    /// Wraps `disc` into a cloneable shared handle, caching immutable TOC metadata.
+    #[must_use]
+    pub fn new(disc: Box<dyn DiscSource>) -> Self {
+        let kind = disc.kind();
+        let tracks = disc.tracks().to_vec();
+        Self { inner: Arc::new(Mutex::new(disc)), kind, tracks }
+    }
+}
+
+impl DiscSource for SharedDiscSource {
+    fn kind(&self) -> DiscKind {
+        self.kind
+    }
+
+    fn tracks(&self) -> &[TrackEntry] {
+        &self.tracks
+    }
+
+    fn read_sector_raw(&mut self, fad: u32, out: &mut [u8; 2352]) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_sector_raw(fad, out)
+    }
+
+    fn read_sector_data(&mut self, fad: u32, out: &mut [u8; 2048]) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_sector_data(fad, out)
     }
 }
 
@@ -520,6 +560,66 @@ impl Gdrom {
         self.lid_open_cycles = 0;
         self.drive_state = drive_state::PAUSE;
         self.current_fad = 150;
+    }
+
+    /// Clones all GD-ROM controller registers and streaming state, attaching
+    /// `disc` as the clone's backing [`DiscSource`].
+    #[must_use]
+    pub fn clone_with_disc(&self, disc: Option<Box<dyn DiscSource>>) -> Self {
+        Self {
+            disc,
+            identity: self.identity.clone(),
+            speed: self.speed,
+            status: self.status,
+            error: self.error,
+            features: self.features,
+            int_reason: self.int_reason,
+            sect_cnt: self.sect_cnt,
+            byte_count: self.byte_count,
+            dev_select: self.dev_select,
+            dev_ctrl: self.dev_ctrl,
+            drive_state: self.drive_state,
+            sense_key: self.sense_key,
+            sense_asc: self.sense_asc,
+            sense_ascq: self.sense_ascq,
+            current_fad: self.current_fad,
+            lid_open_cycles: self.lid_open_cycles,
+            mode_table: self.mode_table,
+            phase: self.phase,
+            delayed_next_phase: self.delayed_next_phase,
+            packet: self.packet,
+            packet_pos: self.packet_pos,
+            pio_buf: self.pio_buf.clone(),
+            pio_pos: self.pio_pos,
+            pio_write_offset: self.pio_write_offset,
+            pio_write_len: self.pio_write_len,
+            pio_read_fad: self.pio_read_fad,
+            pio_read_sectors_left: self.pio_read_sectors_left,
+            pio_read_sec_type: self.pio_read_sec_type,
+            pio_read_data_select: self.pio_read_data_select,
+            pio_chunk_limit: self.pio_chunk_limit,
+            dma_fad: self.dma_fad,
+            dma_sectors_left: self.dma_sectors_left,
+            dma_sec_type: self.dma_sec_type,
+            dma_data_select: self.dma_data_select,
+            dma_sector_buf: self.dma_sector_buf.clone(),
+            dma_sector_pos: self.dma_sector_pos,
+            dma_total_transferred: self.dma_total_transferred,
+            dma_done_irq_pending: self.dma_done_irq_pending,
+            cdda_playing: self.cdda_playing,
+            cdda_start_fad: self.cdda_start_fad,
+            cdda_end_fad: self.cdda_end_fad,
+            cdda_repeat: self.cdda_repeat,
+            cdda_sector_frame: self.cdda_sector_frame,
+            cdda_cycle_accum: self.cdda_cycle_accum,
+            cdda_sector_pcm: self.cdda_sector_pcm,
+            cdda_sector_loaded: self.cdda_sector_loaded,
+            cdda_audio_out: self.cdda_audio_out.clone(),
+            last_cycle: self.last_cycle,
+            event_deadline: self.event_deadline,
+            irq_asserted: self.irq_asserted,
+            irq_ack_pending: self.irq_ack_pending,
+        }
     }
 
     /// Opens a disc image at `path` via `forge-disc` (`forge_disc::opened` streaming), extracts

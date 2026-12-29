@@ -16,7 +16,7 @@ workspace = true
 default = []
 # Developer-only boundary comparison against an owner's own local Dreamcast BIOS dump
 # (`guides/firmware.md`). Off by default; never enabled on core crates, CI, or releases.
-firmware = ["dep:forge-firmware", "dep:dc-bios"]
+firmware = ["dep:forge-firmware", "dep:dc-bios", "dep:dc-gdrom"]
 
 [dependencies]
 dc-bus.workspace = true
@@ -28,4 +28,5 @@ dc-vmu-overlay.workspace = true
 dc-texupscale.workspace = true
 dc-hdpacks.workspace = true
 dc-bios = { workspace = true, optional = true }
+dc-gdrom = { workspace = true, optional = true }
 forge-firmware = { workspace = true, optional = true }

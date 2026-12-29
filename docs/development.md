@@ -81,7 +81,7 @@ Supported `dcemu-dev run` flags:
 - `--trace-syscalls`
 - `--load-state PATH` (loads an `EMUFORG` `.state` file or raw `DCEM` savestate before stepping)
 - `--save-state PATH` (writes a raw `DCEM` savestate after running `--frames N`)
-- `--firmware PATH` (loads an owner's local 2 MiB Boot ROM dump for local comparison only)
+- `--firmware PATH` (only when built with `--features firmware`; loads an owner's local 2 MiB Boot ROM dump for local comparison)
 
 ## Troubleshooting tools (`tools/`)
 
@@ -123,6 +123,8 @@ Three zero-dependency Python 3 utilities live in `tools/` for offline triage and
 
 ```
 cargo run -p dcemu-dev --features firmware -- firmware /path/to/local/dump.bin
+cargo run --release --target-dir target/firmware -p dcemu-dev --features firmware -- \
+  compare path/to/game.chd --firmware /path/to/local/dump.bin --frames 120 --detail 4
 ```
 
 ## Unattended compatibility lab (`dcemu-lab`)

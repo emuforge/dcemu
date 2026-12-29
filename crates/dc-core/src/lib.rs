@@ -18,7 +18,7 @@ use dc_bios::{
     boot_disc, install_hle_ram_vectors, load_elf,
 };
 use dc_bus::clock::{SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
-use dc_bus::config::{Broadcast, CpuMode, PowerOn, PvrRenderConfig, Region};
+use dc_bus::config::{Broadcast, CpuMode, GpuMode, PowerOn, PvrRenderConfig, Region};
 use dc_bus::dma::{DmaDirection, HollyDmaChannel};
 use dc_bus::extras::ExtraHooks;
 use dc_bus::irq::{IrqController, istnrm};
@@ -31,9 +31,10 @@ use dc_bus::map::{
     TA_YUV_FIFO_BASE, TA_YUV_FIFO_END, VRAM_32_BASE, VRAM_32_END, VRAM_64_BASE, VRAM_64_END,
 };
 use dc_bus::traits::{
-    AicaInterface, BiosInterface, BiosSyscall, ControllerInput, DiscIdentity, GdromDrive,
-    MapleBusInterface, MaplePort, PvrBackend, PvrFrame, RumbleState,
+    AicaInterface, BiosInterface, BiosSyscall, ControllerInput, DiscIdentity, DiscSource,
+    GdromDrive, MapleBusInterface, MaplePort, PvrBackend, PvrFrame, RumbleState,
 };
+pub use dc_gdrom::SharedDiscSource;
 use dc_gdrom::iso9660::identify_disc;
 pub use dc_gdrom::read_opened_bytes;
 use dc_gdrom::{ForgeDiscSource, Gdrom, detect_format};
@@ -75,6 +76,27 @@ pub struct MachineTelemetry {
     pub vblanks: u64,
     /// Serial console output bytes transmitted via SH-4 SCIF.
     pub scif_output: String,
+}
+
+/// Optional bus observer used by `dcemu-dev --features firmware` (`forge-firmware`)
+/// to record firmware data reads and hardware I/O port writes during single-step
+/// boundary comparison. Never allocated in normal `run_frame` execution.
+#[derive(Clone, Debug, Default)]
+pub struct BusWatch {
+    /// Whether to record data reads from Boot ROM (`0x0000_0000..0x0020_0000`)
+    /// and resident BIOS RAM (`0x0C00_0000..0x0C00_8000`).
+    pub record_firmware_reads: bool,
+    /// Recorded physical addresses of firmware data reads (`0x0000_0000..` for Boot ROM,
+    /// `0x0C00_0000..0x0C00_8000` for resident BIOS RAM).
+    pub firmware_reads: Vec<u32>,
+    /// Whether to record hardware I/O port writes.
+    pub record_port_writes: bool,
+    /// First `max_port_writes` I/O writes `(phys_addr, value, bytes)`.
+    pub port_writes: Vec<(u32, u32, u8)>,
+    /// Total hardware I/O port writes seen since recording started.
+    pub total_port_writes: usize,
+    /// Maximum stored entries in `port_writes`.
+    pub max_port_writes: usize,
 }
 
 /// Complete Sega Dreamcast hardware machine.
@@ -242,6 +264,43 @@ impl Machine {
         Ok(())
     }
 
+    /// Returns the loaded local Boot ROM bytes when developer boundary watch is active.
+    #[must_use]
+    pub fn external_bios(&self) -> Option<&[u8]> {
+        self.external_bios.as_deref()
+    }
+
+    /// Clones this machine into an Interpreter + Software PVR instance sharing `disc`.
+    /// Used by `dcemu-dev --features firmware` (`forge_firmware::Watched`).
+    #[must_use]
+    pub fn clone_software_with_disc(&self, disc: Option<Box<dyn DiscSource>>) -> Self {
+        let mut power_on = self.power_on;
+        power_on.cpu = CpuMode::Interpreter;
+        power_on.gpu = GpuMode::Software;
+        Self {
+            cpu: self.cpu.clone(),
+            jit: None,
+            ram: self.ram.clone(),
+            holly: self.holly.clone(),
+            pvr: self.pvr.clone_software(),
+            aica: self.aica.clone(),
+            maple: self.maple.clone(),
+            gdrom: self.gdrom.clone_with_disc(disc),
+            bios: self.bios.clone(),
+            external_bios: self.external_bios.clone(),
+            power_on,
+            broadcast: self.broadcast,
+            extras: ExtraHooks::default(),
+            frame_count: self.frame_count,
+            telemetry: self.telemetry.clone(),
+            ta_word_buf: self.ta_word_buf,
+            ta_word_len: self.ta_word_len,
+            cdda_scratch: Vec::with_capacity(2048),
+            holly_events: Vec::with_capacity(8),
+            dirty_ram_ranges: Vec::with_capacity(16),
+        }
+    }
+
     /// Resets the Dreamcast console to power-on state while preserving persistent
     /// VMU flash images and mounted media.
     pub fn reset(&mut self) {
@@ -315,6 +374,31 @@ impl Machine {
         self.cpu.set_fpscr(boot.fpscr);
         self.cpu.vbr = boot.vbr;
         self.invalidate_all_code();
+    }
+
+    /// Mounts a pre-opened [`DiscSource`] (such as [`SharedDiscSource`]) and boots it.
+    ///
+    /// # Errors
+    /// Returns an error if the disc cannot be booted via HLE BIOS.
+    pub fn load_disc_source(
+        &mut self,
+        disc: Box<dyn DiscSource>,
+        id: DiscIdentity,
+    ) -> Result<(), String> {
+        self.gdrom.mount(disc, id);
+        self.reset();
+        if self.external_bios.is_none() {
+            let boot = {
+                let disc = self
+                    .gdrom
+                    .disc_mut()
+                    .ok_or_else(|| "mounted disc source unexpectedly missing".to_owned())?;
+                boot_disc(disc, &mut self.ram)?
+            };
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.apply_boot_result(&boot);
+        }
+        Ok(())
     }
 
     /// Mounts a Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`,
@@ -745,12 +829,80 @@ impl Machine {
         }
     }
 
-    /// Runs the Dreamcast hardware for one complete video frame.
-    pub fn run_frame(&mut self) {
-        let budget = match self.broadcast {
+    /// Returns the number of SH-4 CPU cycles per video frame for the active broadcast mode.
+    #[must_use]
+    pub const fn frame_cycles(&self) -> u64 {
+        match self.broadcast {
             Broadcast::Pal => SH4_CYCLES_PER_PAL_FRAME,
             Broadcast::Auto | Broadcast::Ntsc | Broadcast::Pal60 => SH4_CYCLES_PER_NTSC_FRAME,
-        };
+        }
+    }
+
+    /// Catches up PowerVR2 SPG, Maple VBlank DMA, GD-ROM, CD-DA, and AICA to
+    /// `self.cpu.cycles`.
+    pub fn catch_up_peripherals(&mut self) {
+        let now = self.cpu.cycles;
+        let vblank = self.pvr.step_to(now, &mut self.holly.irq);
+        if vblank {
+            self.telemetry.vblanks += 1;
+            if self.holly.sb_mdtsel == 1 && self.holly.sb_mden == 1 {
+                let mdstar = self.holly.sb_mdstar;
+                self.invalidate_maple_recv_buffers(mdstar);
+                self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
+                self.holly.irq.raise_normal(istnrm::MAPLE_VBLANK_OVER);
+                self.telemetry.maple_dmas += 1;
+            }
+        }
+        self.gdrom.step_to(now, &mut self.holly.irq);
+        if self.gdrom.is_cdda_playing() {
+            self.cdda_scratch.clear();
+            self.gdrom.drain_cdda_audio(&mut self.cdda_scratch);
+            self.aica.push_cdda_samples(&self.cdda_scratch);
+        }
+        self.aica.step_to(now, &mut self.holly.irq);
+    }
+
+    /// Executes one SH-4 interpreter instruction (with optional [`BusWatch`]
+    /// recording) and services any triggered HOLLY DMA events. Returns `true`
+    /// if the step entered an interrupt handler (`VBR + 0x600`).
+    pub fn step_instruction(&mut self, watch: Option<&mut BusWatch>) -> bool {
+        let irq_vec = self.cpu.vbr.wrapping_add(0x600);
+        let prev_pc = self.cpu.pc;
+        self.dirty_ram_ranges.clear();
+        {
+            let mut bus = SystemBus {
+                ram: &mut self.ram,
+                holly: &mut self.holly,
+                pvr: &mut self.pvr,
+                aica: &mut self.aica,
+                gdrom: &mut self.gdrom,
+                bios: &mut self.bios,
+                extras: &mut self.extras,
+                external_bios: self.external_bios.as_deref(),
+                telemetry: &mut self.telemetry,
+                ta_word_buf: &mut self.ta_word_buf,
+                ta_word_len: &mut self.ta_word_len,
+                dirty_ram_ranges: &mut self.dirty_ram_ranges,
+                watch,
+            };
+            self.cpu.step(&mut bus);
+        }
+        if !self.dirty_ram_ranges.is_empty() {
+            self.cpu.drop_code();
+            if let Some(jit) = self.jit.as_mut() {
+                for &(phys, len) in &self.dirty_ram_ranges {
+                    jit.invalidate_range(phys, len);
+                }
+            }
+            self.dirty_ram_ranges.clear();
+        }
+        self.service_holly_events();
+        prev_pc != irq_vec && self.cpu.pc == irq_vec
+    }
+
+    /// Runs the Dreamcast hardware for one complete video frame.
+    pub fn run_frame(&mut self) {
+        let budget = self.frame_cycles();
         let target = self.cpu.cycles.wrapping_add(budget);
         // Step in scanline-sized slices (~6,367 SH-4 cycles per NTSC scanline)
         // so SPG HBlank/VBlank, HOLLY DMAs, AICA, and GD-ROM stay tightly coupled.
@@ -772,6 +924,7 @@ impl Machine {
                     ta_word_buf: &mut self.ta_word_buf,
                     ta_word_len: &mut self.ta_word_len,
                     dirty_ram_ranges: &mut self.dirty_ram_ranges,
+                    watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
                     let until = self.cpu.cycles.wrapping_add(chunk);
@@ -790,28 +943,7 @@ impl Machine {
                 self.dirty_ram_ranges.clear();
             }
             self.service_holly_events();
-
-            let now = self.cpu.cycles;
-            let vblank = self.pvr.step_to(now, &mut self.holly.irq);
-            if vblank {
-                self.telemetry.vblanks += 1;
-                // Hardware VBlank-triggered Maple DMA (SB_MDTSEL == 1 && SB_MDEN == 1).
-                if self.holly.sb_mdtsel == 1 && self.holly.sb_mden == 1 {
-                    let mdstar = self.holly.sb_mdstar;
-                    self.invalidate_maple_recv_buffers(mdstar);
-                    self.maple.process_dma(mdstar, &mut self.ram, &mut self.holly.irq);
-                    self.holly.irq.raise_normal(istnrm::MAPLE_VBLANK_OVER);
-                    self.telemetry.maple_dmas += 1;
-                }
-            }
-
-            self.gdrom.step_to(now, &mut self.holly.irq);
-            if self.gdrom.is_cdda_playing() {
-                self.cdda_scratch.clear();
-                self.gdrom.drain_cdda_audio(&mut self.cdda_scratch);
-                self.aica.push_cdda_samples(&self.cdda_scratch);
-            }
-            self.aica.step_to(now, &mut self.holly.irq);
+            self.catch_up_peripherals();
         }
 
         self.maple.tick_frame();
@@ -892,6 +1024,7 @@ struct SystemBus<'a> {
     ta_word_buf: &'a mut [u8; 32],
     ta_word_len: &'a mut usize,
     dirty_ram_ranges: &'a mut Vec<(u32, u32)>,
+    watch: Option<&'a mut BusWatch>,
 }
 
 impl SystemBus<'_> {
@@ -899,9 +1032,24 @@ impl SystemBus<'_> {
         let p = addr & PHYS_MASK;
         if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
+            if off < 0x8000
+                && let Some(w) = self.watch.as_deref_mut()
+                && w.record_firmware_reads
+            {
+                for b in 0..size {
+                    w.firmware_reads.push(MAIN_RAM_BASE + ((off as u32 + b) & 0x7FFF));
+                }
+            }
             return read_slice_le(self.ram, off, size);
         }
         if p < BIOS_BASE + BIOS_SIZE as u32 {
+            if let Some(w) = self.watch.as_deref_mut()
+                && w.record_firmware_reads
+            {
+                for b in 0..size {
+                    w.firmware_reads.push((p + b) & (BIOS_SIZE as u32 - 1));
+                }
+            }
             let rom = self.external_bios.unwrap_or_else(|| self.bios.rom());
             return read_slice_le(rom, p as usize, size);
         }
@@ -1015,14 +1163,38 @@ impl SystemBus<'_> {
             || (G2_DMA_BASE..=G2_DMA_END).contains(&p)
             || (PVR_DMA_BASE..=PVR_DMA_END).contains(&p)
         {
+            if let Some(w) = self.watch.as_deref_mut()
+                && w.record_port_writes
+            {
+                w.total_port_writes += 1;
+                if w.port_writes.len() < w.max_port_writes {
+                    w.port_writes.push((p & !3, val, size as u8));
+                }
+            }
             self.holly.write_u32(p & !3, val);
             return;
         }
         if (GDROM_BASE..=GDROM_END).contains(&p) {
+            if let Some(w) = self.watch.as_deref_mut()
+                && w.record_port_writes
+            {
+                w.total_port_writes += 1;
+                if w.port_writes.len() < w.max_port_writes {
+                    w.port_writes.push((p, val, size as u8));
+                }
+            }
             self.gdrom.write_reg(p - GDROM_BASE, size, val, at, &mut self.holly.irq);
             return;
         }
         if (PVR_REG_BASE..=PVR_REG_END).contains(&p) {
+            if let Some(w) = self.watch.as_deref_mut()
+                && w.record_port_writes
+            {
+                w.total_port_writes += 1;
+                if w.port_writes.len() < w.max_port_writes {
+                    w.port_writes.push((p, val, size as u8));
+                }
+            }
             let off = p - PVR_REG_BASE;
             if off == reg_offset::STARTRENDER {
                 self.telemetry.start_renders += 1;

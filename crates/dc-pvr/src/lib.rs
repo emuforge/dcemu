@@ -383,6 +383,33 @@ impl Pvr {
         PvrRegs { core: self.regs, fog_table: self.fog_table }
     }
 
+    /// Clones all PowerVR2 registers, VRAM, palette, TA/scene, and SPG timing
+    /// state using a fresh [`SoftwarePvrBackend`] synchronized to the current registers.
+    #[must_use]
+    pub fn clone_software(&self) -> Self {
+        let mut backend = Box::new(SoftwarePvrBackend::new());
+        backend.sync_regs(&self.pvr_regs());
+        Self {
+            vram: self.vram.clone(),
+            palette: self.palette,
+            regs: self.regs,
+            fog_table: self.fog_table,
+            ta: self.ta.clone(),
+            scene: self.scene.clone(),
+            yuv: self.yuv.clone(),
+            dirty: self.dirty.clone(),
+            scanline: self.scanline,
+            total_lines: self.total_lines,
+            field_num: self.field_num,
+            line_start_cycle: self.line_start_cycle,
+            last_step_cycle: self.last_step_cycle,
+            pending_render_done_at: self.pending_render_done_at,
+            backend,
+            backend_regs_dirty: false,
+            is_software_backend: true,
+        }
+    }
+
     /// Reads a 32-bit PowerVR2 register (`offset` relative to `0x005F_8000`,
     /// covering core regs `0x000..=0x1FF`, Fog Table `0x200..=0x3FF`, and
     /// Palette RAM `0x1000..=0x1FFF`).

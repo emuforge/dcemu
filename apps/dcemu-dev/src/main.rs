@@ -9,6 +9,9 @@
 //!   console dump for boundary-only `forge-firmware` comparison.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "firmware")]
+mod compare;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -38,7 +41,7 @@ usage:
                      [--tap BTN:FRAME[,BTN:FRAME...]]
                      [--screenshot-at F[,F...]] [--screenshot-dir DIR]
                      [--dump-wav PATH] [--trace-audio]
-                     [--trace-syscalls] [--firmware PATH]
+                     [--trace-syscalls]
                      [--load-state PATH] [--save-state PATH]
   dcemu-dev reload GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
 ";
@@ -55,6 +58,8 @@ fn main() -> ExitCode {
         "reload" => cmd_reload(&args[1..]),
         #[cfg(feature = "firmware")]
         "firmware" => cmd_firmware(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "compare" => cmd_compare(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
     };
     match result {
@@ -84,6 +89,7 @@ struct RunOpts {
     trace_audio: bool,
     taps: Vec<(u16, u64)>,
     trace_syscalls: bool,
+    #[cfg(feature = "firmware")]
     firmware_path: Option<PathBuf>,
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
@@ -108,6 +114,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         trace_audio: false,
         taps: Vec::new(),
         trace_syscalls: false,
+        #[cfg(feature = "firmware")]
         firmware_path: None,
         load_state: None,
         save_state: None,
@@ -261,6 +268,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
                 opts.trace_audio = true;
                 i += 1;
             }
+            #[cfg(feature = "firmware")]
             "--firmware" => {
                 let val = rest.get(i + 1).ok_or("--firmware requires a path")?;
                 opts.firmware_path = Some(PathBuf::from(val));
@@ -317,6 +325,7 @@ fn open_machine(path: &Path, opts: &RunOpts) -> Result<Machine, String> {
         machine.extras.hd_packs = Some(Box::new(packs));
     }
 
+    #[cfg(feature = "firmware")]
     if let Some(fw) = opts.firmware_path.as_deref() {
         let dump = std::fs::read(fw)
             .map_err(|e| format!("failed to read firmware {}: {e}", fw.display()))?;
@@ -599,13 +608,102 @@ fn cmd_firmware(args: &[String]) -> Result<(), String> {
     let dump_path = args.first().ok_or("firmware requires a local BIOS dump path")?;
     let dump = std::fs::read(dump_path)
         .map_err(|e| format!("failed to read local dump {dump_path}: {e}"))?;
-    let known: &[forge_firmware::Known] = &[];
     let _ = dc_bios::vectors::SYSINFO;
-    match forge_firmware::identify(&dump, known) {
+    match forge_firmware::identify(&dump, compare::KNOWN_DUMPS) {
         Ok(name) => println!("identified local dump: {name}"),
         Err(sha1) => println!("local dump sha1 (boundary watch ready): {sha1}"),
     }
     Ok(())
+}
+
+#[cfg(feature = "firmware")]
+fn cmd_compare(args: &[String]) -> Result<(), String> {
+    let game_str = args.first().ok_or("compare requires a GAME path")?;
+    let rest = &args[1..];
+    let mut firmware_path: Option<PathBuf> = None;
+    let mut cmp = compare::CompareArgs {
+        boot_frames: 900,
+        frames: 120,
+        detail: 0,
+        only: None,
+        follow: 5,
+        budget: 10,
+        taps: Vec::new(),
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--firmware" => {
+                let val = rest.get(i + 1).ok_or("--firmware requires a path")?;
+                firmware_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--boot-frames" => {
+                let val = rest.get(i + 1).ok_or("--boot-frames requires a value")?;
+                cmp.boot_frames =
+                    val.parse().map_err(|_| format!("invalid --boot-frames '{val}'"))?;
+                i += 2;
+            }
+            "--frames" | "--plays" => {
+                let val = rest.get(i + 1).ok_or("--frames requires a value")?;
+                cmp.frames = val.parse().map_err(|_| format!("invalid --frames '{val}'"))?;
+                i += 2;
+            }
+            "--detail" => {
+                let val = rest.get(i + 1).ok_or("--detail requires a value")?;
+                cmp.detail = val.parse().map_err(|_| format!("invalid --detail '{val}'"))?;
+                i += 2;
+            }
+            "--only" => {
+                let val = rest.get(i + 1).ok_or("--only requires a hex entry")?;
+                let hex = val.trim_start_matches("0x").trim_start_matches("0X");
+                cmp.only = Some(
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid --only hex '{val}'"))?,
+                );
+                i += 2;
+            }
+            "--follow" => {
+                let val = rest.get(i + 1).ok_or("--follow requires a value")?;
+                cmp.follow = val.parse().map_err(|_| format!("invalid --follow '{val}'"))?;
+                i += 2;
+            }
+            "--budget" => {
+                let val = rest.get(i + 1).ok_or("--budget requires a value")?;
+                cmp.budget = val.parse().map_err(|_| format!("invalid --budget '{val}'"))?;
+                i += 2;
+            }
+            "--tap" => {
+                let val = rest.get(i + 1).ok_or("--tap requires BTN:FRAME")?;
+                for part in val.split(',') {
+                    let (btn_s, frame_s) = part
+                        .trim()
+                        .split_once(':')
+                        .ok_or_else(|| format!("invalid --tap '{part}' (expected BTN:FRAME)"))?;
+                    let mask = match btn_s.to_ascii_uppercase().as_str() {
+                        "START" => controller_buttons::START,
+                        "A" => controller_buttons::A,
+                        "B" => controller_buttons::B,
+                        "X" => controller_buttons::X,
+                        "Y" => controller_buttons::Y,
+                        "UP" => controller_buttons::UP,
+                        "DOWN" => controller_buttons::DOWN,
+                        "LEFT" => controller_buttons::LEFT,
+                        "RIGHT" => controller_buttons::RIGHT,
+                        _ => return Err(format!("unknown button '{btn_s}' in --tap")),
+                    };
+                    let f: u64 = frame_s
+                        .parse()
+                        .map_err(|_| format!("invalid frame '{frame_s}' in --tap"))?;
+                    cmp.taps.push((mask, f));
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown compare option '{other}'")),
+        }
+    }
+    let fw = firmware_path.ok_or("compare requires --firmware PATH")?;
+    compare::run(Path::new(game_str), &fw, &cmp)
 }
 
 /// Minimal zero-dependency uncompressed PNG encoder (valid RFC 2083 + RFC 1950

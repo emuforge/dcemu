@@ -609,6 +609,7 @@ dependencies = [
  "dc-bios",
  "dc-bus",
  "dc-core",
+ "dc-gdrom",
  "dc-hdpacks",
  "dc-pvr",
  "dc-pvr-vk",

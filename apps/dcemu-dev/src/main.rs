@@ -498,11 +498,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             );
         }
         if opts.trace_pvr && f % 30 == 0 {
+            let vk_has_3d = machine
+                .pvr
+                .backend
+                .as_any_mut()
+                .downcast_mut::<VulkanPvrBackend>()
+                .map(|vk| vk.has_3d_frame());
             let r = &machine.pvr.regs;
             let reg = |off: u32| r[(off as usize) >> 2];
             let s = &machine.pvr.scene;
             eprintln!(
-                "pvr f={f:4} rnd={} ta={} yuv={} verts={} tris={} opq={} trn={} pt={} ta_isp=0x{:06X} param=0x{:06X} fbw1=0x{:06X} fbr1=0x{:06X} fbr_ctrl=0x{:08X} vo=0x{:08X} clip=({:?},{:?}) bg={:?}",
+                "pvr f={f:4} rnd={} ta={} yuv={} verts={} tris={} opq={} trn={} pt={} ta_isp=0x{:06X} param=0x{:06X} fbw1=0x{:06X} fbr1=0x{:06X} fbr_ctrl=0x{:08X} vo=0x{:08X} yuv_b=0x{:06X} yuv_c=0x{:08X} txt=0x{:08X} bg_d=0x{:08X}({:.7}) vk3d={:?} clip=({:?},{:?}) bg={:?}",
                 machine.telemetry.start_renders,
                 machine.telemetry.ta_packets,
                 machine.telemetry.yuv_packets,
@@ -517,6 +523,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 reg(dc_pvr::reg_offset::FB_R_SOF1),
                 reg(dc_pvr::reg_offset::FB_R_CTRL),
                 reg(dc_pvr::reg_offset::VO_CONTROL),
+                reg(dc_pvr::reg_offset::TA_YUV_TEX_BASE),
+                reg(dc_pvr::reg_offset::TA_YUV_TEX_CTRL),
+                reg(dc_pvr::reg_offset::TEXT_CONTROL),
+                reg(dc_pvr::reg_offset::ISP_BACKGND_D),
+                s.background.depth,
+                vk_has_3d,
                 s.clip_x,
                 s.clip_y,
                 s.background.clear_color,
@@ -544,8 +556,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                         for &vi in s.indices.iter().skip(g.index_start as usize).take(3) {
                             if let Some(v) = s.vertices.get(vi as usize) {
                                 eprintln!(
-                                    "    v[{vi}] pos=({:.1},{:.1},{:.6}) uv=({:.3},{:.3}) col={:?}",
-                                    v.x, v.y, v.inv_w, v.u, v.v, v.base_color
+                                    "    v[{vi}] pos=({:.1},{:.1},{:.7}[0x{:08X}]) uv=({:.3},{:.3}) col={:?}",
+                                    v.x,
+                                    v.y,
+                                    v.inv_w,
+                                    v.inv_w.to_bits(),
+                                    v.u,
+                                    v.v,
+                                    v.base_color
                                 );
                             }
                         }

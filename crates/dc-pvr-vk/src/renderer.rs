@@ -1111,7 +1111,16 @@ impl VkPvrRenderer {
         {
             max_inv_w = scene.background.depth;
         }
-        let inv_z_scale = 0.9999_f32 / max_inv_w.clamp(1.0, 1.0e6);
+        // Choose an exact power-of-two scale so multiplying `inv_w` and `bg.depth`
+        // only shifts the IEEE-754 exponent with zero mantissa rounding, keeping
+        // close-ULP depth comparisons (e.g. WinCE `1e-6` quads against 28-bit
+        // `ISP_BACKGND_D`) bit-exact on `D32_SFLOAT` depth attachments.
+        let max_clamped = max_inv_w.clamp(1.0, 1.0e6);
+        let exp = (((max_clamped.to_bits() >> 23) & 0xFF) as i32) - 127;
+        let mut inv_z_scale = 0.5_f32.powi(exp + 1);
+        if max_clamped * inv_z_scale > 0.999 {
+            inv_z_scale *= 0.5;
+        }
 
         // Build GPU vertex & index arrays into persistent scratch buffers (zero heap allocs).
         let vp_w = base_w as f32;

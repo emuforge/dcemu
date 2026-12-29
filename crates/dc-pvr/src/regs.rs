@@ -556,10 +556,16 @@ impl PvrRegs {
     }
 
     /// Returns `ISP_BACKGND_D` decoded as an IEEE-754 `f32` (`1/W`).
+    ///
+    /// On PowerVR2 CLX2 hardware, `ISP_BACKGND_D` (`0x005F_8088`) only stores
+    /// the upper 28 bits (`[31:4]`) of the IEEE-754 float; bits `[3:0]` are
+    /// hardwired to zero. WinCE DirectDraw FMV blits rely on this truncation
+    /// (writing `1.0e-6f` = `0x358637BD` to both `ISP_BACKGND_D` and quad
+    /// vertices with `DepthMode::Greater`, passing because `0x358637BD > 0x358637B0`).
     #[inline]
     #[must_use]
     pub fn isp_backgnd_d(&self) -> f32 {
-        let d = f32::from_bits(self.get(reg_offset::ISP_BACKGND_D));
+        let d = f32::from_bits(self.get(reg_offset::ISP_BACKGND_D) & 0xFFFF_FFF0);
         if d.is_finite() { d } else { 0.0 }
     }
 

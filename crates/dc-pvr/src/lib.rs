@@ -496,6 +496,9 @@ impl Pvr {
             return;
         }
 
+        // Hardware `ISP_BACKGND_D` only latches the top 28 bits (`[31:4]`); bits `[3:0]` read as 0.
+        let val = if offset == reg_offset::ISP_BACKGND_D { val & 0xFFFF_FFF0 } else { val };
+
         let idx = (offset as usize) >> 2;
         if let Some(slot) = self.regs.get_mut(idx)
             && *slot != val
@@ -2862,5 +2865,61 @@ mod tests {
             "stashed Buffer A scene must render red even after TA_LIST_INIT for Buffer B, got {:?}",
             &frame.rgba[o..o + 4]
         );
+    }
+
+    #[test]
+    fn isp_backgnd_d_truncates_low_four_bits_for_greater_depth_quads() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // WinCE DirectDraw writes 1.0e-6f (0x358637BD) to both ISP_BACKGND_D and quad vertices
+        // with DepthMode::Greater. Hardware truncates ISP_BACKGND_D to 28 bits (0x358637B0).
+        let raw_1e6 = 1.0e-6f32.to_bits();
+        assert_eq!(raw_1e6, 0x3586_37BD);
+        pvr.write_reg(reg_offset::ISP_BACKGND_D, raw_1e6, &mut irqs);
+        assert_eq!(pvr.read_reg(reg_offset::ISP_BACKGND_D), 0x3586_37B0);
+        assert_eq!(pvr.pvr_regs().isp_backgnd_d().to_bits(), 0x3586_37B0);
+
+        pvr.write_reg(reg_offset::FB_W_CTRL, 1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 4, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_X_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, (1 << 2) | 1, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (15 << 10) | 7, &mut irqs);
+
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        let isp = (DepthMode::Greater as u32) << 29;
+        let tsp = (FogMode::Disabled as u32) << 22;
+        pvr.submit_ta_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut irqs);
+        let mut v = |x: f32, y: f32, eos: bool| {
+            let mut pkt = [0u8; 32];
+            write_u32_le(&mut pkt, 0, (7 << 29) | (u32::from(eos) << 28));
+            write_f32_le(&mut pkt, 4, x);
+            write_f32_le(&mut pkt, 8, y);
+            write_f32_le(&mut pkt, 12, 1.0e-6f32);
+            write_u32_le(&mut pkt, 24, 0xFF00_FF00);
+            pvr.submit_ta_packet(&pkt, &mut irqs);
+        };
+        v(0.0, 0.0, false);
+        v(16.0, 0.0, false);
+        v(0.0, 16.0, false);
+        v(16.0, 16.0, true);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        for y in 0..16 {
+            for x in 0..16 {
+                let o = (y * 16 + x) * 4;
+                assert!(
+                    frame.rgba[o + 1] > 230,
+                    "pixel ({x},{y}) must pass DepthMode::Greater against 28-bit ISP_BACKGND_D, got {:?}",
+                    &frame.rgba[o..o + 4]
+                );
+            }
+        }
     }
 }

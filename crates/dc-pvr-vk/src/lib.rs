@@ -1637,4 +1637,62 @@ mod tests {
             &out.rgba[mid..mid + 4]
         );
     }
+
+    #[test]
+    fn vulkan_wince_1e6_quad_passes_greater_against_28bit_isp_backgnd_d() {
+        let mut backend = match VulkanPvrBackend::try_new(PvrRenderConfig::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping Vulkan test (no Vulkan device available): {e}");
+                return;
+            }
+        };
+
+        let mut vram = vec![0u8; VRAM_SIZE];
+        let palette = [0u32; 1024];
+
+        let mut regs = PvrRegs::default();
+        regs.set(reg_offset::FB_W_CTRL, 0x0000_0001);
+        regs.set(reg_offset::FB_W_LINESTRIDE, 16);
+        regs.set(reg_offset::FB_W_SOF1, 0x0000_0000);
+        regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        regs.set(reg_offset::ISP_BACKGND_D, 1.0e-6f32.to_bits());
+
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&regs, &vram);
+        assert_eq!(scene.background.depth.to_bits(), 0x3586_37B0);
+
+        let green = [0.0, 1.0, 0.0, 1.0];
+        scene.vertices.extend_from_slice(&[
+            SceneVertex { x: 0.0, y: 0.0, inv_w: 1.0e-6, base_color: green, ..Default::default() },
+            SceneVertex { x: 64.0, y: 0.0, inv_w: 1.0e-6, base_color: green, ..Default::default() },
+            SceneVertex {
+                x: 64.0,
+                y: 64.0,
+                inv_w: 1.0e-6,
+                base_color: green,
+                ..Default::default()
+            },
+            SceneVertex { x: 0.0, y: 64.0, inv_w: 1.0e-6, base_color: green, ..Default::default() },
+        ]);
+        scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        let mut params = PolygonParams::default();
+        params.isp.depth_mode = DepthMode::Greater;
+        params.tsp.fog_mode = FogMode::Disabled;
+        scene.opaque.push(SceneDrawGroup { params, index_start: 0, index_count: 6 });
+
+        backend.sync_regs(&regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("render WinCE 1e-6 quad");
+        let mut out = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut out);
+        let mid = (32 * 64 + 32) * 4;
+        assert!(
+            out.rgba[mid + 1] > 230 && out.rgba[mid] < 20,
+            "expected green 1e-6 quad to pass DepthMode::Greater against 28-bit ISP_BACKGND_D, got {:?}",
+            &out.rgba[mid..mid + 4]
+        );
+    }
 }

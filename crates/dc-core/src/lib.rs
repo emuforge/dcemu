@@ -319,8 +319,12 @@ impl Machine {
         self.maple.reset();
         self.gdrom.reset();
         self.bios.reset();
-        // Wire Dreamcast video cable type onto SH-4 BSC PDTRA[9:8].
-        self.cpu.onchip.pdtra = self.power_on.cable.pdtra_bits() << 8;
+        // Wire Dreamcast video cable type onto SH-4 BSC PDTRA[9:8] external inputs,
+        // and couple Port A pins 0 and 1 per Dreamcast motherboard wiring.
+        self.cpu.onchip.pdtra_ext_mask = 0x0300;
+        self.cpu.onchip.pdtra_ext_val = self.power_on.cable.pdtra_bits() << 8;
+        self.cpu.onchip.pdtra_coupled_01 = true;
+        self.cpu.onchip.pdtra = self.cpu.onchip.pdtra_ext_val;
         self.frame_count = 0;
         self.telemetry = MachineTelemetry::default();
         self.ta_word_len = 0;

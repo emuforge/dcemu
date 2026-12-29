@@ -404,9 +404,15 @@ pub fn run(game_path: &Path, firmware_path: &Path, args: &CompareArgs) -> Result
     let region = WatchedDreamcast::infer_region(&id.area_symbols);
 
     // Phase 1: fast-forward the retail Boot ROM IPL with SH-4 JIT + Software PVR
-    // until execution reaches the game's boot binary (`0x8C01_0000+`).
-    let power_on =
-        PowerOn { cpu: CpuMode::Automatic, gpu: GpuMode::Software, region, ..PowerOn::default() };
+    // until execution reaches the game's boot binary (`0x8C01_0000+`). Use Composite
+    // cable so non-VGA games also boot cleanly under the retail BIOS.
+    let power_on = PowerOn {
+        cpu: CpuMode::Automatic,
+        gpu: GpuMode::Software,
+        cable: dc_bus::config::CableType::Composite,
+        region,
+        ..PowerOn::default()
+    };
     let mut boot_machine = Machine::new(power_on, Box::new(SoftwarePvrBackend::new()));
     boot_machine.set_external_bios(Some(dump))?;
     boot_machine.load_disc_source(Box::new(shared_disc.clone()), id)?;

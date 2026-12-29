@@ -301,15 +301,46 @@ impl Machine {
         }
     }
 
+    /// Resolves `Region::Auto` from the mounted disc's `IP.BIN` area symbols
+    /// (`U` -> USA, `J` -> Japan, `E` -> Europe) so region-locked bootstraps
+    /// (such as JP/EU Windows CE `IP.BIN` Bootstrap 1) and Katana games see a
+    /// matching console region in FlashROM Partition 0 and `0x8C00_0070`.
+    fn effective_region(&self) -> Region {
+        if self.power_on.region != Region::Auto {
+            return self.power_on.region;
+        }
+        if let Some(id) = self.gdrom.identity() {
+            let areas = id.area_symbols.to_ascii_uppercase();
+            if areas.contains('U') {
+                return Region::Usa;
+            }
+            if areas.contains('J') {
+                return Region::Japan;
+            }
+            if areas.contains('E') {
+                return Region::Europe;
+            }
+        }
+        Region::Usa
+    }
+
     /// Resets the Dreamcast console to power-on state while preserving persistent
     /// VMU flash images and mounted media.
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.ram.fill(0);
         self.holly.reset();
+        let region = self.effective_region();
+        self.broadcast = match self.power_on.broadcast {
+            Broadcast::Auto => match region {
+                Region::Europe => Broadcast::Pal,
+                Region::Auto | Region::Japan | Region::Usa => Broadcast::Ntsc,
+            },
+            explicit => explicit,
+        };
         self.bios.init_flash(
             &mut self.holly.flash,
-            self.power_on.region,
+            region,
             self.broadcast,
             self.power_on.cable,
             self.power_on.language,

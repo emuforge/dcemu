@@ -75,6 +75,7 @@ struct RunOpts {
     frames: u64,
     cpu: CpuMode,
     gpu: GpuMode,
+    cable: dc_bus::config::CableType,
     scale: u8,
     fxaa: bool,
     anisotropy: u8,
@@ -101,6 +102,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         frames: default_frames,
         cpu: CpuMode::Automatic,
         gpu: GpuMode::Automatic,
+        cable: dc_bus::config::CableType::Vga,
         scale: 1,
         fxaa: false,
         anisotropy: 1,
@@ -146,6 +148,20 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
                     "vk" | "vulkan" => GpuMode::Vulkan,
                     "sw" | "software" => GpuMode::Software,
                     _ => return Err(format!("invalid --gpu '{val}' (expected auto|vk|sw)")),
+                };
+                i += 2;
+            }
+            "--cable" => {
+                let val = rest.get(i + 1).ok_or("--cable requires a value")?;
+                opts.cable = match val.to_ascii_lowercase().as_str() {
+                    "vga" => dc_bus::config::CableType::Vga,
+                    "rgb" => dc_bus::config::CableType::Rgb,
+                    "composite" | "av" => dc_bus::config::CableType::Composite,
+                    _ => {
+                        return Err(format!(
+                            "invalid --cable '{val}' (expected vga|rgb|composite)"
+                        ));
+                    }
                 };
                 i += 2;
             }
@@ -298,7 +314,8 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
 
 fn open_machine(path: &Path, opts: &RunOpts) -> Result<Machine, String> {
     let id = identify_path(path)?;
-    let mut power_on = PowerOn { cpu: opts.cpu, gpu: opts.gpu, ..PowerOn::default() };
+    let mut power_on =
+        PowerOn { cpu: opts.cpu, gpu: opts.gpu, cable: opts.cable, ..PowerOn::default() };
     power_on.render.render_scale = opts.scale;
     power_on.render.fxaa = opts.fxaa;
     power_on.render.anisotropy = opts.anisotropy;

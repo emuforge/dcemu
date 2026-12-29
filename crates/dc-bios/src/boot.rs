@@ -335,6 +335,16 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
     }
     ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()].copy_from_slice(payload);
 
+    // Direct non-WinCE boot skips IP.BIN Bootstrap 1/2 and enters 1ST_READ.BIN
+    // at 0x8C01_0000 with VBR = SP = 0x8C00_F400. Clear the VBR/system work
+    // tail (0x8C00_F400..0x8C00_FFFF) that Bootstrap 2 zeroes before handoff;
+    // otherwise trailing IP.BIN sector-15 title/space padding at 0x8C00_FFF0
+    // (e.g. 0x2020_2020) fools Shinobi's sg library handle table into treating
+    // it as an already-initialized pointer and failing gdFsInit.
+    if !is_wince {
+        ram[0xF400..BOOT_BIN_RAM_OFFSET].fill(0);
+    }
+
     Ok(BootResult {
         pc: if is_wince { IP_BIN_BOOTSTRAP1_PC } else { BOOT_BIN_ENTRY_PC },
         sp: BOOT_INITIAL_SP,

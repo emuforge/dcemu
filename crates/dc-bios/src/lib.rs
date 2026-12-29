@@ -1093,6 +1093,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_non_wince_boot_clears_vbr_and_sg_handle_tail() {
+        // Early Shinobi 1.0x discs pad IP.BIN sector 15 (0x8C00_F800..0x8C00_FFFF)
+        // with title text and ASCII spaces (0x2020_2020). Direct non-WinCE boot
+        // skips IP.BIN Bootstrap 2, so it must zero 0x8C00_F400..0x8C00_FFFF to
+        // keep Shinobi's sg library handle pointer at 0x8C00_FFF0 clear.
+        let payload = [0x09u8, 0x00, 0x0B, 0x00];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &payload);
+        // Fill IP.BIN sector 15 (FAD 45150 + 15) with space padding.
+        disc.sectors.insert(GD_HD_START_FAD + 15, [0x20u8; 2048]);
+
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let booted = boot_disc(&mut disc, &mut ram).expect("boot 1ST_READ.BIN");
+        assert!(!booted.is_wince);
+        assert!(ram[0xF400..0x10000].iter().all(|&b| b == 0));
+        // IP.BIN header at 0x8C00_8000 remains intact.
+        assert!(ram[0x8000..0x8010].starts_with(b"SEGA SEGAKATANA"));
+    }
+
+    #[test]
     fn gdc_reqstat_writes_four_individual_u32_outputs_without_clobbering_adjacent_globals() {
         // WinCE gdrom.dll (e.g. Resident Evil 2) passes four separate u32 output
         // pointers in descending order [0x8C02_6140, 0x8C02_613C, 0x8C02_6138, 0x8C02_6134]

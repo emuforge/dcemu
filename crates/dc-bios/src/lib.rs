@@ -30,8 +30,8 @@ pub use font::{
     ROMFONT_LATIN1_OFFSET, ROMFONT_NONKANJI_OFFSET, ROMFONT_RAW_BYTES, jis_kuten_offset,
 };
 pub use syscall::{
-    GdcState, SyscallContext, build_toc_408, dispatch_syscall, gdc_cmd, install_hle_ram_vectors,
-    stubs, vectors,
+    CddaCommand, GdcState, SyscallContext, build_toc_408, dispatch_syscall, gdc_cmd,
+    install_hle_ram_vectors, stubs, vectors,
 };
 
 use dc_bus::config::{Broadcast, CableType, Language, Region};
@@ -1109,6 +1109,85 @@ mod tests {
         assert!(ram[0xF400..0x10000].iter().all(|&b| b == 0));
         // IP.BIN header at 0x8C00_8000 remains intact.
         assert!(ram[0x8000..0x8010].starts_with(b"SEGA SEGAKATANA"));
+    }
+
+    #[test]
+    fn gdc_play_play2_pause_release_stop_emit_cdda_commands() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0x09, 0x00, 0x0B, 0x00]);
+        disc.tracks.push(TrackEntry {
+            number: 4,
+            start_fad: 50_000,
+            end_fad: 52_000,
+            is_data: false,
+            high_density: true,
+        });
+
+        let p_va = 0x8C02_6000u32;
+        let run_gdc = |bios: &mut Bios,
+                       ram: &mut [u8],
+                       flash: &mut [u8],
+                       disc: &mut SyntheticDisc,
+                       cmd: u32,
+                       params: &[u32]| {
+            for (i, &w) in params.iter().enumerate() {
+                let off = 0x02_6000 + i * 4;
+                ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let mut r = [0u32; 16];
+            r[4] = cmd;
+            r[5] = p_va;
+            r[6] = 0;
+            r[7] = 0;
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram,
+                flash,
+                disc: Some(disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            let id = r[0];
+            // Retire via GET_CMD_STAT so next command can enqueue.
+            r[4] = id;
+            r[5] = 0;
+            r[7] = 1;
+            let mut ctx2 = SyscallContext {
+                r: &mut r,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram,
+                flash,
+                disc: Some(disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx2);
+        };
+
+        run_gdc(&mut bios, &mut ram, &mut flash, &mut disc, gdc_cmd::PLAY, &[4, 4, 0x0F]);
+        assert_eq!(
+            bios.gdc.pending_cdda.take(),
+            Some(CddaCommand::Play { start_fad: 50_000, end_fad: 52_001, repeat: 0x0F })
+        );
+        run_gdc(&mut bios, &mut ram, &mut flash, &mut disc, gdc_cmd::PAUSE, &[]);
+        assert_eq!(bios.gdc.pending_cdda.take(), Some(CddaCommand::Pause));
+        run_gdc(&mut bios, &mut ram, &mut flash, &mut disc, gdc_cmd::RELEASE, &[]);
+        assert_eq!(bios.gdc.pending_cdda.take(), Some(CddaCommand::Resume));
+        run_gdc(&mut bios, &mut ram, &mut flash, &mut disc, gdc_cmd::PLAY2, &[50_100, 51_000, 2]);
+        assert_eq!(
+            bios.gdc.pending_cdda.take(),
+            Some(CddaCommand::Play { start_fad: 50_100, end_fad: 51_000, repeat: 2 })
+        );
+        run_gdc(&mut bios, &mut ram, &mut flash, &mut disc, gdc_cmd::STOP, &[]);
+        assert_eq!(bios.gdc.pending_cdda.take(), Some(CddaCommand::Stop));
     }
 
     #[test]

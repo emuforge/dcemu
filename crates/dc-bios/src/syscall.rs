@@ -88,6 +88,28 @@ pub mod gdc_cmd {
     pub const GET_VERS: u32 = 40;
 }
 
+/// Pending hardware CD-DA control action emitted by BIOS HLE `GDC` audio
+/// syscalls (`PLAY`, `PLAY2`, `PAUSE`, `RELEASE`, `STOP`) for `dc-core` to
+/// forward to `dc-gdrom`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CddaCommand {
+    /// Start CD-DA playback over `[start_fad, end_fad)` with repeat count (`0x0F` = loop).
+    Play {
+        /// First Frame Address Data to play.
+        start_fad: u32,
+        /// Exclusive ending Frame Address Data.
+        end_fad: u32,
+        /// Repeat count nibble (`0x0F` = infinite loop).
+        repeat: u8,
+    },
+    /// Pause active CD-DA playback at the current FAD.
+    Pause,
+    /// Resume paused CD-DA playback from the current FAD.
+    Resume,
+    /// Stop CD-DA playback and return the drive to standby.
+    Stop,
+}
+
 /// GD-ROM BIOS HLE command server state (`0x8C00_00BC`, `r6 == 0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GdcState {
@@ -127,6 +149,8 @@ pub struct GdcState {
     pub stream_offset: u32,
     /// Byte count moved by the most recent `REQ_DMA_TRANS` / `REQ_PIO_TRANS`.
     pub stream_last_chunk: u32,
+    /// Transient CD-DA action drained by `dc-core` right after syscall dispatch.
+    pub pending_cdda: Option<CddaCommand>,
 }
 
 impl Default for GdcState {
@@ -158,6 +182,7 @@ impl GdcState {
             stream_total_bytes: 0,
             stream_offset: 0,
             stream_last_chunk: 0,
+            pending_cdda: None,
         }
     }
 }
@@ -534,7 +559,12 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // boundary never cause spurious TLB faults.
             let param_count: usize = match cmd {
                 gdc_cmd::REQSTAT => 4,
-                gdc_cmd::PIOREAD | gdc_cmd::DMAREAD | gdc_cmd::READ | gdc_cmd::GETSCD => 3,
+                gdc_cmd::PIOREAD
+                | gdc_cmd::DMAREAD
+                | gdc_cmd::READ
+                | gdc_cmd::PLAY
+                | gdc_cmd::PLAY2
+                | gdc_cmd::GETSCD => 3,
                 gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
                 | gdc_cmd::GETTOC
@@ -691,16 +721,50 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
                 }
-                gdc_cmd::PLAY | gdc_cmd::PLAY2 | gdc_cmd::RELEASE => {
+                gdc_cmd::PLAY => {
+                    // params: [start_track, end_track, repeat]
+                    let start_tr = p0 as u8;
+                    let end_tr = p1 as u8;
+                    let repeat = (p2 & 0x0F) as u8;
+                    let range = ctx.disc.as_deref().and_then(|disc| {
+                        let tracks = disc.tracks();
+                        let s = tracks.iter().find(|t| t.number == start_tr)?;
+                        let e = tracks.iter().find(|t| t.number == end_tr).unwrap_or(s);
+                        Some((s.start_fad, e.end_fad.saturating_add(1)))
+                    });
+                    if let Some((start_fad, end_fad)) = range {
+                        bios.gdc.current_fad = start_fad;
+                        bios.gdc.drive_state = 3; // Play
+                        bios.gdc.pending_cdda =
+                            Some(CddaCommand::Play { start_fad, end_fad, repeat });
+                        bios.gdc.last_cmd_status = 2;
+                    } else {
+                        bios.gdc.last_cmd_status = -1;
+                    }
+                }
+                gdc_cmd::PLAY2 => {
+                    // params: [start_fad, end_fad, repeat]
+                    let start_fad = p0 & 0x00FF_FFFF;
+                    let end_fad = p1 & 0x00FF_FFFF;
+                    let repeat = (p2 & 0x0F) as u8;
+                    bios.gdc.current_fad = start_fad;
                     bios.gdc.drive_state = 3; // Play
+                    bios.gdc.pending_cdda = Some(CddaCommand::Play { start_fad, end_fad, repeat });
+                    bios.gdc.last_cmd_status = 2;
+                }
+                gdc_cmd::RELEASE => {
+                    bios.gdc.drive_state = 3; // Play
+                    bios.gdc.pending_cdda = Some(CddaCommand::Resume);
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::PAUSE => {
                     bios.gdc.drive_state = 1; // Pause
+                    bios.gdc.pending_cdda = Some(CddaCommand::Pause);
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::STOP => {
                     bios.gdc.drive_state = 2; // Standby
+                    bios.gdc.pending_cdda = Some(CddaCommand::Stop);
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::SEEK => {

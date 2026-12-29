@@ -915,6 +915,44 @@ impl Gdrom {
         self.cdda_playing
     }
 
+    /// Starts hardware CD-DA playback over `[start_fad, end_fad)` with the given
+    /// Dreamcast GD-ROM repeat count (`0x0F` = loop forever). Used by HLE BIOS
+    /// `GDC PLAY` / `PLAY2` syscalls to drive the same 44.1 kHz CD-DA pipeline
+    /// as direct SPI `CD_PLAY` packets.
+    pub fn start_cdda(&mut self, start_fad: u32, end_fad: u32, repeat: u8) {
+        if end_fad <= start_fad {
+            self.stop_cdda();
+            return;
+        }
+        self.cdda_start_fad = start_fad;
+        self.cdda_end_fad = end_fad;
+        self.cdda_repeat = repeat & 0x0F;
+        self.current_fad = start_fad;
+        self.cdda_sector_frame = 0;
+        self.cdda_sector_loaded = false;
+        self.cdda_playing = true;
+    }
+
+    /// Pauses active CD-DA playback without losing the current FAD position.
+    pub fn pause_cdda(&mut self) {
+        self.cdda_playing = false;
+    }
+
+    /// Resumes paused CD-DA playback from the current FAD position.
+    pub fn resume_cdda(&mut self) {
+        if self.cdda_end_fad > self.cdda_start_fad && self.current_fad < self.cdda_end_fad {
+            self.cdda_playing = true;
+        }
+    }
+
+    /// Stops CD-DA playback and clears buffered sector state.
+    pub fn stop_cdda(&mut self) {
+        self.cdda_playing = false;
+        self.cdda_sector_loaded = false;
+        self.cdda_sector_frame = 0;
+        self.cdda_audio_out.clear();
+    }
+
     /// Returns the drive's current Frame Address Data (`FAD = LBA + 150`).
     #[must_use]
     pub const fn current_fad(&self) -> u32 {

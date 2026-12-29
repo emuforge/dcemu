@@ -14,8 +14,8 @@ use std::path::Path;
 use dc_aica::Aica;
 use dc_bios::boot::BOOT_INITIAL_VBR;
 use dc_bios::{
-    BOOT_INITIAL_FPSCR, BOOT_INITIAL_SP, BOOT_INITIAL_SR, Bios, BootResult, SyscallContext,
-    boot_disc, install_hle_ram_vectors, load_elf,
+    BOOT_INITIAL_FPSCR, BOOT_INITIAL_SP, BOOT_INITIAL_SR, Bios, BootResult, CddaCommand,
+    SyscallContext, boot_disc, install_hle_ram_vectors, load_elf,
 };
 use dc_bus::clock::{SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
 use dc_bus::config::{Broadcast, CpuMode, GpuMode, PowerOn, PvrRenderConfig, Region};
@@ -1356,7 +1356,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
             };
 
             let pr = cpu.pr;
-            let (tlb_fault, raise_gdrom_dma_irq) = {
+            let (tlb_fault, raise_gdrom_dma_irq, pending_cdda) = {
                 let mut translate = |va: u32, is_write: bool| -> Result<u32, ()> {
                     match cpu.translate_va(va, is_write) {
                         Ok(phys) => Ok(phys),
@@ -1366,6 +1366,13 @@ impl forge_sh4::Bus for SystemBus<'_> {
                         }
                     }
                 };
+                if syscall == BiosSyscall::GdromMisc {
+                    if self.gdrom.is_cdda_playing() {
+                        self.bios.gdc.current_fad = self.gdrom.current_fad();
+                    } else if self.bios.gdc.drive_state == 3 {
+                        self.bios.gdc.drive_state = 2;
+                    }
+                }
                 let mut ctx = SyscallContext {
                     r: &mut regs,
                     pc,
@@ -1378,7 +1385,7 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     raise_gdrom_dma_irq: false,
                 };
                 self.bios.handle_syscall(syscall, &mut ctx);
-                (ctx.tlb_fault, ctx.raise_gdrom_dma_irq)
+                (ctx.tlb_fault, ctx.raise_gdrom_dma_irq, self.bios.gdc.pending_cdda.take())
             };
 
             if tlb_fault {
@@ -1386,6 +1393,17 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     cpu.raise_mmu_fault(fault, pc);
                 }
                 return true;
+            }
+
+            if let Some(cdda) = pending_cdda {
+                match cdda {
+                    CddaCommand::Play { start_fad, end_fad, repeat } => {
+                        self.gdrom.start_cdda(start_fad, end_fad, repeat);
+                    }
+                    CddaCommand::Pause => self.gdrom.pause_cdda(),
+                    CddaCommand::Resume => self.gdrom.resume_cdda(),
+                    CddaCommand::Stop => self.gdrom.stop_cdda(),
+                }
             }
 
             if raise_gdrom_dma_irq && syscall == BiosSyscall::GdromMisc && r7 == 6 {

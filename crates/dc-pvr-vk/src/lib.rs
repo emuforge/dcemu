@@ -32,7 +32,8 @@ use dc_bus::config::PvrRenderConfig;
 use dc_bus::extras::ExtraHooks;
 use dc_bus::traits::{PvrBackend, PvrFrame};
 use dc_pvr::{
-    PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, scanout_display_rgba,
+    PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, reg_offset,
+    scanout_display_rgba,
 };
 
 use crate::renderer::{PendingVramWriteback, VkPvrRenderer};
@@ -46,6 +47,10 @@ pub struct VulkanPvrBackend {
     regs: PvrRegs,
     ta: TaParser,
     scene: PvrScene,
+    /// `TA_ISP_BASE` associated with `scene` for double-buffered `PARAM_BASE` matching.
+    active_ta_isp_base: u32,
+    /// Completed scenes stashed on `TA_LIST_INIT` keyed by `TA_ISP_BASE`.
+    stashed_scenes: Vec<(u32, PvrScene)>,
     tex_cache: TextureCache,
     dirty: VramDirtyTracker,
     last_palette_sub_hashes: [u64; 64],
@@ -86,6 +91,8 @@ impl VulkanPvrBackend {
             regs: PvrRegs::default(),
             ta: TaParser::new(),
             scene: PvrScene::new(),
+            active_ta_isp_base: 0,
+            stashed_scenes: Vec::new(),
             tex_cache: TextureCache::new(),
             dirty: VramDirtyTracker::new(),
             last_palette_sub_hashes: [0; 64],
@@ -239,8 +246,24 @@ impl VulkanPvrBackend {
         self.palette_dirty = true;
     }
 
-    /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
+    /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`),
+    /// stashing any completed scene keyed by its `TA_ISP_BASE` for double-buffered
+    /// `PARAM_BASE` rendering.
     pub fn list_init(&mut self) {
+        let new_base = self.regs.get(reg_offset::TA_ISP_BASE) & 0x007F_FFFC;
+        if new_base != self.active_ta_isp_base && self.scene.has_geometry() {
+            let finished = std::mem::take(&mut self.scene);
+            let base = self.active_ta_isp_base;
+            if let Some(pos) = self.stashed_scenes.iter().position(|(b, _)| *b == base) {
+                self.stashed_scenes.remove(pos);
+            }
+            if self.stashed_scenes.len() >= 8 {
+                self.stashed_scenes.remove(0);
+            }
+            self.stashed_scenes.push((base, finished));
+        }
+        self.stashed_scenes.retain(|(b, _)| *b != new_base);
+        self.active_ta_isp_base = new_base;
         self.ta.list_init(&mut self.scene);
     }
 
@@ -251,6 +274,7 @@ impl VulkanPvrBackend {
 
     /// Invalidates decoded CPU and GPU texture caches (e.g., on savestate restore).
     pub fn invalidate_caches(&mut self) {
+        self.stashed_scenes.clear();
         self.dirty.invalidate_all();
         self.tex_cache.clear();
         self.last_palette_sub_hashes.fill(0);
@@ -519,11 +543,27 @@ impl PvrBackend for VulkanPvrBackend {
             self.check_palette_hash(palette);
             self.palette_dirty = false;
         }
-        self.scene.populate_render_state(&self.regs, vram);
+        let param_base = self.regs.get(reg_offset::PARAM_BASE) & 0x007F_FFFC;
+        let use_stashed = param_base != self.active_ta_isp_base
+            && self.stashed_scenes.iter().any(|(b, _)| *b == param_base);
+        let target_scene: &mut PvrScene = if use_stashed {
+            self.stashed_scenes
+                .iter_mut()
+                .find(|(b, _)| *b == param_base)
+                .map_or(&mut self.scene, |(_, s)| s)
+        } else {
+            &mut self.scene
+        };
+        target_scene.populate_render_state(&self.regs, vram);
+        let target_fb_w_64bit = target_scene.fb_w_64bit;
+        let target_fb_w_sof1 = target_scene.fb_w_sof1;
+        let target_overlaps = self
+            .pending_writeback
+            .is_some_and(|pending| pending.scene_samples_overlap(target_scene));
         if let Some(pending) = self.pending_writeback {
-            let needs_flush = self.scene.fb_w_64bit
-                || pending.scene_samples_overlap(&self.scene)
-                || (pending.fb_w_sof1 != self.scene.fb_w_sof1
+            let needs_flush = target_fb_w_64bit
+                || target_overlaps
+                || (pending.fb_w_sof1 != target_fb_w_sof1
                     && !self.is_likely_display_target(&pending));
             if needs_flush {
                 self.flush_vram_writeback(vram);
@@ -532,8 +572,16 @@ impl PvrBackend for VulkanPvrBackend {
             }
         }
         let mut render_extras = RenderExtras::from_hooks(extras);
+        let render_scene_ref: &PvrScene = if use_stashed {
+            self.stashed_scenes
+                .iter()
+                .find(|(b, _)| *b == param_base)
+                .map_or(&self.scene, |(_, s)| s)
+        } else {
+            &self.scene
+        };
         if let Ok(pending) = self.renderer.render_scene_with_extras(
-            &self.scene,
+            render_scene_ref,
             self.config,
             vram,
             palette,

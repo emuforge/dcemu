@@ -301,6 +301,12 @@ pub struct Pvr {
     pub ta: TaParser,
     /// Canonical parsed scene built by `ta` (shared with software or Vulkan backends).
     pub scene: PvrScene,
+    /// `TA_ISP_BASE` address (masked to 8 MiB VRAM) associated with the active `scene`.
+    active_ta_isp_base: u32,
+    /// Completed scenes stashed on `TA_LIST_INIT` keyed by `TA_ISP_BASE` so
+    /// double-buffered Kamui/Katana games that call `TA_LIST_INIT` for buffer B
+    /// before `STARTRENDER` for buffer A (`PARAM_BASE`) render buffer A intact.
+    stashed_scenes: Vec<(u32, PvrScene)>,
     /// Hardware YUV420/YUV422 macroblock converter (`0x1080_0000`).
     pub yuv: YuvConverter,
     /// Page-level VRAM and Palette RAM dirty tracker.
@@ -337,6 +343,8 @@ impl Pvr {
             fog_table: [0; 128],
             ta: TaParser::new(),
             scene: PvrScene::new(),
+            active_ta_isp_base: 0,
+            stashed_scenes: Vec::new(),
             yuv: YuvConverter::new(),
             dirty: VramDirtyTracker::new(),
             scanline: 0,
@@ -362,6 +370,8 @@ impl Pvr {
         self.regs = defaults.core;
         self.fog_table = defaults.fog_table;
         self.ta.list_init(&mut self.scene);
+        self.active_ta_isp_base = 0;
+        self.stashed_scenes.clear();
         self.yuv.reset();
         self.dirty.invalidate_all();
         self.scanline = 0;
@@ -396,6 +406,8 @@ impl Pvr {
             fog_table: self.fog_table,
             ta: self.ta.clone(),
             scene: self.scene.clone(),
+            active_ta_isp_base: self.active_ta_isp_base,
+            stashed_scenes: self.stashed_scenes.clone(),
             yuv: self.yuv.clone(),
             dirty: self.dirty.clone(),
             scanline: self.scanline,
@@ -505,6 +517,8 @@ impl Pvr {
                 if (val & 2) != 0 {
                     // Bit 1: Core / ISP / TSP soft reset.
                     self.scene.clear();
+                    self.stashed_scenes.clear();
+                    self.backend.invalidate_caches();
                     self.backend.list_init();
                 }
             }
@@ -537,12 +551,26 @@ impl Pvr {
             }
             reg_offset::TA_LIST_INIT => {
                 if (val & 0x8000_0000) != 0 {
+                    let new_isp_base =
+                        self.regs[(reg_offset::TA_ISP_BASE as usize) >> 2] & 0x007F_FFFC;
                     self.regs[(reg_offset::TA_NEXT_OPB as usize) >> 2] =
                         self.regs[(reg_offset::TA_OL_BASE as usize) >> 2] & 0x007F_FFE0;
-                    self.regs[(reg_offset::TA_ITP_CURRENT as usize) >> 2] =
-                        self.regs[(reg_offset::TA_ISP_BASE as usize) >> 2] & 0x007F_FFFC;
+                    self.regs[(reg_offset::TA_ITP_CURRENT as usize) >> 2] = new_isp_base;
                     self.backend_regs_dirty = true;
+                    // On hardware, TA_LIST_INIT starts binning into `new_isp_base`,
+                    // overwriting any prior scene at `new_isp_base` while leaving
+                    // completed double-buffered scenes at other `TA_ISP_BASE` addresses
+                    // intact for `STARTRENDER` (`PARAM_BASE`).
+                    if new_isp_base != self.active_ta_isp_base && self.scene.has_geometry() {
+                        let finished = std::mem::take(&mut self.scene);
+                        self.stash_completed_scene(self.active_ta_isp_base, finished);
+                    }
+                    self.stashed_scenes.retain(|(b, _)| *b != new_isp_base);
+                    self.active_ta_isp_base = new_isp_base;
                     self.ta.list_init(&mut self.scene);
+                    // Sync registers before backend.list_init so VulkanPvrBackend sees
+                    // the updated TA_ISP_BASE when stashing its own double-buffered scene.
+                    self.sync_backend_regs_if_dirty();
                     self.backend.list_init();
                 }
             }
@@ -571,16 +599,39 @@ impl Pvr {
                 self.sync_backend_regs_if_dirty();
                 if self.is_software_backend {
                     let regs_snap = self.pvr_regs();
-                    self.scene.populate_render_state(&regs_snap, &self.vram);
+                    let param_base =
+                        self.regs[(reg_offset::PARAM_BASE as usize) >> 2] & 0x007F_FFFC;
+                    let use_stashed = param_base != self.active_ta_isp_base
+                        && self.stashed_scenes.iter().any(|(b, _)| *b == param_base);
                     let mut render_extras = RenderExtras::from_hooks(extras);
-                    if let Some(sw) = self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
-                    {
-                        sw.render_scene_with_extras(
-                            &self.scene,
-                            &mut self.vram,
-                            &self.palette,
-                            &mut render_extras,
-                        );
+                    if use_stashed {
+                        if let Some((_, stashed)) =
+                            self.stashed_scenes.iter_mut().find(|(b, _)| *b == param_base)
+                        {
+                            stashed.populate_render_state(&regs_snap, &self.vram);
+                            if let Some(sw) =
+                                self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
+                            {
+                                sw.render_scene_with_extras(
+                                    stashed,
+                                    &mut self.vram,
+                                    &self.palette,
+                                    &mut render_extras,
+                                );
+                            }
+                        }
+                    } else {
+                        self.scene.populate_render_state(&regs_snap, &self.vram);
+                        if let Some(sw) =
+                            self.backend.as_any_mut().downcast_mut::<SoftwarePvrBackend>()
+                        {
+                            sw.render_scene_with_extras(
+                                &self.scene,
+                                &mut self.vram,
+                                &self.palette,
+                                &mut render_extras,
+                            );
+                        }
                     }
                 } else {
                     self.backend.start_render_with_extras(&mut self.vram, &self.palette, extras);
@@ -598,6 +649,16 @@ impl Pvr {
             }
             _ => {}
         }
+    }
+
+    fn stash_completed_scene(&mut self, isp_base: u32, scene: PvrScene) {
+        if let Some(pos) = self.stashed_scenes.iter().position(|(b, _)| *b == isp_base) {
+            self.stashed_scenes.remove(pos);
+        }
+        if self.stashed_scenes.len() >= 8 {
+            self.stashed_scenes.remove(0);
+        }
+        self.stashed_scenes.push((isp_base, scene));
     }
 
     /// Writes a 32-bit entry into Palette RAM (`0x005F_9000..=0x005F_9FFF`) and
@@ -2739,6 +2800,58 @@ mod tests {
         assert!(
             px1[0] > 210 && px1[1] > 210 && px1[2] > 210,
             "frame 1 must invalidate backend texture cache for partial YUV grid, got {px1:?}"
+        );
+    }
+
+    #[test]
+    fn double_buffered_ta_list_init_before_startrender_preserves_param_base_scene() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        pvr.write_reg(reg_offset::FB_W_CTRL, 1, &mut irqs); // RGB565
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, 4, &mut irqs); // 32 bytes = 16 px
+        pvr.write_reg(reg_offset::FB_W_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_X_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 15 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, (1 << 2) | 1, &mut irqs); // RGB565 + enable
+        pvr.write_reg(reg_offset::FB_R_SOF1, 0x0020_0000, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (15 << 10) | 7, &mut irqs);
+
+        // Buffer A at TA_ISP_BASE = 0x0000_0000: submit a bright red opaque quad.
+        pvr.write_reg(reg_offset::TA_ISP_BASE, 0x0000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        let isp = (DepthMode::Always as u32) << 29;
+        let tsp = (FogMode::Disabled as u32) << 22;
+        pvr.submit_ta_packet(&make_poly_global_32(ListType::Opaque, 0, isp, tsp, 0), &mut irqs);
+        let mut v = |x: f32, y: f32, eos: bool| {
+            let mut pkt = [0u8; 32];
+            write_u32_le(&mut pkt, 0, (7 << 29) | (u32::from(eos) << 28));
+            write_f32_le(&mut pkt, 4, x);
+            write_f32_le(&mut pkt, 8, y);
+            write_f32_le(&mut pkt, 12, 0.5);
+            write_u32_le(&mut pkt, 24, 0xFFFF_0000); // bright red
+            pvr.submit_ta_packet(&pkt, &mut irqs);
+        };
+        v(0.0, 0.0, false);
+        v(16.0, 0.0, false);
+        v(0.0, 16.0, false);
+        v(16.0, 16.0, true);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        // Double-buffered Kamui pattern: immediately issue TA_LIST_INIT for Buffer B
+        // (0x0040_0000) BEFORE issuing STARTRENDER for Buffer A (PARAM_BASE = 0x0000_0000).
+        pvr.write_reg(reg_offset::TA_ISP_BASE, 0x0040_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::PARAM_BASE, 0x0000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        let o = (8 * 16 + 8) * 4;
+        assert!(
+            frame.rgba[o] > 200 && frame.rgba[o + 1] < 20 && frame.rgba[o + 2] < 20,
+            "stashed Buffer A scene must render red even after TA_LIST_INIT for Buffer B, got {:?}",
+            &frame.rgba[o..o + 4]
         );
     }
 }

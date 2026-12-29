@@ -743,6 +743,16 @@ impl Default for PvrScene {
 }
 
 impl PvrScene {
+    /// Returns `true` when at least one triangle or modifier volume has been
+    /// binned into this scene.
+    #[inline]
+    #[must_use]
+    pub fn has_geometry(&self) -> bool {
+        !self.indices.is_empty()
+            || !self.opaque_modifiers.is_empty()
+            || !self.trans_modifiers.is_empty()
+    }
+
     /// Creates an empty scene with default render parameters.
     #[must_use]
     pub fn new() -> Self {

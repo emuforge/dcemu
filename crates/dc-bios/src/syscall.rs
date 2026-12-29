@@ -755,13 +755,35 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     let session = p0;
                     if let Some(disc) = ctx.disc.as_deref() {
                         let tracks = disc.tracks();
+                        // Partition tracks into sessions by HD transition or >1000-sector
+                        // multi-session lead-out/lead-in gap (matches GD-ROM SPI REQ_SES).
+                        let mut sessions: Vec<(u8, u32, u32)> = Vec::new();
+                        if !tracks.is_empty() {
+                            let mut first_tr = tracks[0].number;
+                            let mut start_fad = tracks[0].start_fad;
+                            let mut prev_end = tracks[0].end_fad;
+                            let mut prev_hd = tracks[0].high_density;
+                            for t in &tracks[1..] {
+                                if t.high_density != prev_hd
+                                    || t.start_fad.saturating_sub(prev_end) > 1000
+                                {
+                                    sessions.push((first_tr, start_fad, prev_end));
+                                    first_tr = t.number;
+                                    start_fad = t.start_fad;
+                                }
+                                prev_end = t.end_fad;
+                                prev_hd = t.high_density;
+                            }
+                            sessions.push((first_tr, start_fad, prev_end));
+                        }
                         let (track_or_cnt, fad) = if session == 0 {
-                            let sessions = if disc.kind() == DiscKind::GdRom { 2u8 } else { 1u8 };
-                            let lead_out = tracks.last().map_or(549_300, |t| t.end_fad);
-                            (sessions, lead_out)
-                        } else if session == 2 && disc.kind() == DiscKind::GdRom {
-                            let hd = tracks.iter().find(|t| t.high_density);
-                            (hd.map_or(3, |t| t.number), hd.map_or(45_150, |t| t.start_fad))
+                            let count = sessions.len().max(1) as u8;
+                            let lead_out = sessions.last().map_or(549_300, |s| s.2);
+                            (count, lead_out)
+                        } else if let Some(&(tr, sfad, _)) =
+                            sessions.get((session as usize).saturating_sub(1))
+                        {
+                            (tr, sfad)
                         } else {
                             let first = tracks.first();
                             (first.map_or(1, |t| t.number), first.map_or(150, |t| t.start_fad))

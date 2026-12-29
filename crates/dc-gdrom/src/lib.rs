@@ -40,6 +40,9 @@ pub struct ForgeDiscSource {
     disc: Disc,
     tracks: Vec<TrackEntry>,
     sessions: Vec<Session>,
+    /// Optional multi-session MIL-CD LBA shift restored when a Redump `CHT2` CHD
+    /// omits the Orange Book Session 1->2 lead-out/lead-in gap (`(shifted_start_lba, gap)`).
+    milcd_session2_shift: Option<(u32, u32)>,
 }
 
 impl ForgeDiscSource {
@@ -160,10 +163,14 @@ impl ForgeDiscSource {
     }
 
     /// Wraps an opened [`forge_disc::Disc`] and converts its TOC into [`TrackEntry`] records.
+    ///
+    /// For multi-session MIL-CD images packed as `CHT2` CHDs (where `chdman createcd` omits the
+    /// Orange Book Session 1->2 gap), inspects the Session 2 `IP.BIN` + ISO 9660 PVD root
+    /// directory self-entry (`.`) to restore the exact physical Session 2 FAD shift.
     #[must_use]
-    pub fn new(disc: Disc) -> Self {
+    pub fn new(mut disc: Disc) -> Self {
         let is_gd = disc.is_gdrom();
-        let tracks = disc
+        let mut tracks: Vec<TrackEntry> = disc
             .tracks()
             .iter()
             .map(|t| TrackEntry {
@@ -174,8 +181,47 @@ impl ForgeDiscSource {
                 high_density: is_gd && t.start >= GD_HD_START_LBA,
             })
             .collect();
-        let sessions = disc.sessions().to_vec();
-        Self { disc, tracks, sessions }
+        let mut sessions = disc.sessions().to_vec();
+        let mut milcd_session2_shift = None;
+
+        if !is_gd
+            && tracks.len() >= 2
+            && let Some(last) = tracks.last().copied()
+            && let Some(prev) = tracks.get(tracks.len() - 2).copied()
+            && last.is_data
+            && !prev.is_data
+            && last.start_fad.saturating_sub(prev.end_fad) < 1000
+            && let Some(raw_lba) = last.start_fad.checked_sub(150)
+            && let Some(gap) = detect_milcd_session_gap(&mut disc, raw_lba)
+        {
+            let shifted_start_lba = raw_lba.saturating_add(gap);
+            if let Some(t) = tracks.last_mut() {
+                t.start_fad = t.start_fad.saturating_add(gap);
+                t.end_fad = t.end_fad.saturating_add(gap);
+            }
+            milcd_session2_shift = Some((shifted_start_lba, gap));
+            // Reflect the two MIL-CD sessions in metadata as well.
+            if sessions.len() <= 1 {
+                sessions = vec![
+                    Session {
+                        number: 1,
+                        first_track: tracks[0].number,
+                        last_track: prev.number,
+                        start: tracks[0].start_fad.saturating_sub(150),
+                        end: prev.end_fad.saturating_sub(150),
+                    },
+                    Session {
+                        number: 2,
+                        first_track: last.number,
+                        last_track: last.number,
+                        start: shifted_start_lba,
+                        end: last.end_fad.saturating_add(gap).saturating_sub(150),
+                    },
+                ];
+            }
+        }
+
+        Self { disc, tracks, sessions, milcd_session2_shift }
     }
 
     /// Returns the underlying `forge-disc` session descriptors.
@@ -203,16 +249,71 @@ impl DiscSource for ForgeDiscSource {
     }
 
     fn read_sector_raw(&mut self, fad: u32, out: &mut [u8; 2352]) -> Result<(), String> {
-        let lba = fad.checked_sub(150).ok_or_else(|| format!("FAD {fad} before lead-in"))?;
+        let mut lba = fad.checked_sub(150).ok_or_else(|| format!("FAD {fad} before lead-in"))?;
+        if let Some((start_lba, gap)) = self.milcd_session2_shift
+            && lba >= start_lba
+        {
+            lba -= gap;
+        }
         self.disc.read(lba, out).map_err(|e| format!("sector read failed at FAD {fad}: {e}"))
     }
 
     fn read_sector_data(&mut self, fad: u32, out: &mut [u8; 2048]) -> Result<(), String> {
-        let lba = fad.checked_sub(150).ok_or_else(|| format!("FAD {fad} before lead-in"))?;
+        let mut lba = fad.checked_sub(150).ok_or_else(|| format!("FAD {fad} before lead-in"))?;
+        if let Some((start_lba, gap)) = self.milcd_session2_shift
+            && lba >= start_lba
+        {
+            lba -= gap;
+        }
         self.disc
             .read_user_sector(lba, out)
             .map_err(|e| format!("data sector read failed at FAD {fad}: {e}"))
     }
+}
+
+/// Detects an omitted Orange Book MIL-CD multi-session gap in a `CHT2` CHD by
+/// verifying `SEGA SEGAKATANA` at `raw_lba`, reading `root_lba` from the ISO 9660
+/// PVD at `raw_lba + 16`, and locating the root directory's `.` self-entry
+/// (`extent_lba == root_lba`) inside `raw_lba + 17..raw_lba + 128`.
+fn detect_milcd_session_gap(disc: &mut Disc, raw_lba: u32) -> Option<u32> {
+    let mut ip = [0u8; 2048];
+    disc.read_user_sector(raw_lba, &mut ip).ok()?;
+    if !ip.starts_with(b"SEGA SEGAKATANA") {
+        return None;
+    }
+    let mut pvd = [0u8; 2048];
+    disc.read_user_sector(raw_lba.checked_add(16)?, &mut pvd).ok()?;
+    if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
+        return None;
+    }
+    let root_lba = u32::from_le_bytes([pvd[158], pvd[159], pvd[160], pvd[161]]);
+    if root_lba <= raw_lba.saturating_add(1000) {
+        return None;
+    }
+    let mut sec = [0u8; 2048];
+    for delta in 17..128u32 {
+        let candidate_raw = raw_lba.checked_add(delta)?;
+        if disc.read_user_sector(candidate_raw, &mut sec).is_err() {
+            break;
+        }
+        // ISO 9660 root directory always starts with the `.` self-entry:
+        // rec_len >= 34, flags bit 1 (directory) set, name_len == 1, name == 0x00,
+        // and extent_lba == root_lba.
+        let rec_len = sec[0];
+        let flags = sec[25];
+        let name_len = sec[32];
+        let name0 = sec[33];
+        let ext_lba = u32::from_le_bytes([sec[2], sec[3], sec[4], sec[5]]);
+        if rec_len >= 34
+            && (flags & 0x02) != 0
+            && name_len == 1
+            && name0 == 0
+            && ext_lba == root_lba
+        {
+            return root_lba.checked_sub(candidate_raw);
+        }
+    }
+    None
 }
 
 /// Cloneable shared [`DiscSource`] backed by `Arc<Mutex<...>>` so developer

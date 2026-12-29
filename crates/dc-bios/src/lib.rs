@@ -1263,4 +1263,96 @@ mod tests {
         }
         assert_ne!(regs[0], 0, "GETSCD must succeed once prior handle is retired");
     }
+
+    #[test]
+    fn gdc_getses_reports_two_sessions_for_multisession_milcd() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = SyntheticDisc {
+            kind: DiscKind::CdRom,
+            tracks: vec![
+                TrackEntry {
+                    number: 1,
+                    start_fad: 150,
+                    end_fad: 2586,
+                    is_data: false,
+                    high_density: false,
+                },
+                TrackEntry {
+                    number: 2,
+                    start_fad: 13_986,
+                    end_fad: 15_250,
+                    is_data: true,
+                    high_density: false,
+                },
+            ],
+            sectors: std::collections::BTreeMap::new(),
+        };
+
+        let call_getses = |bios: &mut Bios,
+                           ram: &mut [u8],
+                           flash: &mut [u8],
+                           disc: &mut SyntheticDisc,
+                           session: u32,
+                           out_off: usize| {
+            let params_off = 0x2_0000usize;
+            ram[params_off..params_off + 4].copy_from_slice(&session.to_le_bytes());
+            ram[params_off + 4..params_off + 8]
+                .copy_from_slice(&((0x8C00_0000u32 + out_off as u32).to_le_bytes()));
+            let mut regs = [0u32; 16];
+            regs[4] = gdc_cmd::GETSES;
+            regs[5] = 0x8C02_0000;
+            regs[6] = 0;
+            regs[7] = 0;
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram,
+                flash,
+                disc: Some(disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+            let cmd_id = regs[0];
+            assert_ne!(cmd_id, 0);
+            // Retire handle via GET_CMD_STAT
+            let mut r2 = [0u32; 16];
+            r2[4] = cmd_id;
+            r2[5] = 0x8C02_0100;
+            r2[6] = 0;
+            r2[7] = 1;
+            let mut ctx2 = SyscallContext {
+                r: &mut r2,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram,
+                flash,
+                disc: Some(disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx2);
+        };
+
+        // Session 0 -> 2 sessions total, lead-out = 15250
+        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 0, 0x2_0200);
+        assert_eq!(ram[0x2_0202], 2);
+        let lead_out = (u32::from(ram[0x2_0203]) << 16)
+            | (u32::from(ram[0x2_0204]) << 8)
+            | u32::from(ram[0x2_0205]);
+        assert_eq!(lead_out, 15_250);
+
+        // Session 2 -> Track 2 at FAD 13986
+        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 2, 0x2_0220);
+        assert_eq!(ram[0x2_0222], 2);
+        let ses2_fad = (u32::from(ram[0x2_0223]) << 16)
+            | (u32::from(ram[0x2_0224]) << 8)
+            | u32::from(ram[0x2_0225]);
+        assert_eq!(ses2_fad, 13_986);
+    }
 }

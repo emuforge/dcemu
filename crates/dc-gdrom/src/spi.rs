@@ -300,40 +300,41 @@ pub fn build_session_info(
 /// Extracts the requested byte fields of a raw 2,352-byte sector according to `CD_READ`
 /// `expected_sec_type` (`pkt[1][3:1]`) and `data_select` (`pkt[1][7:4]`).
 ///
-/// Bit layout of `data_select`:
-/// - `bit 3` (`0x8`): Sync (12 bytes)
-/// - `bit 2` (`0x4`): Header (4 bytes)
-/// - `bit 1` (`0x2`): Mode 2 Subheader (8 bytes)
-/// - `bit 0` (`0x1`): User data (2048B Mode 1 / Mode 2 Form 1, or 2324B Mode 2 Form 2)
+/// Bit layout of `data_select` (`pkt[1][7:4]`, matching Sega GD-ROM SPI and
+/// `cd_read_sec_part_t >> 12`):
+/// - `bit 3` (`0x8`, `pkt[1] & 0x80`): Header (4 bytes: M, S, F, Mode)
+/// - `bit 2` (`0x4`, `pkt[1] & 0x40`): Mode 2 Subheader (8 bytes)
+/// - `bit 1` (`0x2`, `pkt[1] & 0x20`): User data (`CDROM_READ_DATA_AREA`: 2048B Mode 1 /
+///   Mode 2 Form 1, or 2324B Mode 2 Form 2)
+/// - `bit 0` (`0x1`, `pkt[1] & 0x10`): Other / whole raw sector (`CDROM_READ_WHOLE_SECTOR`:
+///   full 2,352-byte sector including sync and EDC/ECC)
 ///
-/// Full raw CD-DA (`expected_sec_type == 1`) or `data_select == 0xF` appends all 2,352 bytes.
+/// Full raw CD-DA (`expected_sec_type == 1`), `data_select == 0xF`, or `data_select & 0x1`
+/// appends all 2,352 bytes.
 pub fn extract_sector_fields(
     raw: &[u8; 2352],
     expected_sec_type: u8,
     data_select: u8,
     out: &mut Vec<u8>,
 ) {
-    // CD-DA or full raw sector (sync + header + subheader + data).
-    if expected_sec_type == 1 || data_select == 0x0F {
+    // CD-DA or whole raw sector (0x10 / 0xF0: sync + header + subheader + data + EDC/ECC).
+    if expected_sec_type == 1 || (data_select & 0x01) != 0 {
         out.extend_from_slice(raw);
         return;
     }
 
-    let sel = if data_select == 0 { 0x01 } else { data_select };
+    let sel = if data_select == 0 { 0x02 } else { data_select };
     let mode = raw[15];
     let is_mode2 = matches!(expected_sec_type, 3..=5) || (expected_sec_type == 0 && mode == 2);
     let is_form2 = expected_sec_type == 5 || (is_mode2 && (raw[18] & 0x20) != 0);
 
     if (sel & 0x08) != 0 {
-        out.extend_from_slice(&raw[0..12]);
-    }
-    if (sel & 0x04) != 0 {
         out.extend_from_slice(&raw[12..16]);
     }
-    if (sel & 0x02) != 0 && is_mode2 {
+    if (sel & 0x04) != 0 && is_mode2 {
         out.extend_from_slice(&raw[16..24]);
     }
-    if (sel & 0x01) != 0 {
+    if (sel & 0x02) != 0 {
         if is_mode2 {
             if is_form2 {
                 out.extend_from_slice(&raw[24..24 + 2324]);
@@ -349,22 +350,19 @@ pub fn extract_sector_fields(
 /// Returns the expected byte size per sector for a `CD_READ` transfer.
 #[must_use]
 pub const fn sector_transfer_size(expected_sec_type: u8, data_select: u8) -> usize {
-    if expected_sec_type == 1 || data_select == 0x0F {
+    if expected_sec_type == 1 || (data_select & 0x01) != 0 {
         return 2352;
     }
-    let sel = if data_select == 0 { 0x01 } else { data_select };
+    let sel = if data_select == 0 { 0x02 } else { data_select };
     let is_mode2 = matches!(expected_sec_type, 3..=5);
     let mut size = 0usize;
     if (sel & 0x08) != 0 {
-        size += 12;
-    }
-    if (sel & 0x04) != 0 {
         size += 4;
     }
-    if (sel & 0x02) != 0 && is_mode2 {
+    if (sel & 0x04) != 0 && is_mode2 {
         size += 8;
     }
-    if (sel & 0x01) != 0 {
+    if (sel & 0x02) != 0 {
         size += if expected_sec_type == 5 { 2324 } else { 2048 };
     }
     if size == 0 { 2048 } else { size }

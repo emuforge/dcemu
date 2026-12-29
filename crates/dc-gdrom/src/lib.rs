@@ -2179,10 +2179,10 @@ mod tests {
         assert_eq!(boot_bytes, payload);
 
         let mut irqs = TestIrqs::default();
-        // PIO CD_READ 2048B user data at FAD 45180 (3 sectors = 6144 bytes).
+        // PIO CD_READ 2048B user data at FAD 45180 (3 sectors = 6144 bytes; pkt[1]=0x24 = Data + Mode 1).
         send_packet(
             &mut gd,
-            [spi_cmd::CD_READ, 0x10, 0x00, 0xB0, 0x7C, 0, 0, 0, 0, 0, 3, 0],
+            [spi_cmd::CD_READ, 0x24, 0x00, 0xB0, 0x7C, 0, 0, 0, 0, 0, 3, 0],
             false,
             0,
             &mut irqs,
@@ -2191,11 +2191,23 @@ mod tests {
         assert_eq!(pio_data.len(), 6144);
         assert_eq!(&pio_data[..5000], &payload[..]);
 
+        // PIO CD_READ whole raw 2352B sector (pkt[1]=0x10 = CDROM_READ_WHOLE_SECTOR).
+        send_packet(
+            &mut gd,
+            [spi_cmd::CD_READ, 0x10, 0x00, 0xB0, 0x7C, 0, 0, 0, 0, 0, 1, 0],
+            false,
+            50,
+            &mut irqs,
+        );
+        let raw_whole = read_pio_all(&mut gd, 50);
+        assert_eq!(raw_whole.len(), 2352);
+        assert_eq!(&raw_whole[16..16 + 2048], &payload[..2048]);
+
         // GD-DMA CD_READ 2048B user data at FAD 45180 (3 sectors) into Main RAM.
         irqs.normal = 0;
         send_packet(
             &mut gd,
-            [spi_cmd::CD_READ, 0x10, 0x00, 0xB0, 0x7C, 0, 0, 0, 0, 0, 3, 0],
+            [spi_cmd::CD_READ, 0x24, 0x00, 0xB0, 0x7C, 0, 0, 0, 0, 0, 3, 0],
             true,
             100,
             &mut irqs,

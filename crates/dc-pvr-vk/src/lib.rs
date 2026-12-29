@@ -246,6 +246,23 @@ impl VulkanPvrBackend {
         self.palette_dirty = true;
     }
 
+    /// Resets the TA parser on `SOFTRESET` bit 0 while stashing any already-binned
+    /// scene under `active_ta_isp_base` so double-buffered `STARTRENDER` finds it.
+    pub fn ta_soft_reset(&mut self) {
+        if self.scene.has_geometry() {
+            let finished = std::mem::take(&mut self.scene);
+            let base = self.active_ta_isp_base;
+            if let Some(pos) = self.stashed_scenes.iter().position(|(b, _)| *b == base) {
+                self.stashed_scenes.remove(pos);
+            }
+            if self.stashed_scenes.len() >= 8 {
+                self.stashed_scenes.remove(0);
+            }
+            self.stashed_scenes.push((base, finished));
+        }
+        self.ta.list_init(&mut self.scene);
+    }
+
     /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`),
     /// stashing any completed scene keyed by its `TA_ISP_BASE` for double-buffered
     /// `PARAM_BASE` rendering.
@@ -610,6 +627,10 @@ impl PvrBackend for VulkanPvrBackend {
 
     fn list_init(&mut self) {
         VulkanPvrBackend::list_init(self);
+    }
+
+    fn ta_soft_reset(&mut self) {
+        VulkanPvrBackend::ta_soft_reset(self);
     }
 
     fn list_continue(&mut self) {

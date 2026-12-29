@@ -508,11 +508,19 @@ impl Pvr {
             reg_offset::SOFTRESET => {
                 if (val & 1) != 0 {
                     // Bit 0: Tile Accelerator soft reset.
-                    // Flush any partial-grid YUV writes before resetting the converter.
+                    // Hardware resets only the TA FSM, NOT the ISP/OPB data already
+                    // written into VRAM. Stash any completed scene under its
+                    // `active_ta_isp_base` so double-buffered Kamui games that issue
+                    // `SOFTRESET(1)` -> `TA_ISP_BASE(B)` -> `TA_LIST_INIT` ->
+                    // `STARTRENDER(A)` preserve buffer A intact.
                     self.flush_yuv_dirty_to_backend();
+                    if self.scene.has_geometry() {
+                        let finished = std::mem::take(&mut self.scene);
+                        self.stash_completed_scene(self.active_ta_isp_base, finished);
+                    }
                     self.ta.list_init(&mut self.scene);
                     self.yuv.reset();
-                    self.backend.list_init();
+                    self.backend.ta_soft_reset();
                 }
                 if (val & 2) != 0 {
                     // Bit 1: Core / ISP / TSP soft reset.
@@ -2838,8 +2846,9 @@ mod tests {
         v(16.0, 16.0, true);
         pvr.submit_ta_packet(&make_eol(), &mut irqs);
 
-        // Double-buffered Kamui pattern: immediately issue TA_LIST_INIT for Buffer B
+        // Double-buffered Kamui pattern: issue SOFTRESET(1) + TA_LIST_INIT for Buffer B
         // (0x0040_0000) BEFORE issuing STARTRENDER for Buffer A (PARAM_BASE = 0x0000_0000).
+        pvr.write_reg(reg_offset::SOFTRESET, 1, &mut irqs);
         pvr.write_reg(reg_offset::TA_ISP_BASE, 0x0040_0000, &mut irqs);
         pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
         pvr.write_reg(reg_offset::PARAM_BASE, 0x0000_0000, &mut irqs);

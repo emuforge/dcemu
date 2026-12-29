@@ -64,6 +64,12 @@ pub trait PvrBackend: Send {
     /// Resets TA binning state and clears the pending scene (`TA_LIST_INIT`).
     fn list_init(&mut self) {}
 
+    /// Resets the TA parser on `SOFTRESET` bit 0 while preserving any already-binned
+    /// scene in VRAM for double-buffered `PARAM_BASE` rendering.
+    fn ta_soft_reset(&mut self) {
+        self.list_init();
+    }
+
     /// Prepares the TA parser to append additional lists to the current scene (`TA_LIST_CONT`).
     fn list_continue(&mut self) {}
 

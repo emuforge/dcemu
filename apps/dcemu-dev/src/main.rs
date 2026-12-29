@@ -41,7 +41,7 @@ usage:
                      [--tap BTN:FRAME[,BTN:FRAME...]]
                      [--screenshot-at F[,F...]] [--screenshot-dir DIR]
                      [--dump-wav PATH] [--trace-audio]
-                     [--trace-syscalls]
+                     [--trace-syscalls] [--trace-pvr]
                      [--load-state PATH] [--save-state PATH]
   dcemu-dev reload GAME [--frames N] [--cpu auto|jit|interp] [--gpu auto|vk|sw]
 ";
@@ -89,6 +89,7 @@ struct RunOpts {
     trace_audio: bool,
     taps: Vec<(u16, u64)>,
     trace_syscalls: bool,
+    trace_pvr: bool,
     #[cfg(feature = "firmware")]
     firmware_path: Option<PathBuf>,
     load_state: Option<PathBuf>,
@@ -114,6 +115,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         trace_audio: false,
         taps: Vec::new(),
         trace_syscalls: false,
+        trace_pvr: false,
         #[cfg(feature = "firmware")]
         firmware_path: None,
         load_state: None,
@@ -257,6 +259,10 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
             }
             "--trace-syscalls" => {
                 opts.trace_syscalls = true;
+                i += 1;
+            }
+            "--trace-pvr" => {
+                opts.trace_pvr = true;
                 i += 1;
             }
             "--dump-wav" => {
@@ -474,6 +480,62 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 machine.aica.wave_ram.len()
             );
         }
+        if opts.trace_pvr && f % 30 == 0 {
+            let r = &machine.pvr.regs;
+            let reg = |off: u32| r[(off as usize) >> 2];
+            let s = &machine.pvr.scene;
+            eprintln!(
+                "pvr f={f:4} rnd={} ta={} yuv={} verts={} tris={} opq={} trn={} pt={} ta_isp=0x{:06X} param=0x{:06X} fbw1=0x{:06X} fbr1=0x{:06X} fbr_ctrl=0x{:08X} vo=0x{:08X} clip=({:?},{:?}) bg={:?}",
+                machine.telemetry.start_renders,
+                machine.telemetry.ta_packets,
+                machine.telemetry.yuv_packets,
+                s.vertices.len(),
+                s.total_triangles(),
+                s.opaque.len(),
+                s.translucent.len(),
+                s.punch_through.len(),
+                reg(dc_pvr::reg_offset::TA_ISP_BASE),
+                reg(dc_pvr::reg_offset::PARAM_BASE),
+                reg(dc_pvr::reg_offset::FB_W_SOF1),
+                reg(dc_pvr::reg_offset::FB_R_SOF1),
+                reg(dc_pvr::reg_offset::FB_R_CTRL),
+                reg(dc_pvr::reg_offset::VO_CONTROL),
+                s.clip_x,
+                s.clip_y,
+                s.background.clear_color,
+            );
+            if f == opts.frames {
+                for (label, list) in
+                    [("opq", &s.opaque), ("trn", &s.translucent), ("pt", &s.punch_through)]
+                {
+                    for (gi, g) in list.iter().filter(|g| g.index_count > 0).take(5).enumerate() {
+                        eprintln!(
+                            "  {label}[{gi}] idx={}..+{} isp=0x{:08X} tsp=0x{:08X} tcw=0x{:08X} tex={} depth={:?} cull={:?} blend=({:?},{:?}) clip={:?} tile={:?}",
+                            g.index_start,
+                            g.index_count,
+                            g.params.isp.raw,
+                            g.params.tsp.raw,
+                            g.params.tcw.raw,
+                            g.params.isp.texture,
+                            g.params.isp.depth_mode,
+                            g.params.isp.culling_mode,
+                            g.params.tsp.src_blend,
+                            g.params.tsp.dst_blend,
+                            g.params.user_clip_mode,
+                            g.params.user_clip_rect,
+                        );
+                        for &vi in s.indices.iter().skip(g.index_start as usize).take(3) {
+                            if let Some(v) = s.vertices.get(vi as usize) {
+                                eprintln!(
+                                    "    v[{vi}] pos=({:.1},{:.1},{:.6}) uv=({:.3},{:.3}) col={:?}",
+                                    v.x, v.y, v.inv_w, v.u, v.v, v.base_color
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if opts.screenshot_at.contains(&f)
             && let Some(dir) = opts.screenshot_dir.as_ref()
         {
@@ -526,14 +588,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         );
     }
     println!(
-        "cpu: pc=0x{:08X} sr=0x{:08X} pr=0x{:08X} sp=0x{:08X} cycles={} halted={} mmu={}",
+        "cpu: pc=0x{:08X} sr=0x{:08X} pr=0x{:08X} sp=0x{:08X} cycles={} halted={} mmu={} expevt=0x{:03X} intevt=0x{:03X}",
         machine.cpu.pc,
         machine.cpu.sr,
         machine.cpu.pr,
         machine.cpu.r[15],
         machine.cpu.cycles,
         machine.cpu.halted,
-        machine.cpu.mmu.enabled()
+        machine.cpu.mmu.enabled(),
+        machine.cpu.onchip.expevt,
+        machine.cpu.onchip.intevt,
     );
     println!(
         "telemetry: syscalls={} ta_pkts={} yuv_pkts={} renders={} vblanks={} maple_dma={} g1_dma={} g2_dma={} ch2_dma={} pvr_dma={} sort_dma={}",

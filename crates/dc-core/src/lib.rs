@@ -1536,6 +1536,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
                 self.holly.irq.raise_normal(istnrm::GDROM_DMA_DONE);
                 self.telemetry.g1_dmas += 1;
             }
+            if syscall == BiosSyscall::GdromMisc && r7 == 5 {
+                // `GDCCMD_G1_DMA_END` is invoked by the guest's G1-DMA IRQ chain
+                // (e.g. Shinobi `syChain`) to acknowledge `ISTNRM.GDROM_DMA_DONE`.
+                self.holly.irq.write_istnrm(istnrm::GDROM_DMA_DONE);
+            }
 
             cpu.r = regs;
             if let Some((cb_pc, cb_param)) = pending_pio_cb {
@@ -1543,6 +1548,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
                 // its `rts` returns directly to `EXEC_SERVER`'s caller (`cpu.pr`).
                 cpu.r[4] = cb_param;
                 cpu.pc = cb_pc;
+            } else if syscall == BiosSyscall::GdromMisc && r7 == 5 && r4 != 0 {
+                // `GDCCMD_G1_DMA_END(callback=r4, param=r5)` clears `GDROM_DMA_DONE`
+                // and invokes `callback(param)` immediately when non-null.
+                cpu.r[4] = r5;
+                cpu.pc = r4;
             } else {
                 cpu.pc = cpu.pr;
             }

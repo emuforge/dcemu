@@ -971,7 +971,7 @@ mod tests {
         assert_eq!(ram[0x70000], 0);
         assert_eq!(ram[0x80000], (2 * 67) as u8);
 
-        // CHECK_DMA_TRANS writes 0 remaining and returns 0.
+        // CHECK_DMA_TRANS reports the remaining 1144 bytes ready in the stream buffer.
         ram[0x60300..0x60304].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         r = [0u32; 16];
         r[4] = cmd_id;
@@ -995,7 +995,7 @@ mod tests {
             assert!(!ctx.tlb_fault);
         }
         assert_eq!(r[0], 0);
-        assert_eq!(&ram[0x60300..0x60304], &[0, 0, 0, 0]);
+        assert_eq!(u32::from_le_bytes(ram[0x60300..0x60304].try_into().unwrap()), 1144);
 
         // Chunk 2: drain remaining 1144 bytes -> status becomes 2 (COMPLETED).
         ram[0x60200..0x60204].copy_from_slice(&0x8C09_0000u32.to_le_bytes());
@@ -1876,8 +1876,9 @@ mod tests {
             bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         }
         assert_ne!(r[0], 0);
-        assert_eq!(bios.gdc.current_fad, 45_151);
-        assert_eq!(bios.gdc.last_cmd_status, 2);
+        assert!(bios.gdc.stream_active);
+        assert_eq!(bios.gdc.current_fad, 45_150);
+        assert_eq!(bios.gdc.last_cmd_status, 3);
         // Guest RAM at 0x0C01_1000 (mapped from VA 0) must remain completely untouched.
         assert!(ram[0x01_1000..0x01_1800].iter().all(|&b| b == 0xAA));
     }

@@ -783,9 +783,14 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     }
                     bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
                 }
-                gdc_cmd::PIOREAD_STREAM | gdc_cmd::DMAREAD_STREAM | gdc_cmd::PIOREAD_STREAM_EX => {
-                    // Streaming read (`params = [fad, count, 0]`): opens a cursor
+                gdc_cmd::READ
+                | gdc_cmd::PIOREAD_STREAM
+                | gdc_cmd::DMAREAD_STREAM
+                | gdc_cmd::PIOREAD_STREAM_EX => {
+                    // Streaming read (`params = [fad, count]`): opens a cursor
                     // drained in chunks via `REQ_DMA_TRANS` (r7=6) / `REQ_PIO_TRANS` (r7=12).
+                    // Note: Shinobi/Katana games (e.g. Majo no Ochakai) issue `READ` (0x1C)
+                    // with `[fad, count]` and drain chunks with `REQ_DMA_TRANS` (r7=6).
                     let fad = p0;
                     let count = p1;
                     let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352u32 } else { 2048u32 };
@@ -796,7 +801,8 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                         bios.gdc.last_cmd_status = 2;
                     } else {
                         bios.gdc.stream_active = true;
-                        bios.gdc.stream_is_dma = cmd == gdc_cmd::DMAREAD_STREAM;
+                        bios.gdc.stream_is_dma =
+                            matches!(cmd, gdc_cmd::DMAREAD_STREAM | gdc_cmd::READ);
                         bios.gdc.stream_start_fad = fad;
                         bios.gdc.stream_sec_size = sec_size;
                         bios.gdc.stream_total_bytes = total_bytes;
@@ -872,18 +878,6 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 gdc_cmd::SEEK => {
                     bios.gdc.current_fad = p0;
                     bios.gdc.last_cmd_status = 2;
-                }
-                gdc_cmd::READ => {
-                    // `GDCCMD_READ` (cmd 28 / 0x1C) pre-reads `[fad, count]` sectors into
-                    // the GD-ROM drive's internal buffer without transferring to SH-4 RAM.
-                    // Never treat `params[2]` as a guest destination pointer (MMU games
-                    // such as Majo no Ochakai pass `params[2] = 0` while VA 0 is mapped).
-                    if ctx.disc.is_some() {
-                        bios.gdc.current_fad = p0.wrapping_add(p1);
-                        bios.gdc.last_cmd_status = 2;
-                    } else {
-                        bios.gdc.last_cmd_status = -1;
-                    }
                 }
                 gdc_cmd::GET_VERS => {
                     const GDC_VER: &[u8] = b"GDC Version 1.10 1999-03-31\0\0\0\0\0";
@@ -1102,14 +1096,21 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
         }
         7 => {
             // CHECK_DMA_TRANS (r7=7):
-            //   r4 = cmd_id, r5 = out_ptr (optional u32 remaining bytes for current DMA chunk).
-            // DMA chunks complete synchronously inside REQ_DMA_TRANS, so remaining is 0.
+            //   r4 = cmd_id, r5 = out_ptr (u32 bytes ready in the DMA stream buffer).
+            // Matches CHECK_PIO_TRANS (r7=13): callers (e.g. Majo no Ochakai after
+            // GDC cmd READ 0x1C) poll CHECK_DMA_TRANS before issuing REQ_DMA_TRANS (r7=6)
+            // and wait for `*out_ptr > 0` to learn how many bytes can be transferred.
             let out_ptr = ctx.r[5];
-            if out_ptr != 0 {
-                let zero = 0u32.to_le_bytes();
-                if ctx.write_guest_bytes(out_ptr, &zero).is_err() {
-                    return 0;
-                }
+            let ready = if ctx.r[4] == bios.gdc.last_cmd_id
+                && bios.gdc.stream_active
+                && bios.gdc.stream_is_dma
+            {
+                bios.gdc.stream_total_bytes.saturating_sub(bios.gdc.stream_offset)
+            } else {
+                0
+            };
+            if out_ptr != 0 && ctx.write_guest_bytes(out_ptr, &ready.to_le_bytes()).is_err() {
+                return 0;
             }
             0
         }

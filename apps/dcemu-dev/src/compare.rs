@@ -412,18 +412,24 @@ pub fn run(game_path: &Path, firmware_path: &Path, args: &CompareArgs) -> Result
     boot_machine.load_disc_source(Box::new(shared_disc.clone()), id)?;
 
     let mut booted_frame = None;
+    let mut ipl_sig = [0u8; 64];
+    let mut ipl_sig_captured = false;
     for f in 1..=args.boot_frames {
-        // Periodic Start/A press during late boot in case the retail BIOS waits on a prompt.
-        let buttons = if f >= 180 && (f % 60) < 6 {
-            dc_bus::traits::controller_buttons::A | dc_bus::traits::controller_buttons::START
-        } else {
-            0
-        };
-        boot_machine
-            .set_controller(MaplePort::A, ControllerInput { buttons, ..Default::default() });
         boot_machine.run_frame();
+        if f == 50 && boot_machine.ram.len() >= 0x10040 {
+            ipl_sig.copy_from_slice(&boot_machine.ram[0x10000..0x10040]);
+            ipl_sig_captured = true;
+        }
+        let ip_loaded = boot_machine.ram.len() >= 0x10040
+            && &boot_machine.ram[0x8000..0x800F] == b"SEGA SEGAKATANA";
+        let bootstrap_loaded =
+            ip_loaded && boot_machine.ram[0xB800..0xB810].iter().any(|&b| b != 0);
+        let game_loaded =
+            bootstrap_loaded && ipl_sig_captured && boot_machine.ram[0x10000..0x10040] != ipl_sig;
         let pc_phys = phys_addr(boot_machine.cpu.pc);
-        if (MAIN_RAM_BASE + 0x10000..MAIN_RAM_BASE + MAIN_RAM_SIZE as u32).contains(&pc_phys) {
+        if game_loaded
+            && (MAIN_RAM_BASE + 0x10000..MAIN_RAM_BASE + MAIN_RAM_SIZE as u32).contains(&pc_phys)
+        {
             booted_frame = Some(f);
             break;
         }

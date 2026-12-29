@@ -446,6 +446,10 @@ impl Pvr {
                 }
                 self.yuv.macroblock_count()
             }
+            // Write-only trigger strobes always read back 0 on PowerVR2 hardware.
+            // Kamui2's multi-pass TA_LIST_CONT helper tail-calls ReadReg(TA_LIST_INIT)
+            // as a flush and returns the read value directly as its status code.
+            reg_offset::STARTRENDER | reg_offset::TA_LIST_INIT | reg_offset::TA_LIST_CONT => 0,
             _ => {
                 let idx = (offset as usize) >> 2;
                 self.regs.get(idx).copied().unwrap_or(0)
@@ -2991,5 +2995,19 @@ mod tests {
             "SOFTRESET bit 1 must not wipe stashed VRAM TA scenes, got {:?}",
             &frame.rgba[o..o + 4]
         );
+    }
+
+    #[test]
+    fn write_only_trigger_regs_read_zero() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_CONT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 0xFFFF_FFFF, &mut irqs);
+
+        assert_eq!(pvr.read_reg(reg_offset::TA_LIST_INIT), 0);
+        assert_eq!(pvr.read_reg(reg_offset::TA_LIST_CONT), 0);
+        assert_eq!(pvr.read_reg(reg_offset::STARTRENDER), 0);
     }
 }

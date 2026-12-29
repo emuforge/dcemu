@@ -1573,11 +1573,14 @@ mod tests {
                            flash: &mut [u8],
                            disc: &mut SyntheticDisc,
                            session: u32,
-                           out_off: usize| {
+                           out_tr_off: usize,
+                           out_fad_off: usize| {
             let params_off = 0x2_0000usize;
             ram[params_off..params_off + 4].copy_from_slice(&session.to_le_bytes());
             ram[params_off + 4..params_off + 8]
-                .copy_from_slice(&((0x8C00_0000u32 + out_off as u32).to_le_bytes()));
+                .copy_from_slice(&((0x8C00_0000u32 + out_tr_off as u32).to_le_bytes()));
+            ram[params_off + 8..params_off + 12]
+                .copy_from_slice(&((0x8C00_0000u32 + out_fad_off as u32).to_le_bytes()));
             let mut regs = [0u32; 16];
             regs[4] = gdc_cmd::GETSES;
             regs[5] = 0x8C02_0000;
@@ -1618,19 +1621,17 @@ mod tests {
         };
 
         // Session 0 -> 2 sessions total, lead-out = 15250
-        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 0, 0x2_0200);
-        assert_eq!(ram[0x2_0202], 2);
-        let lead_out = (u32::from(ram[0x2_0203]) << 16)
-            | (u32::from(ram[0x2_0204]) << 8)
-            | u32::from(ram[0x2_0205]);
+        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 0, 0x2_0204, 0x2_0200);
+        let cnt = u32::from_le_bytes(ram[0x2_0204..0x2_0208].try_into().unwrap());
+        let lead_out = u32::from_le_bytes(ram[0x2_0200..0x2_0204].try_into().unwrap());
+        assert_eq!(cnt, 2);
         assert_eq!(lead_out, 15_250);
 
         // Session 2 -> Track 2 at FAD 13986
-        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 2, 0x2_0220);
-        assert_eq!(ram[0x2_0222], 2);
-        let ses2_fad = (u32::from(ram[0x2_0223]) << 16)
-            | (u32::from(ram[0x2_0224]) << 8)
-            | u32::from(ram[0x2_0225]);
+        call_getses(&mut bios, &mut ram, &mut flash, &mut disc, 2, 0x2_0224, 0x2_0220);
+        let tr = u32::from_le_bytes(ram[0x2_0224..0x2_0228].try_into().unwrap());
+        let ses2_fad = u32::from_le_bytes(ram[0x2_0220..0x2_0224].try_into().unwrap());
+        assert_eq!(tr, 2);
         assert_eq!(ses2_fad, 13_986);
     }
 }

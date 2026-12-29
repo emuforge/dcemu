@@ -588,13 +588,13 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                 | gdc_cmd::READ
                 | gdc_cmd::PLAY
                 | gdc_cmd::PLAY2
-                | gdc_cmd::GETSCD => 3,
+                | gdc_cmd::GETSCD
+                | gdc_cmd::GETSES => 3,
                 gdc_cmd::PIOREAD_STREAM
                 | gdc_cmd::DMAREAD_STREAM
                 | gdc_cmd::PIOREAD_STREAM_EX
                 | gdc_cmd::GETTOC
-                | gdc_cmd::GETTOC2
-                | gdc_cmd::GETSES => 2,
+                | gdc_cmd::GETTOC2 => 2,
                 gdc_cmd::SEEK | gdc_cmd::GET_VERS => 1,
                 _ => 0,
             };
@@ -834,7 +834,11 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                     bios.gdc.last_cmd_status = 2;
                 }
                 gdc_cmd::GETSES => {
-                    // params: [session, out_buf] -> write 6 bytes: [status, 0, track/sessions, fad_hi, fad_mid, fad_lo]
+                    // `GETSES` (`cmd = 35` / `0x23`) takes 3 parameter words:
+                    //   params[0] = session (0 = query total sessions & lead-out FAD;
+                    //                        1..N = query first track & start FAD of session N)
+                    //   params[1] = out pointer for `u32` (session count or first track number)
+                    //   params[2] = out pointer for `u32` (lead-out FAD or session start FAD)
                     let session = p0;
                     if let Some(disc) = ctx.disc.as_deref() {
                         let tracks = disc.tracks();
@@ -871,21 +875,23 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
                             let first = tracks.first();
                             (first.map_or(1, |t| t.number), first.map_or(150, |t| t.start_fad))
                         };
-                        let buf = [
-                            bios.gdc.drive_state as u8,
-                            0,
-                            track_or_cnt,
-                            ((fad >> 16) & 0xFF) as u8,
-                            ((fad >> 8) & 0xFF) as u8,
-                            (fad & 0xFF) as u8,
-                            0,
-                            0,
-                        ];
-                        match ctx.write_guest_bytes(p1, &buf) {
-                            Ok(true) => bios.gdc.last_bytes_transferred = 6,
-                            Ok(false) => {}
-                            Err(()) => return 0,
+                        let mut written = 0u32;
+                        if p1 != 0 {
+                            match ctx.write_guest_bytes(p1, &u32::from(track_or_cnt).to_le_bytes())
+                            {
+                                Ok(true) => written += 4,
+                                Ok(false) => {}
+                                Err(()) => return 0,
+                            }
                         }
+                        if p2 != 0 {
+                            match ctx.write_guest_bytes(p2, &(fad & 0x00FF_FFFF).to_le_bytes()) {
+                                Ok(true) => written += 4,
+                                Ok(false) => {}
+                                Err(()) => return 0,
+                            }
+                        }
+                        bios.gdc.last_bytes_transferred = written;
                     }
                     bios.gdc.last_cmd_status = 2;
                 }

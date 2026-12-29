@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(stubs::GDROM_MISC, 0x8C00_10F0);
         assert_eq!(&ram[0x0000..0x0004], &[0x2B, 0x00, 0x09, 0x00]);
         assert_eq!(&ram[0x0010..0x0014], &[0x2B, 0x00, 0x09, 0x00]);
-        assert_eq!(u32::from_le_bytes([ram[0x48], ram[0x49], ram[0x4A], ram[0x4B]]), 6);
+        assert_eq!(u32::from_le_bytes([ram[0x48], ram[0x49], ram[0x4A], ram[0x4B]]), 0);
 
         // Verify GDC GET_VERS and GET_CMD_STAT retiring completed commands from 2 -> 0.
         let p_off = 0x24000usize;

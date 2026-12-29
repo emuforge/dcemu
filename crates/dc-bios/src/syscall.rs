@@ -266,9 +266,9 @@ pub fn install_hle_ram_vectors(ram: &mut [u8], flash: &[u8]) {
 
 fn copy_sysinfo_to_ram(ram: &mut [u8], flash: &[u8]) {
     if ram.len() >= 0x80 && flash.len() >= 0x1A060 {
-        // 0x8C00_0048: Boot ROM boot-type status word (6 = GD-ROM boot, checked
-        // by IP.BIN Bootstrap 1 at 0x8C00_D888).
-        ram[0x48..0x4C].copy_from_slice(&6u32.to_le_bytes());
+        // 0x8C00_0048: Boot ROM boot status word (0 = normal boot; IP.BIN
+        // Bootstrap 1 aborts to Menu(r4=1) when this word is 6, 7, or 9).
+        ram[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
         // 0x8C00_0068: 8-byte console ID, 0x8C00_0070: 5-byte region/lang/broadcast string.
         ram[0x68..0x70].copy_from_slice(&flash[0x1A056..0x1A05E]);
         ram[0x70..0x75].copy_from_slice(&flash[0x1A000..0x1A005]);

@@ -486,13 +486,43 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
                 handle_gdc(bios, ctx)
             }
         }
-        BiosSyscall::Misc | BiosSyscall::Menu => {
+        BiosSyscall::Misc => {
             if ctx.r[7] == 0 {
                 bios.menu_exit_requested = true;
             } else if ctx.r[7] == 1 {
                 bios.reboot_requested = true;
             }
             0
+        }
+        BiosSyscall::Menu => {
+            // System / Boot vector (`0x8C00_00E0`, selector in `r4`):
+            // - `r4 == 2`: Multi-disc `GD_CHECK_DISC` / `syBtCheckBoot` (used by
+            //   Shinobi/Katana multi-disc games such as Deep Fighter). Re-reads the
+            //   currently mounted disc's 256-byte `IP.BIN` header into `0x8C00_8100`
+            //   (leaving the boot disc's header at `0x8C00_8000` intact) and returns 0.
+            // - `r4 == 0`: Reboot requested.
+            // - `r4 == 1` or `0xFFFF_FFFF`: Exit to BIOS menu requested.
+            if ctx.r[4] == 2 {
+                if let Some(disc) = ctx.disc.as_deref_mut()
+                    && let Some((fad, _)) = crate::boot::boot_session_start(disc)
+                {
+                    let mut sector = [0u8; 2048];
+                    if disc.read_sector_data(fad, &mut sector).is_ok() && ctx.ram.len() >= 0x8200 {
+                        ctx.ram[0x8100..0x8200].copy_from_slice(&sector[..256]);
+                        0
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            } else if ctx.r[4] == 0 {
+                bios.reboot_requested = true;
+                0
+            } else {
+                bios.menu_exit_requested = true;
+                0
+            }
         }
     };
     if ctx.tlb_fault {

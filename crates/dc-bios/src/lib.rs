@@ -1788,4 +1788,49 @@ mod tests {
         assert_eq!(vram_writes[0].0, 0x0433_A600);
         assert_eq!(vram_writes[0].1, vec![0x5Au8; 2048]);
     }
+
+    #[test]
+    fn menu_check_disc_r4_2_writes_ip_header_to_0x8c00_8100() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut ip_sector = [b' '; 2048];
+        ip_sector[0x00..0x0F].copy_from_slice(b"SEGA SEGAKATANA");
+        ip_sector[0x25..0x2E].copy_from_slice(b"GD-ROM1/2");
+        ip_sector[0x40..0x4A].copy_from_slice(b"T17704N   ");
+        let mut disc = SyntheticDisc {
+            kind: DiscKind::GdRom,
+            tracks: vec![TrackEntry {
+                number: 3,
+                start_fad: 45_150,
+                end_fad: 45_200,
+                is_data: true,
+                high_density: true,
+            }],
+            sectors: [(45_150, ip_sector)].into_iter().collect(),
+        };
+
+        // Pre-populate 0x8C00_8100 with TOC1 (as loaded by boot_disc) and verify
+        // Menu(r4 = 2) replaces it with the mounted disc's 256-byte IP.BIN header.
+        ram[0x8100..0x8104].copy_from_slice(b"TOC1");
+        let mut r = [0u32; 16];
+        r[4] = 2;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::MENU,
+            pr: 0x8C14_18DE,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
+            raise_gdrom_dma_irq: false,
+            write_phys: None,
+        };
+        bios.handle_syscall(BiosSyscall::Menu, &mut ctx);
+        assert_eq!(r[0], 0);
+        assert_eq!(&ram[0x8100..0x810F], b"SEGA SEGAKATANA");
+        assert_eq!(&ram[0x8125..0x812E], b"GD-ROM1/2");
+        assert_eq!(&ram[0x8140..0x814A], b"T17704N   ");
+    }
 }

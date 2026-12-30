@@ -125,6 +125,8 @@ pub struct Machine {
     /// Optional local Boot ROM loaded only by `dcemu-dev --features firmware`
     /// for boundary comparison against an owner's own dump (never bundled).
     external_bios: Option<Vec<u8>>,
+    /// Standalone `.elf`/`.bin` executable image kept for soft-reset reboots.
+    loaded_binary: Option<Vec<u8>>,
     /// Power-on settings snapshot.
     pub power_on: PowerOn,
     /// Resolved broadcast mode (`Ntsc`, `Pal`, or `Pal60`).
@@ -226,6 +228,7 @@ impl Machine {
             gdrom: Gdrom::new(),
             bios: Bios::new(),
             external_bios: None,
+            loaded_binary: None,
             power_on,
             broadcast,
             cable,
@@ -354,6 +357,7 @@ impl Machine {
             gdrom: self.gdrom.clone_with_disc(disc),
             bios: self.bios.clone(),
             external_bios: self.external_bios.clone(),
+            loaded_binary: self.loaded_binary.clone(),
             power_on,
             broadcast: self.broadcast,
             cable: self.cable,
@@ -562,18 +566,22 @@ impl Machine {
         self.invalidate_all_code();
     }
 
-    /// Mounts a pre-opened [`DiscSource`] (such as [`SharedDiscSource`]) and boots it.
+    /// Resets the Dreamcast console and re-boots the currently mounted disc or
+    /// standalone executable (or cold-boots into an external Boot ROM if loaded).
+    ///
+    /// Unlike [`Self::reset`], which only clears hardware state back to raw power-on
+    /// (`PC = 0xA000_0000`, zeroed RAM), `reboot` restores the loaded game's boot
+    /// handoff so menu soft-resets and in-game reset syscalls restart the game
+    /// cleanly instead of stalling on a black screen.
     ///
     /// # Errors
-    /// Returns an error if the disc cannot be booted via HLE BIOS.
-    pub fn load_disc_source(
-        &mut self,
-        disc: Box<dyn DiscSource>,
-        id: DiscIdentity,
-    ) -> Result<(), String> {
-        self.gdrom.mount(disc, id);
+    /// Returns an error if the mounted disc or stored executable fails to re-boot.
+    pub fn reboot(&mut self) -> Result<(), String> {
         self.reset();
-        if self.external_bios.is_none() {
+        if self.external_bios.is_some() {
+            return Ok(());
+        }
+        if self.gdrom.disc_mut().is_some() {
             let boot = {
                 let disc = self
                     .gdrom
@@ -583,8 +591,52 @@ impl Machine {
             };
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
             self.apply_boot_result(&boot);
+        } else if let Some(bytes) = self.loaded_binary.clone() {
+            self.boot_binary_bytes(&bytes)?;
         }
         Ok(())
+    }
+
+    fn boot_binary_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        const LOAD_OFFSET: usize = 0x0001_0000;
+        if bytes.is_empty() {
+            return Err("executable is empty".into());
+        }
+        if bytes.len() >= 4 && &bytes[0..4] == b"\x7FELF" {
+            let boot = load_elf(bytes, &mut self.ram)?;
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.apply_boot_result(&boot);
+        } else {
+            if LOAD_OFFSET + bytes.len() > MAIN_RAM_SIZE {
+                return Err("executable exceeds 16 MiB Dreamcast Main RAM".into());
+            }
+            self.ram[LOAD_OFFSET..LOAD_OFFSET + bytes.len()].copy_from_slice(bytes);
+            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
+            self.cpu.pc = 0x8C01_0000;
+            self.cpu.r[15] = BOOT_INITIAL_SP;
+            self.cpu.set_sr(BOOT_INITIAL_SR);
+            self.cpu.set_fpscr(BOOT_INITIAL_FPSCR);
+            self.cpu.vbr = BOOT_INITIAL_VBR;
+            if self.external_bios.is_none() {
+                self.init_hle_tmu0_defaults();
+            }
+            self.invalidate_all_code();
+        }
+        Ok(())
+    }
+
+    /// Mounts a pre-opened [`DiscSource`] (such as [`SharedDiscSource`]) and boots it.
+    ///
+    /// # Errors
+    /// Returns an error if the disc cannot be booted via HLE BIOS.
+    pub fn load_disc_source(
+        &mut self,
+        disc: Box<dyn DiscSource>,
+        id: DiscIdentity,
+    ) -> Result<(), String> {
+        self.loaded_binary = None;
+        self.gdrom.mount(disc, id);
+        self.reboot()
     }
 
     /// Mounts a Dreamcast disc image (`.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`,
@@ -595,18 +647,8 @@ impl Machine {
     /// Returns an error if the disc cannot be opened or booted.
     pub fn load_disc_path(&mut self, path: &Path) -> Result<DiscIdentity, String> {
         let id = self.gdrom.mount_path(path)?;
-        self.reset();
-        if self.external_bios.is_none() {
-            let boot = {
-                let disc = self
-                    .gdrom
-                    .disc_mut()
-                    .ok_or_else(|| "mounted disc source unexpectedly missing".to_owned())?;
-                boot_disc(disc, &mut self.ram)?
-            };
-            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
-            self.apply_boot_result(&boot);
-        }
+        self.loaded_binary = None;
+        self.reboot()?;
         Ok(id)
     }
 
@@ -618,18 +660,8 @@ impl Machine {
     /// Returns an error if the disc cannot be opened or booted.
     pub fn load_disc_opened(&mut self, path: &Path) -> Result<DiscIdentity, String> {
         let id = self.gdrom.mount_opened(path)?;
-        self.reset();
-        if self.external_bios.is_none() {
-            let boot = {
-                let disc = self
-                    .gdrom
-                    .disc_mut()
-                    .ok_or_else(|| "mounted disc source unexpectedly missing".to_owned())?;
-                boot_disc(disc, &mut self.ram)?
-            };
-            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
-            self.apply_boot_result(&boot);
-        }
+        self.loaded_binary = None;
+        self.reboot()?;
         Ok(id)
     }
 
@@ -654,31 +686,12 @@ impl Machine {
     /// # Errors
     /// Returns an error if `bytes` is empty, invalid ELF, or exceeds Main RAM.
     pub fn load_binary(&mut self, bytes: &[u8], identity: DiscIdentity) -> Result<(), String> {
-        const LOAD_OFFSET: usize = 0x0001_0000;
         if bytes.is_empty() {
             return Err("executable is empty".into());
         }
         self.reset();
-        if bytes.len() >= 4 && &bytes[0..4] == b"\x7FELF" {
-            let boot = load_elf(bytes, &mut self.ram)?;
-            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
-            self.apply_boot_result(&boot);
-        } else {
-            if LOAD_OFFSET + bytes.len() > MAIN_RAM_SIZE {
-                return Err("executable exceeds 16 MiB Dreamcast Main RAM".into());
-            }
-            self.ram[LOAD_OFFSET..LOAD_OFFSET + bytes.len()].copy_from_slice(bytes);
-            install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
-            self.cpu.pc = 0x8C01_0000;
-            self.cpu.r[15] = BOOT_INITIAL_SP;
-            self.cpu.set_sr(BOOT_INITIAL_SR);
-            self.cpu.set_fpscr(BOOT_INITIAL_FPSCR);
-            self.cpu.vbr = BOOT_INITIAL_VBR;
-            if self.external_bios.is_none() {
-                self.init_hle_tmu0_defaults();
-            }
-            self.invalidate_all_code();
-        }
+        self.boot_binary_bytes(bytes)?;
+        self.loaded_binary = Some(bytes.to_vec());
         self.gdrom.set_identity(identity);
         Ok(())
     }
@@ -962,7 +975,7 @@ impl Machine {
         }
 
         if need_soft_reset {
-            self.reset();
+            let _ = self.reboot();
         }
         self.holly_events = events;
     }
@@ -1171,6 +1184,13 @@ impl Machine {
                 self.dirty_ram_ranges.clear();
             }
             self.service_holly_events();
+            if self.bios.reboot_requested
+                || (self.bios.menu_exit_requested
+                    && (self.gdrom.disc_mut().is_some() || self.loaded_binary.is_some()))
+            {
+                let _ = self.reboot();
+                break;
+            }
             self.catch_up_peripherals();
         }
 
@@ -2903,5 +2923,34 @@ mod tests {
         assert_eq!(machine.holly.g2_dma[0].lend, 2048);
         assert_eq!(machine.holly.g2_dma[0].st, 0);
         assert!(!machine.g2_irq_pending[0]);
+    }
+
+    #[test]
+    fn reboot_reloads_binary_and_bios_reboot_syscall_restarts_execution() {
+        let mut machine = Machine::new_software(PowerOn::default());
+        // Simple SH-4 binary at 0x8C01_0000: mov #42, r0; bra -2; nop
+        let prog = [0x2A, 0xE0, 0xFE, 0xAF, 0x09, 0x00];
+        let id = DiscIdentity::default();
+        machine.load_binary(&prog, id).expect("load_binary");
+
+        // Run a frame, mutate RAM/PC, then reboot: must restore PC=0x8C01_0000 and prog bytes.
+        machine.run_frame();
+        assert_eq!(machine.cpu.r[0], 42);
+        machine.ram[0x0001_0000..0x0001_0006].fill(0);
+        machine.cpu.r[0] = 0;
+
+        machine.reboot().expect("reboot");
+        assert_eq!(machine.cpu.pc, 0x8C01_0000);
+        assert_eq!(&machine.ram[0x0001_0000..0x0001_0006], &prog);
+        machine.run_frame();
+        assert_eq!(machine.cpu.r[0], 42);
+
+        // Simulated BIOS reboot syscall flag must also cleanly reboot during run_frame().
+        machine.bios.reboot_requested = true;
+        machine.cpu.r[0] = 0;
+        machine.run_frame();
+        assert!(!machine.bios.reboot_requested);
+        assert_eq!(machine.cpu.pc, 0x8C01_0000);
+        assert_eq!(&machine.ram[0x0001_0000..0x0001_0006], &prog);
     }
 }

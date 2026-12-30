@@ -1623,7 +1623,11 @@ impl Console for DcConsole {
     }
 
     fn reset(&mut self) -> bool {
-        self.with_machine(|m| m.reset());
+        self.with_machine(|m| {
+            if let Err(err) = m.reboot() {
+                log::error!("dcemu soft reset failed: {err}");
+            }
+        });
         true
     }
 
@@ -2230,8 +2234,7 @@ impl Console for DcConsole {
     }
 
     fn reset(&mut self) -> bool {
-        self.machine.reset();
-        true
+        self.machine.reboot().is_ok()
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {

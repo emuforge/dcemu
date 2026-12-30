@@ -431,6 +431,10 @@ impl Machine {
         self.ch2_irq_deliver_at = 0;
 
         if self.external_bios.is_none() {
+            // Dreamcast Boot ROM initializes DMAOR = 0x8201 (DDT=1, PR=10, DME=1)
+            // before launching 1ST_READ.BIN; KOS pvr_dma_transfer requires
+            // (DMAOR & 0x8007) == 0x8001.
+            self.cpu.onchip.dmaor = 0x8201;
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
             self.init_hle_video_defaults();
         }
@@ -1921,6 +1925,21 @@ impl forge_sh4::Bus for SystemBus<'_> {
         false
     }
 
+    fn sync_dmac(&mut self, ch: usize, dmac: &mut forge_sh4::onchip::DmacChannel) {
+        if ch == 2 && *self.dmac2_completed {
+            dmac.sar = *self.dmac2_sar;
+            dmac.dmatcr = 0;
+            dmac.chcr |= 2; // TE (Transfer End)
+            *self.dmac2_completed = false;
+        }
+    }
+
+    fn on_dmac_write(&mut self, ch: usize, reg: u32, val: u32) {
+        if ch == 2 && reg == 0 {
+            *self.dmac2_sar = val;
+        }
+    }
+
     fn on_dmac_trigger(&mut self, ch: usize, cpu: &mut Sh4, _at: u64) {
         if ch == 2 {
             *self.dmac2_sar = cpu.onchip.dmac[2].sar;
@@ -2223,5 +2242,70 @@ mod tests {
         assert_eq!(forced_vga.broadcast, Broadcast::Pal);
         assert_eq!(forced_vga.cable, CableType::Vga);
         assert_eq!(forced_vga.cpu.onchip.pdtra_ext_val, 0x0000);
+    }
+
+    #[test]
+    fn hle_reset_initializes_dmaor_and_ch2_sync_dmac_prevents_sar2_clobber() {
+        let mut machine = Machine::new_software(PowerOn::default());
+        assert_eq!(
+            machine.cpu.onchip.dmaor, 0x8201,
+            "HLE reset must initialize DMAOR = 0x8201 for KOS pvr_dma_transfer"
+        );
+
+        // Simulate CH2 DMA #1 completing inside a CPU slice (dmac2_completed = true,
+        // dmac2_sar = 0x8C02_0040), followed immediately by guest writing new SAR2 = 0x8C05_0000
+        // before the slice ends and service_holly_events() runs.
+        machine.cpu.onchip.dmac[2].sar = 0x8C02_0000;
+        machine.cpu.onchip.dmac[2].dmatcr = 2;
+        machine.cpu.onchip.dmac[2].chcr = 0x12C1;
+        machine.dmac2_sar = 0x8C02_0040;
+        machine.dmac2_completed = true;
+
+        // Guest program at 0x8C01_0000 writes 0x8C05_0000 to SAR2 (0xFFA0_0020) and sleeps.
+        //   0x8C01_0000: mov.l @(8, pc), r0   (0xD002 -> 0x8C01_000C = 0xFFA0_0020)
+        //   0x8C01_0002: mov.l @(12, pc), r1  (0xD103 -> 0x8C01_0010 = 0x8C05_0000)
+        //   0x8C01_0004: mov.l r1, @r0        (0x2012)
+        //   0x8C01_0006: sleep                (0x001B)
+        let code: [u16; 4] = [0xD002, 0xD103, 0x2012, 0x001B];
+        for (i, w) in code.iter().enumerate() {
+            write_slice_le(&mut machine.ram, 0x1_0000 + i * 2, 2, u32::from(*w));
+        }
+        write_slice_le(&mut machine.ram, 0x1_000C, 4, 0xFFA0_0020);
+        write_slice_le(&mut machine.ram, 0x1_0010, 4, 0x8C05_0000);
+        machine.cpu.pc = 0x8C01_0000;
+        machine.cpu.set_sr(BOOT_INITIAL_SR);
+        {
+            let mut bus = SystemBus {
+                ram: &mut machine.ram,
+                holly: &mut machine.holly,
+                pvr: &mut machine.pvr,
+                aica: &mut machine.aica,
+                gdrom: &mut machine.gdrom,
+                bios: &mut machine.bios,
+                extras: &mut machine.extras,
+                external_bios: None,
+                telemetry: &mut machine.telemetry,
+                ta_word_buf: &mut machine.ta_word_buf,
+                ta_word_len: &mut machine.ta_word_len,
+                dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+                dmac2_sar: &mut machine.dmac2_sar,
+                dmac2_completed: &mut machine.dmac2_completed,
+                ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+                ch2_irq_err: &mut machine.ch2_irq_err,
+                ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                watch: None,
+            };
+            machine.cpu.run(&mut bus, 32);
+        }
+        // End-of-slice service_holly_events() must NOT clobber SAR2 back to 0x8C02_0040!
+        machine.service_holly_events();
+        assert_eq!(machine.cpu.onchip.dmac[2].sar, 0x8C05_0000);
+        assert_eq!(machine.dmac2_sar, 0x8C05_0000);
+        assert!(!machine.dmac2_completed);
+        assert_ne!(
+            machine.cpu.onchip.dmac[2].chcr & 2,
+            0,
+            "previous completion TE flag must have been flushed before guest SAR2 write"
+        );
     }
 }

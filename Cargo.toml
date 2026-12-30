@@ -14,19 +14,19 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-arm7tdmi = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-sh4 = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-sh4-jit = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-arm7tdmi = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-sh4 = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-sh4-jit = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
+forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "11558852955c0628298ce023e2d993eaa3b076c1" }
 
 ash = "0.38.0"
 log = "0.4.29"
@@ -65,19 +65,3 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
-
-# Local path patches for unpushed forge changes (replace with pinned rev once forge is pushed).
-[patch."https://github.com/emuforge/forge"]
-forge-app = { path = "../forge/crates/forge-app" }
-forge-arm7tdmi = { path = "../forge/crates/forge-arm7tdmi" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-disc = { path = "../forge/crates/forge-disc" }
-forge-firmware = { path = "../forge/crates/forge-firmware" }
-forge-gpu-picture = { path = "../forge/crates/forge-gpu-picture" }
-forge-lab = { path = "../forge" }
-forge-libretro = { path = "../forge/crates/forge-libretro" }
-forge-sh4 = { path = "../forge/crates/forge-sh4" }
-forge-sh4-jit = { path = "../forge/crates/forge-sh4-jit" }
-forge-state = { path = "../forge/crates/forge-state" }
-forge-wasm = { path = "../forge/crates/forge-wasm" }
-forge-wasm-compare = { path = "../forge/crates/forge-wasm-compare" }

@@ -647,6 +647,7 @@ impl Gdrom {
         self.dma_total_transferred = 0;
         self.dma_done_irq_pending = false;
         self.cdda_playing = false;
+        self.cdda_sector_frame = 0;
         self.cdda_sector_loaded = false;
         self.cdda_sector_frame = 0;
         self.cdda_cycle_accum = 0;
@@ -783,6 +784,7 @@ impl Gdrom {
         self.disc = Some(new_disc);
         self.identity = Some(identity);
         self.cdda_playing = false;
+        self.cdda_sector_frame = 0;
         self.cdda_sector_loaded = false;
         self.lid_open_cycles = lid_open_cycles;
         if lid_open_cycles > 0 {
@@ -970,6 +972,7 @@ impl Gdrom {
     /// Stops CD-DA playback and clears buffered sector state.
     pub fn stop_cdda(&mut self) {
         self.cdda_playing = false;
+        self.cdda_sector_frame = 0;
         self.cdda_sector_loaded = false;
         self.cdda_sector_frame = 0;
         self.cdda_audio_out.clear();
@@ -1255,17 +1258,20 @@ impl Gdrom {
                     1 => {
                         self.current_fad = be24(pkt[2], pkt[3], pkt[4]);
                         self.cdda_playing = false;
+                        self.cdda_sector_frame = 0;
                         self.cdda_sector_loaded = false;
                         self.drive_state = drive_state::PAUSE;
                     }
                     2 => {
                         self.current_fad = msf_to_fad(pkt[2], pkt[3], pkt[4]);
                         self.cdda_playing = false;
+                        self.cdda_sector_frame = 0;
                         self.cdda_sector_loaded = false;
                         self.drive_state = drive_state::PAUSE;
                     }
                     3 => {
                         self.cdda_playing = false;
+                        self.cdda_sector_frame = 0;
                         self.cdda_sector_loaded = false;
                         self.drive_state = drive_state::STANDBY;
                     }
@@ -1351,6 +1357,7 @@ impl Gdrom {
         let sector_count = be24(pkt[8], pkt[9], pkt[10]);
 
         self.cdda_playing = false;
+        self.cdda_sector_frame = 0;
         self.cdda_sector_loaded = false;
         if sector_count == 0 {
             self.current_fad = start_fad;
@@ -1607,7 +1614,9 @@ impl Gdrom {
                 for (i, sample) in raw.as_chunks::<2>().0.iter().enumerate() {
                     self.cdda_sector_pcm[i] = i16::from_le_bytes(*sample);
                 }
-                self.cdda_sector_frame = 0;
+                if usize::from(self.cdda_sector_frame) >= CDDA_FRAMES_PER_SECTOR {
+                    self.cdda_sector_frame = 0;
+                }
                 self.cdda_sector_loaded = true;
             }
 
@@ -2534,5 +2543,64 @@ mod tests {
         assert_eq!(read_opened_bytes(&elf_path, 1024).expect("read_opened_bytes"), elf_bytes);
 
         opened::withdraw_sources(root, &opener);
+    }
+
+    #[test]
+    fn cdda_savestate_preserves_mid_sector_frame_position() {
+        struct RampAudioDisc;
+        impl DiscSource for RampAudioDisc {
+            fn kind(&self) -> DiscKind {
+                DiscKind::CdDa
+            }
+            fn tracks(&self) -> &[TrackEntry] {
+                &[TrackEntry {
+                    number: 1,
+                    start_fad: 150,
+                    end_fad: 160,
+                    is_data: false,
+                    high_density: false,
+                }]
+            }
+            fn read_sector_raw(&mut self, fad: u32, out: &mut [u8; 2352]) -> Result<(), String> {
+                for frame in 0..CDDA_FRAMES_PER_SECTOR {
+                    let l = ((fad * 1000 + frame as u32) & 0x7FFF) as i16;
+                    let r = -l;
+                    let off = frame * 4;
+                    out[off..off + 2].copy_from_slice(&l.to_le_bytes());
+                    out[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+
+        let mut a = Gdrom::new();
+        a.mount(Box::new(RampAudioDisc), DiscIdentity::default());
+        a.start_cdda(150, 155, 0);
+        let mut irqs_a = TestIrqs::default();
+        // Step ~250 audio frames (mid-sector inside FAD 150).
+        let mid_cycle = (250 * SH4_HZ) / u64::from(AUDIO_HZ);
+        a.step_to(mid_cycle, &mut irqs_a);
+        assert!(a.cdda_sector_frame > 100 && a.cdda_sector_frame < 500);
+        let mut tmp = Vec::new();
+        a.drain_cdda_audio(&mut tmp);
+
+        let saved = dc_bus::state::save_bytes(&mut a);
+        let mut b = Gdrom::new();
+        b.mount(Box::new(RampAudioDisc), DiscIdentity::default());
+        dc_bus::state::load_bytes(&mut b, saved).expect("load gdrom state");
+        assert_eq!(b.cdda_sector_frame, a.cdda_sector_frame);
+
+        let mut irqs_b = TestIrqs::default();
+        let end_cycle = mid_cycle + (700 * SH4_HZ) / u64::from(AUDIO_HZ);
+        a.step_to(end_cycle, &mut irqs_a);
+        b.step_to(end_cycle, &mut irqs_b);
+
+        let mut pcm_a = Vec::new();
+        let mut pcm_b = Vec::new();
+        a.drain_cdda_audio(&mut pcm_a);
+        b.drain_cdda_audio(&mut pcm_b);
+        assert_eq!(pcm_a, pcm_b, "mid-sector CD-DA audio must match identically after reload");
+        assert_eq!(a.current_fad, b.current_fad);
+        assert_eq!(a.cdda_sector_frame, b.cdda_sector_frame);
     }
 }

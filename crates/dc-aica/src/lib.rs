@@ -970,7 +970,7 @@ impl Stateful for Aica {
         if !io.loading() {
             self.flush_arm7();
         }
-        io.section(*b"AICA", 2, |io, v| {
+        io.section(*b"AICA", 3, |io, v| {
             self.wave_ram.state(io);
             self.arm7.arch = ArmArch::Armv3;
             self.arm7.state(io);
@@ -1014,7 +1014,13 @@ impl Stateful for Aica {
                     ch.keyed_on = ch.kyonb;
                 }
             }
+            if v >= 3 {
+                self.cdda_queue.state(io);
+            } else if io.loading() {
+                self.cdda_queue.clear();
+            }
             if io.loading() {
+                self.audio_buf.clear();
                 self.arm7_pending_cycles = 0;
                 self.arm7_jit.invalidate_all();
                 self.state.rebuild_masks();

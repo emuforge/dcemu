@@ -1098,7 +1098,7 @@ impl Stateful for Machine {
         if !io.loading() {
             self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
         }
-        io.section(*b"DCEM", 2, |io, v| {
+        io.section(*b"DCEM", 3, |io, v| {
             self.cpu.state(io);
             self.ram.state(io);
             self.holly.state(io);
@@ -1116,6 +1116,36 @@ impl Stateful for Machine {
                 self.ch2_irq_nrm = 0;
                 self.ch2_irq_err = 0;
                 self.ch2_irq_deliver_at = 0;
+            }
+            if v >= 3 {
+                self.ta_word_buf.state(io);
+                let mut ta_len = self.ta_word_len as u32;
+                ta_len.state(io);
+                if io.loading() {
+                    self.ta_word_len = (ta_len as usize).min(self.ta_word_buf.len()) & !3;
+                }
+                self.dmac2_sar.state(io);
+                self.dmac2_completed.state(io);
+                let mut bcast = match self.broadcast {
+                    Broadcast::Auto => 0u8,
+                    Broadcast::Ntsc => 1u8,
+                    Broadcast::Pal => 2u8,
+                    Broadcast::Pal60 => 3u8,
+                };
+                bcast.state(io);
+                if io.loading() {
+                    self.broadcast = match bcast {
+                        1 => Broadcast::Ntsc,
+                        2 => Broadcast::Pal,
+                        3 => Broadcast::Pal60,
+                        _ => Broadcast::Auto,
+                    };
+                }
+            } else if io.loading() {
+                self.ta_word_buf = [0; 32];
+                self.ta_word_len = 0;
+                self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
+                self.dmac2_completed = false;
             }
         });
     }
@@ -1626,10 +1656,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
                     read_p(cpu, 0) // REQ_DMA_TRANS / REQ_PIO_TRANS dst = params[0]
                 } else {
                     match r4 {
-                        16 | 17 => read_p(cpu, 8),      // PIOREAD/DMAREAD dst = p2
+                        16 | 17 | 28 => read_p(cpu, 8), // PIOREAD/DMAREAD/READ dst = p2
                         18 | 19 | 35 => read_p(cpu, 4), // GETTOC/GETSES dst = p1
                         34 => read_p(cpu, 8),           // GETSCD dst = p2
                         36 | 40 => read_p(cpu, 0),      // REQSTAT/GET_VERS dst = p0
+                        39 => read_p(cpu, 8),           // PIOREAD_STREAM_EX dst = p2
                         _ => None,
                     }
                 }
@@ -1988,5 +2019,30 @@ mod tests {
         assert_eq!(machine.holly.irq.istnrm & istnrm::TA_OPAQUE_DONE, 0);
         assert_eq!(machine.holly.sb_c2dst, 0);
         assert_eq!(machine.dmac2_sar, 0x8C02_0040);
+    }
+
+    #[test]
+    fn savestate_roundtrips_ta_word_buf_dmac2_and_broadcast() {
+        let mut a = Machine::new_software(PowerOn::default());
+        a.broadcast = Broadcast::Pal;
+        a.ta_word_buf[..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        a.ta_word_len = 12;
+        a.dmac2_sar = 0x8C05_4320;
+        a.dmac2_completed = true;
+        let saved = a.save_state();
+
+        let mut b = Machine::new_software(PowerOn::default());
+        b.broadcast = Broadcast::Ntsc;
+        b.ta_word_buf.fill(0xEE);
+        b.ta_word_len = 28;
+        b.dmac2_sar = 0;
+        b.dmac2_completed = false;
+        b.load_state(&saved).expect("load_state");
+
+        assert_eq!(b.broadcast, Broadcast::Pal);
+        assert_eq!(b.ta_word_len, 12);
+        assert_eq!(&b.ta_word_buf[..12], &a.ta_word_buf[..12]);
+        assert_eq!(b.dmac2_sar, 0x8C05_4320);
+        assert!(b.dmac2_completed);
     }
 }

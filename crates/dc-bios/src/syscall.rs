@@ -227,6 +227,10 @@ impl Stateful for GdcState {
         self.stream_last_chunk.state(io);
         self.stream_chunk_progress.state(io);
         self.read_progress.state(io);
+        if io.loading() {
+            self.pending_cdda = None;
+            self.pending_pio_callback = None;
+        }
     }
 }
 

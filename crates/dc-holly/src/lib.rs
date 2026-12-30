@@ -611,6 +611,9 @@ impl Stateful for Holly {
             self.sb_gden.state(io);
             self.sb_gdst.state(io);
             self.flash.state(io);
+            if io.loading() {
+                self.pending_events.clear();
+            }
         });
     }
 }

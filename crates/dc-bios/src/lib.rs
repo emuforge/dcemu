@@ -175,6 +175,20 @@ impl Stateful for Bios {
                 self.gdc.current_fad.state(io);
                 self.menu_exit_requested.state(io);
                 self.reboot_requested.state(io);
+                if io.loading() {
+                    self.gdc.pio_callback_pending = false;
+                    self.gdc.stream_active = false;
+                    self.gdc.stream_is_dma = false;
+                    self.gdc.stream_start_fad = 0;
+                    self.gdc.stream_sec_size = 2048;
+                    self.gdc.stream_total_bytes = 0;
+                    self.gdc.stream_offset = 0;
+                    self.gdc.stream_last_chunk = 0;
+                    self.gdc.stream_chunk_progress = 0;
+                    self.gdc.read_progress = 0;
+                    self.gdc.pending_cdda = None;
+                    self.gdc.pending_pio_callback = None;
+                }
             }
         });
     }

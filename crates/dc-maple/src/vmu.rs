@@ -7,6 +7,7 @@
 //! and KallistiOS `dc/maple/vmu.h` (public non-GPL documentation, facts only).
 
 use dc_bus::traits::{VMU_FLASH_SIZE, VmuLcdFrame};
+use forge_state::{StateIo, Stateful};
 
 use crate::proto::{DeviceInfo, cmd, func};
 
@@ -110,6 +111,22 @@ impl Vmu {
             write_block: 0,
             write_phase_mask: 0,
         }
+    }
+
+    /// Resets the transient multi-phase `BWRITE` staging buffer without touching
+    /// persistent 128 KiB VMU flash.
+    pub fn reset_write_buffer(&mut self) {
+        self.write_buf = [0; VMU_BLOCK_SIZE];
+        self.write_block = 0;
+        self.write_phase_mask = 0;
+    }
+
+    /// Serializes or restores the transient multi-phase `BWRITE` staging buffer
+    /// (`MAPL` v2+; persistent 128 KiB flash stays outside savestates per Commandment 6).
+    pub fn state_write_buffer(&mut self, io: &mut StateIo) {
+        self.write_buf.state(io);
+        self.write_block.state(io);
+        self.write_phase_mask.state(io);
     }
 
     /// Replaces the VMU flash image (used when loading persistent saves from disk).

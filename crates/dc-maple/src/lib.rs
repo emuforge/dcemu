@@ -355,7 +355,7 @@ impl MapleBusInterface for MapleBus {
 
 impl Stateful for MapleBus {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"MAPL", 1, |io, _v| {
+        io.section(*b"MAPL", 2, |io, v| {
             // Note: persistent 128 KiB VMU flash is intentionally NOT serialized inside
             // savestates so loading a state never overwrites player saves (Commandment 6).
             for port in &mut self.ports {
@@ -364,6 +364,45 @@ impl Stateful for MapleBus {
                 port.vmu.lcd.revision.state(io);
                 port.rumble.low.state(io);
                 port.rumble.high.state(io);
+            }
+            if v >= 2 {
+                self.pending_gun_latch.state(io);
+                for port in &mut self.ports {
+                    port.purupuru.last_param.state(io);
+                    port.purupuru.rumble.low.state(io);
+                    port.purupuru.rumble.high.state(io);
+                    port.purupuru.remaining_ticks.state(io);
+                    port.vmu.state_write_buffer(io);
+                    port.mouse.buttons.state(io);
+                    port.mouse.dx.state(io);
+                    port.mouse.dy.state(io);
+                    port.mouse.dz.state(io);
+                    let mut gx = port.lightgun.x.to_bits();
+                    let mut gy = port.lightgun.y.to_bits();
+                    gx.state(io);
+                    gy.state(io);
+                    if io.loading() {
+                        port.lightgun.x = f32::from_bits(gx);
+                        port.lightgun.y = f32::from_bits(gy);
+                    }
+                    port.lightgun.on_screen.state(io);
+                    port.lightgun.trigger.state(io);
+                    port.lightgun.reload.state(io);
+                    port.keyboard.modifiers.state(io);
+                    port.keyboard.leds.state(io);
+                    port.keyboard.keys.state(io);
+                }
+            } else if io.loading() {
+                self.pending_gun_latch = None;
+                for port in &mut self.ports {
+                    port.purupuru.last_param = 0;
+                    port.purupuru.rumble = port.rumble;
+                    port.purupuru.remaining_ticks = 0;
+                    port.vmu.reset_write_buffer();
+                    port.mouse = MouseInput::default();
+                    port.lightgun = LightGunInput::default();
+                    port.keyboard = KeyboardInput::default();
+                }
             }
         });
     }
@@ -607,5 +646,26 @@ mod tests {
         // Subsequent poll sees deltas reset to 0 (0x200).
         bus.process_dma(0x000, &mut ram, &mut irq);
         assert_eq!(read_u32(&ram, 0x50C), (0x200 << 16) | 0x200);
+    }
+
+    #[test]
+    fn savestate_preserves_purupuru_rumble_ticks_and_gun_latch() {
+        let mut bus = MapleBus::new(true, false, true);
+        bus.ports[0].purupuru.last_param = 0x1020_3040;
+        bus.ports[0].purupuru.rumble = RumbleState { low: 0.75, high: 0.25 };
+        bus.ports[0].rumble = bus.ports[0].purupuru.rumble;
+        bus.ports[0].purupuru.remaining_ticks = 3;
+        bus.pending_gun_latch = Some(0);
+
+        let saved = dc_bus::state::save_bytes(&mut bus);
+        let mut restored = MapleBus::new(true, false, true);
+        dc_bus::state::load_bytes(&mut restored, saved).expect("load maple state");
+
+        assert_eq!(restored.take_gun_latch(), Some(0));
+        assert_eq!(restored.ports[0].purupuru.last_param, 0x1020_3040);
+        // After 1 tick_frame(), rumble must still be active (not overwritten to 0).
+        restored.tick_frame();
+        assert_eq!(restored.rumble(MaplePort::A), RumbleState { low: 0.75, high: 0.25 });
+        assert_eq!(restored.ports[0].purupuru.remaining_ticks, 2);
     }
 }

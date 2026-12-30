@@ -7,19 +7,19 @@ storage** (Commandment 6).
 
 ## Section layout
 
-Top-level container tag: `DCEM` (version `1`), containing the following ordered child sections:
+Top-level container tag: `DCEM` (version `3`, backwards-compatible load for `v1`/`v2`), containing the following ordered child sections:
 
 | Tag | Version | Owning crate | Contents |
 |---|---|---|---|
-| `SH4\0` | `2` | `forge-sh4` | General/banked registers, FPU `FR`/`XF`/`FPSCR`/`FPUL`, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, on-chip peripherals (CCN/BSC/DMAC/INTC/TMU/SCIF), cycles, halt flag |
+| `SH4\0` | `3` | `forge-sh4` | General/banked registers, FPU `FR`/`XF`/`FPSCR`/`FPUL`, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, on-chip peripherals (CCN/BSC/DMAC/INTC/TMU/SCIF), cycles, halt flag, `rte_delay_slot` (`v3`) |
 | (raw `Vec<u8>`) | `1` | `dc-core` | 16 MiB Main System SDRAM |
 | `HLLY` | `2` | `dc-holly` | HOLLY `ISTNRM`/`ISTEXT`/`ISTERR`, `IML2`/`IML4`/`IML6` masks, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM |
-| `PVR2` | `2` | `dc-pvr` | 8 MiB VRAM (canonical 32-bit layout), 1024-entry Palette RAM, core registers, SPG scanline timing, YUV converter state, TA list/vertex accumulator state |
-| `AICA` | `2` | `dc-aica` | 2 MiB AICA Wave RAM, embedded ARM7DI (`forge-arm7tdmi`), 64 channel slots and latched `keyed_on` states (`v2`, backwards-compatible load for `v1`), common/timer registers, 128-step DSP RAM/registers, reset latch, RTC, audio cycle accumulator |
-| `MAPL` | `1` | `dc-maple` | Transient controller inputs, 48x32 VMU LCD bitmaps, Puru Puru rumble state (explicitly excludes persistent 128 KiB VMU flash) |
-| `GDRM` | `1` | `dc-gdrom` | ATA/SPI status, error, byte count, packet transfer state, lid-open timer |
+| `PVR2` | `4` | `dc-pvr` | 8 MiB VRAM (canonical 32-bit layout), 1024-entry Palette RAM, core registers, SPG scanline timing, YUV converter state, TA parser active global & strip state, binned `PvrScene`, `active_ta_isp_base`, and double-buffered `stashed_scenes` (`v4`) |
+| `AICA` | `3` | `dc-aica` | 2 MiB AICA Wave RAM, embedded ARM7DI (`forge-arm7tdmi`), 64 channel slots and latched `keyed_on` states (`v2`), common/timer registers, 128-step DSP RAM/registers, reset latch, RTC, audio cycle accumulator, queued CD-DA stereo samples (`v3`) |
+| `MAPL` | `2` | `dc-maple` | Transient controller/mouse/lightgun/keyboard inputs, 48x32 VMU LCD bitmaps and multi-phase `BWRITE` staging buffer, Puru Puru rumble state and decay timers, light gun latch (explicitly excludes persistent 128 KiB VMU flash) |
+| `GDRM` | `1` | `dc-gdrom` | ATA/SPI status, error, byte count, packet transfer state, lid-open timer, CD-DA playback cursor |
 | `BIOS` | `3` | `dc-bios` | Font lock flag, HLE syscall counter, GDC command server and streaming transfer cursor (`v3`, backwards-compatible load for `v2`), menu/reboot flags |
-| (`u64`) | `1` | `dc-core` | `frame_count` |
+| (`u64` + tail) | `3` | `dc-core` | `frame_count`, deferred CH2 DMA IRQs (`v2`), direct TA word staging buffer, DMAC2 shadow state, resolved `broadcast` mode (`v3`) |
 
 ## Commandment 6: VMU flash separation
 

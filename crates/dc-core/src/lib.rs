@@ -659,8 +659,7 @@ impl Machine {
             self.cpu.onchip.dmac[2].chcr |= 2; // TE (Transfer End)
             self.dmac2_completed = false;
         }
-        if (self.ch2_irq_nrm | self.ch2_irq_err) != 0
-            && self.cpu.cycles >= self.ch2_irq_deliver_at
+        if (self.ch2_irq_nrm | self.ch2_irq_err) != 0 && self.cpu.cycles >= self.ch2_irq_deliver_at
         {
             if self.ch2_irq_nrm != 0 {
                 self.holly.irq.raise_normal(self.ch2_irq_nrm);
@@ -1173,15 +1172,24 @@ fn write_area4_or_vram_burst_with(
     }
     if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
         for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
-            vram_write_u32_64(&mut pvr.vram, p.wrapping_add((i as u32) * 4), u32::from_le_bytes(*chunk));
+            vram_write_u32_64(
+                &mut pvr.vram,
+                p.wrapping_add((i as u32) * 4),
+                u32::from_le_bytes(*chunk),
+            );
         }
         let low = ((p & 0x007F_FFFF) >> 1) & 0x003F_FFFC;
         pvr.dirty.mark_dirty_64(p, 32);
         pvr.backend.on_vram_write(low, 20);
         pvr.backend.on_vram_write(0x0040_0000 | low, 20);
-    } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
+    } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p)
+    {
         for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
-            vram_write_u32_32(&mut pvr.vram, p.wrapping_add((i as u32) * 4), u32::from_le_bytes(*chunk));
+            vram_write_u32_32(
+                &mut pvr.vram,
+                p.wrapping_add((i as u32) * 4),
+                u32::from_le_bytes(*chunk),
+            );
         }
         let off32 = p & 0x007F_FFFF;
         pvr.dirty.mark_dirty_32(off32, 32);
@@ -1939,37 +1947,38 @@ mod tests {
         // Program DMAC Ch2 SAR2 + HOLLY SB_C2DSTAT/SB_C2DLEN and start CH2 DMA via SystemBus,
         // then immediately submit an Opaque Sprite Global via Store Queue in the same slice.
         machine.dmac2_sar = 0x8C02_0000;
-        let mut bus = SystemBus {
-            ram: &mut machine.ram,
-            holly: &mut machine.holly,
-            pvr: &mut machine.pvr,
-            aica: &mut machine.aica,
-            gdrom: &mut machine.gdrom,
-            bios: &mut machine.bios,
-            extras: &mut machine.extras,
-            external_bios: None,
-            telemetry: &mut machine.telemetry,
-            ta_word_buf: &mut machine.ta_word_buf,
-            ta_word_len: &mut machine.ta_word_len,
-            dirty_ram_ranges: &mut machine.dirty_ram_ranges,
-            dmac2_sar: &mut machine.dmac2_sar,
-            dmac2_completed: &mut machine.dmac2_completed,
-            ch2_irq_nrm: &mut machine.ch2_irq_nrm,
-            ch2_irq_err: &mut machine.ch2_irq_err,
-            ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
-            watch: None,
-        };
-        bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
-        bus.write_u32(0x005F_6804, 0x40, 1); // SB_C2DLEN = 64 bytes
-        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1 (deliver_at = 2 + 256 + 32 = 290)
+        {
+            let mut bus = SystemBus {
+                ram: &mut machine.ram,
+                holly: &mut machine.holly,
+                pvr: &mut machine.pvr,
+                aica: &mut machine.aica,
+                gdrom: &mut machine.gdrom,
+                bios: &mut machine.bios,
+                extras: &mut machine.extras,
+                external_bios: None,
+                telemetry: &mut machine.telemetry,
+                ta_word_buf: &mut machine.ta_word_buf,
+                ta_word_len: &mut machine.ta_word_len,
+                dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+                dmac2_sar: &mut machine.dmac2_sar,
+                dmac2_completed: &mut machine.dmac2_completed,
+                ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+                ch2_irq_err: &mut machine.ch2_irq_err,
+                ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                watch: None,
+            };
+            bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
+            bus.write_u32(0x005F_6804, 0x40, 1); // SB_C2DLEN = 64 bytes
+            bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1 (deliver_at = 2 + 256 + 32 = 290)
 
-        let mut opaque_sq = [0u8; 32];
-        opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
-        bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
-        // CH2 completion IRQs stay masked until target cycle 290, then assert IRL6.
-        assert_eq!(bus.next_event_cycle(), 290);
-        assert_eq!(bus.irl_level_at(10), 15);
-        drop(bus);
+            let mut opaque_sq = [0u8; 32];
+            opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
+            bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
+            // CH2 completion IRQs stay masked until target cycle 290, then assert IRL6.
+            assert_eq!(bus.next_event_cycle(), 290);
+            assert_eq!(bus.irl_level_at(10), 15);
+        }
         machine.cpu.cycles = 290;
         machine.service_holly_events();
 

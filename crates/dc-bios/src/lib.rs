@@ -1848,11 +1848,7 @@ mod tests {
 
         // Map VA 0 -> physical 0x0C01_1000 (simulating an MMU game with VA 0 mapped).
         let mut translate = |va: u32, _is_write: bool| -> Result<u32, ()> {
-            if va < 0x1000 {
-                Ok(0x0C01_1000 + va)
-            } else {
-                Ok(va & 0x1FFF_FFFF)
-            }
+            if va < 0x1000 { Ok(0x0C01_1000 + va) } else { Ok(va & 0x1FFF_FFFF) }
         };
 
         let mut r = [0u32; 16];

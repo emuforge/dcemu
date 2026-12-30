@@ -1066,7 +1066,9 @@ impl Machine {
         // so SPG HBlank/VBlank, HOLLY DMAs, AICA, and GD-ROM stay tightly coupled.
         const SLICE: u64 = 4096;
         while self.cpu.cycles < target {
-            let chunk = SLICE.min(target - self.cpu.cycles);
+            let next_pvr_irq = self.pvr.next_irq_cycle();
+            let pvr_budget = next_pvr_irq.saturating_sub(self.cpu.cycles).max(1);
+            let chunk = SLICE.min(target - self.cpu.cycles).min(pvr_budget);
             self.dirty_ram_ranges.clear();
             self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
             {
@@ -2499,5 +2501,45 @@ mod tests {
         restored.load_state(&saved).expect("load_state");
         assert!(restored.maple_irq_pending);
         assert_eq!(restored.maple_irq_deliver_at, 54321);
+    }
+
+    #[test]
+    fn run_frame_clamps_cpu_slice_to_exact_pvr_spg_irq_cycle() {
+        let mut machine = Machine::new_software(PowerOn {
+            cpu: CpuMode::Interpreter,
+            ..PowerOn::default()
+        });
+        let mut dummy_irq = dc_holly::HollyIrq::default();
+        // Scanline 1 fires VBLANK_OUT at exactly 6355 SH-4 cycles (not a 4096 multiple).
+        machine.pvr.write_reg(reg_offset::SPG_LOAD, (524 << 16) | 857, &mut dummy_irq);
+        machine.pvr.write_reg(reg_offset::SPG_VBLANK_INT, (1 << 16) | 480, &mut dummy_irq);
+        machine.holly.irq.iml6nrm = istnrm::VBLANK_OUT;
+
+        // Tight counting loop at 0x8C01_0000: add #1, r0; bra -6; nop (3 insns/iter).
+        let loop_code: [u16; 3] = [0x7001, 0xAFFD, 0x0009];
+        for (i, &w) in loop_code.iter().enumerate() {
+            write_slice_le(&mut machine.ram, 0x1_0000 + i * 2, 2, u32::from(w));
+        }
+        // IRQ handler at VBR + 0x600 (0x8C00_FA00): mov.l r0, @r1; bra -2; nop.
+        let isr_code: [u16; 3] = [0x2102, 0xAFFE, 0x0009];
+        for (i, &w) in isr_code.iter().enumerate() {
+            write_slice_le(&mut machine.ram, 0x0_FA00 + i * 2, 2, u32::from(w));
+        }
+        machine.cpu.pc = 0x8C01_0000;
+        machine.cpu.vbr = BOOT_INITIAL_VBR;
+        machine.cpu.set_sr(0x6000_0000); // MD=1, RB=1, BL=0, IMASK=0 (shares bank 1 with ISR)
+        machine.cpu.r[0] = 0;
+        machine.cpu.r[1] = 0x8C02_0000;
+
+        machine.run_frame();
+        let iters = read_slice_le(&machine.ram, 0x2_0000, 4);
+        // Without clamping, VBLANK_OUT would wait for slice 2 (8192 cycles -> >2048 iters).
+        // With clamping to next_irq_cycle() (6355 cycles), delivery lands within one block.
+        assert!(iters > 0, "VBLANK_OUT ISR must have fired");
+        let approx_cycles = u64::from(iters) * 3;
+        assert!(
+            approx_cycles <= 6450,
+            "VBLANK_OUT fired too late: {iters} iters (~{approx_cycles} cycles, expected <= 6450)"
+        );
     }
 }

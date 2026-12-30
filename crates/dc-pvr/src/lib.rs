@@ -818,6 +818,92 @@ impl Pvr {
         }
     }
 
+    /// Computes the number of SH-4 cycles per SPG scanline from `SPG_CONTROL`
+    /// and `total_lines`.
+    #[inline]
+    fn cycles_per_line(&self) -> u64 {
+        let spg_ctrl = self.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
+        let frame_cycles = if (spg_ctrl & (1 << 7)) != 0 {
+            SH4_CYCLES_PER_PAL_FRAME
+        } else {
+            SH4_CYCLES_PER_NTSC_FRAME
+        };
+        let total_lines = self.total_lines.max(1);
+        (frame_cycles / u64::from(total_lines)).max(1)
+    }
+
+    /// Returns the exact SH-4 cycle of the next PowerVR2 interrupt event
+    /// (`VBLANK_IN`, `VBLANK_OUT`, `HBLANK_IN`, or deferred `STARTRENDER`
+    /// completion), or `u64::MAX` if none can occur.
+    ///
+    /// Used by `dc-core` to clamp CPU execution slices to exact SPG interrupt
+    /// deadlines instead of delivering `VBLANK_IN` on a floating fixed-slice
+    /// boundary.
+    #[must_use]
+    pub fn next_irq_cycle(&self) -> Cycle {
+        let total_lines = self.total_lines.max(1);
+        let cycles_per_line = self.cycles_per_line();
+        let cur = self.scanline % total_lines;
+
+        let lines_until = |target: u32| -> Option<u32> {
+            if target >= total_lines {
+                return None;
+            }
+            Some(if target > cur { target - cur } else { total_lines - cur + target })
+        };
+
+        let vblank_raw = self.regs[(reg_offset::SPG_VBLANK_INT as usize) >> 2];
+        let (vblank_in_line, vblank_out_line) = if vblank_raw == 0 {
+            (480, 0)
+        } else {
+            (vblank_raw & 0x3FF, (vblank_raw >> 16) & 0x3FF)
+        };
+
+        let mut min_lines = u32::MAX;
+        if let Some(d) = lines_until(vblank_in_line) {
+            min_lines = min_lines.min(d);
+        }
+        if let Some(d) = lines_until(vblank_out_line) {
+            min_lines = min_lines.min(d);
+        }
+
+        let hblank_raw = self.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
+        let hblank_comp = hblank_raw & 0x3FF;
+        let hblank_mode = (hblank_raw >> 12) & 3;
+        let hblank_lines = match hblank_mode {
+            0 => lines_until(hblank_comp),
+            1 => {
+                if hblank_comp > 0 {
+                    let rem = cur % hblank_comp;
+                    let step = hblank_comp - rem;
+                    if cur.saturating_add(step) < total_lines {
+                        Some(step)
+                    } else {
+                        // Wraps through scanline 0, which is always a multiple of hblank_comp.
+                        Some(total_lines - cur)
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => Some(1),
+        };
+        if let Some(d) = hblank_lines {
+            min_lines = min_lines.min(d);
+        }
+
+        let mut next = if min_lines < u32::MAX {
+            self.line_start_cycle
+                .saturating_add(u64::from(min_lines).saturating_mul(cycles_per_line))
+        } else {
+            u64::MAX
+        };
+        if let Some(due) = self.pending_render_done_at {
+            next = next.min(due);
+        }
+        next
+    }
+
     /// Advances SPG scanline timing to SH-4 cycle `now` and raises configured
     /// `VBLANK_IN`, `VBLANK_OUT`, and `HBLANK_IN` ASIC IRQs.
     ///
@@ -831,13 +917,8 @@ impl Pvr {
             irqs.raise_normal(PVR_RENDER_DONE_ALL);
         }
         let spg_ctrl = self.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
-        let frame_cycles = if (spg_ctrl & (1 << 7)) != 0 {
-            SH4_CYCLES_PER_PAL_FRAME
-        } else {
-            SH4_CYCLES_PER_NTSC_FRAME
-        };
         let total_lines = self.total_lines.max(1);
-        let cycles_per_line = (frame_cycles / u64::from(total_lines)).max(1);
+        let cycles_per_line = self.cycles_per_line();
         if now.saturating_sub(self.line_start_cycle) < cycles_per_line {
             return false;
         }
@@ -3172,5 +3253,48 @@ mod tests {
         assert_eq!(pvr.read_reg(reg_offset::TA_LIST_INIT), 0);
         assert_eq!(pvr.read_reg(reg_offset::TA_LIST_CONT), 0);
         assert_eq!(pvr.read_reg(reg_offset::STARTRENDER), 0);
+    }
+
+    #[test]
+    fn next_irq_cycle_matches_exact_vblank_hblank_and_render_done_deadlines() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        // Configure NTSC 525 lines, VBLANK_OUT = 21, VBLANK_IN = 480, HBLANK mode 0 line 0.
+        pvr.write_reg(reg_offset::SPG_LOAD, (524 << 16) | 857, &mut irqs);
+        pvr.write_reg(reg_offset::SPG_VBLANK_INT, (21 << 16) | 480, &mut irqs);
+        pvr.write_reg(reg_offset::SPG_HBLANK_INT, 0, &mut irqs);
+
+        let cpl = SH4_CYCLES_PER_NTSC_FRAME / 525;
+        assert_eq!(pvr.next_irq_cycle(), 21 * cpl);
+
+        // One cycle before VBLANK_OUT raises nothing; exact cycle raises VBLANK_OUT.
+        pvr.step_to(21 * cpl - 1, &mut irqs);
+        assert_eq!(irqs.normal, 0);
+        pvr.step_to(21 * cpl, &mut irqs);
+        assert_ne!(irqs.normal & istnrm::VBLANK_OUT, 0);
+
+        // Next deadline after line 21 is VBLANK_IN at line 480.
+        irqs.normal = 0;
+        assert_eq!(pvr.next_irq_cycle(), 480 * cpl);
+        pvr.step_to(480 * cpl - 1, &mut irqs);
+        assert_eq!(irqs.normal, 0);
+        assert!(pvr.step_to(480 * cpl, &mut irqs));
+        assert_ne!(irqs.normal & istnrm::VBLANK_IN, 0);
+
+        // Next deadline after line 480 is HBLANK_IN at line 0 (wrap at line 525).
+        irqs.normal = 0;
+        assert_eq!(pvr.next_irq_cycle(), 525 * cpl);
+
+        // Deferred STARTRENDER completion overrides a later SPG line deadline.
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+        assert_eq!(pvr.next_irq_cycle(), 480 * cpl + 32_000);
+        pvr.step_to(480 * cpl + 32_000, &mut irqs);
+        assert_ne!(irqs.normal & istnrm::PVR_RENDER_DONE, 0);
+        assert_eq!(pvr.next_irq_cycle(), 525 * cpl);
+
+        // Mode 1 HBLANK_IN (every 10 lines): from line 480, next multiple is line 490.
+        pvr.write_reg(reg_offset::SPG_HBLANK_INT, (1 << 12) | 10, &mut irqs);
+        assert_eq!(pvr.next_irq_cycle(), 490 * cpl);
     }
 }

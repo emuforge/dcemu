@@ -430,12 +430,29 @@ impl Machine {
         self.pvr.write_reg(reg_offset::FB_Y_CLIP, 479 << 16, &mut dummy_irq);
     }
 
+    /// Initializes SH-4 `TMU0` to standard post-`IP.BIN` Shinobi defaults
+    /// (`Pphi / 64` free-running countdown started on channel 0) so direct-booted
+    /// non-WinCE HLE games that skip `IP.BIN` can call `syTmrGetCount()` before
+    /// `sbInitSystem()` / `syTmrInit()`.
+    fn init_hle_tmu0_defaults(&mut self) {
+        self.cpu.onchip.tmu_tocr = 0;
+        self.cpu.onchip.tmu[0].tcor = 0xFFFF_FFFF;
+        self.cpu.onchip.tmu[0].tcnt = 0xFFFF_FFFF;
+        self.cpu.onchip.tmu[0].tcr = 0x0002;
+        self.cpu.onchip.tmu[0].cycle_accum = 0;
+        self.cpu.onchip.tmu_tstr = 0x01;
+        self.cpu.onchip.sync_tmu(self.cpu.cycles);
+    }
+
     fn apply_boot_result(&mut self, boot: &BootResult) {
         self.cpu.pc = boot.pc;
         self.cpu.r[15] = boot.sp;
         self.cpu.set_sr(boot.sr);
         self.cpu.set_fpscr(boot.fpscr);
         self.cpu.vbr = boot.vbr;
+        if self.external_bios.is_none() && !boot.is_wince {
+            self.init_hle_tmu0_defaults();
+        }
         self.invalidate_all_code();
     }
 
@@ -551,6 +568,9 @@ impl Machine {
             self.cpu.set_sr(BOOT_INITIAL_SR);
             self.cpu.set_fpscr(BOOT_INITIAL_FPSCR);
             self.cpu.vbr = BOOT_INITIAL_VBR;
+            if self.external_bios.is_none() {
+                self.init_hle_tmu0_defaults();
+            }
             self.invalidate_all_code();
         }
         self.gdrom.set_identity(identity);
@@ -2044,5 +2064,44 @@ mod tests {
         assert_eq!(&b.ta_word_buf[..12], &a.ta_word_buf[..12]);
         assert_eq!(b.dmac2_sar, 0x8C05_4320);
         assert!(b.dmac2_completed);
+    }
+
+    #[test]
+    fn hle_boot_starts_tmu0_and_ticks_for_non_wince() {
+        let mut machine = Machine::new_software(PowerOn::default());
+        // Minimal SH-4 spin loop at 0x8C01_0000: `bra -2; nop` (0xAFFE, 0x0009).
+        let bin = [0xFE, 0xAF, 0x09, 0x00];
+        machine.load_binary(&bin, DiscIdentity::default()).expect("load_binary");
+
+        assert_eq!(machine.cpu.onchip.tmu_tocr, 0);
+        assert_eq!(machine.cpu.onchip.tmu_tstr, 0x01);
+        assert_eq!(machine.cpu.onchip.tmu[0].tcor, 0xFFFF_FFFF);
+        assert_eq!(machine.cpu.onchip.tmu[0].tcnt, 0xFFFF_FFFF);
+        assert_eq!(machine.cpu.onchip.tmu[0].tcr, 0x0002);
+        assert_eq!(machine.cpu.onchip.tmu[0].cycle_accum, 0);
+
+        machine.run_frame();
+        machine.cpu.onchip.sync_tmu(machine.cpu.cycles);
+        assert!(
+            machine.cpu.onchip.tmu[0].tcnt < 0xFFFF_FFFF,
+            "TMU0 TCNT0 must decrement after HLE non-WinCE boot"
+        );
+
+        // WinCE HLE boot runs IP.BIN Bootstrap 1 itself and must keep TMU0 stopped.
+        machine.reset();
+        let wince_boot = BootResult {
+            pc: 0x8C00_B800,
+            sp: BOOT_INITIAL_SP,
+            sr: BOOT_INITIAL_SR,
+            fpscr: BOOT_INITIAL_FPSCR,
+            vbr: BOOT_INITIAL_VBR,
+            binary_len: 0,
+            is_wince: true,
+            descrambled: false,
+            identity: None,
+        };
+        machine.apply_boot_result(&wince_boot);
+        assert_eq!(machine.cpu.onchip.tmu_tstr, 0);
+        assert_eq!(machine.cpu.onchip.tmu[0].tcr, 0);
     }
 }

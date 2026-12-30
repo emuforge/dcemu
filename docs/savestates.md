@@ -7,7 +7,7 @@ storage** (Commandment 6).
 
 ## Section layout
 
-Top-level container tag: `DCEM` (version `3`, backwards-compatible load for `v1`/`v2`), containing the following ordered child sections:
+Top-level container tag: `DCEM` (version `4`, backwards-compatible load for `v1`..`v3`), containing the following ordered child sections:
 
 | Tag | Version | Owning crate | Contents |
 |---|---|---|---|
@@ -19,7 +19,7 @@ Top-level container tag: `DCEM` (version `3`, backwards-compatible load for `v1`
 | `MAPL` | `2` | `dc-maple` | Transient controller/mouse/lightgun/keyboard inputs, 48x32 VMU LCD bitmaps and multi-phase `BWRITE` staging buffer, Puru Puru rumble state and decay timers, light gun latch (explicitly excludes persistent 128 KiB VMU flash) |
 | `GDRM` | `1` | `dc-gdrom` | ATA/SPI status, error, byte count, packet transfer state, lid-open timer, CD-DA playback cursor |
 | `BIOS` | `3` | `dc-bios` | Font lock flag, HLE syscall counter, GDC command server and streaming transfer cursor (`v3`, backwards-compatible load for `v2`), menu/reboot flags |
-| (`u64` + tail) | `3` | `dc-core` | `frame_count`, deferred CH2 DMA IRQs (`v2`), direct TA word staging buffer, DMAC2 shadow state, resolved `broadcast` mode (`v3`) |
+| (`u64` + tail) | `4` | `dc-core` | `frame_count`, deferred CH2 DMA IRQs (`v2`), direct TA word staging buffer, DMAC2 shadow state, resolved `broadcast` mode (`v3`), resolved `cable` type (`v4`) |
 
 ## Commandment 6: VMU flash separation
 

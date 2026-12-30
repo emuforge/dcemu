@@ -88,7 +88,7 @@ pub const SETTING_ANISOTROPY: usize = 3;
 pub const SETTING_TEXTURE_FILTER: usize = 4;
 /// Setting index: interlaced deinterlacing (`Bob`, `Blend`, `Weave`).
 pub const SETTING_DEINTERLACE: usize = 5;
-/// Setting index: video cable type (`VGA (480p)`, `RGB`, `Composite`).
+/// Setting index: video cable type (`Auto`, `VGA (480p)`, `RGB`, `Composite`).
 pub const SETTING_CABLE: usize = 6;
 /// Setting index: broadcast standard (`Auto`, `NTSC`, `PAL`, `PAL60`).
 pub const SETTING_BROADCAST: usize = 7;
@@ -335,7 +335,7 @@ pub static SETTINGS: &[Setting] = &[
     setting(
         "cable",
         "Video cable",
-        Values::Choice(&["VGA (480p)", "RGB", "Composite"]),
+        Values::Choice(&["Auto", "VGA (480p)", "RGB", "Composite"]),
         0,
         true,
         false,
@@ -546,9 +546,10 @@ fn power_on_from_start(start: &Start) -> PowerOn {
         _ => DeinterlaceMode::Bob,
     };
     let cable = match get(SETTING_CABLE, 0) {
-        1 => CableType::Rgb,
-        2 => CableType::Composite,
-        _ => CableType::Vga,
+        1 => CableType::Vga,
+        2 => CableType::Rgb,
+        3 => CableType::Composite,
+        _ => CableType::Auto,
     };
     let broadcast = match get(SETTING_BROADCAST, 0) {
         1 => Broadcast::Ntsc,

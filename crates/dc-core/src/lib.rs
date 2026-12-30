@@ -18,7 +18,7 @@ use dc_bios::{
     SyscallContext, boot_disc, install_hle_ram_vectors, load_elf,
 };
 use dc_bus::clock::{SH4_CYCLES_PER_NTSC_FRAME, SH4_CYCLES_PER_PAL_FRAME};
-use dc_bus::config::{Broadcast, CpuMode, GpuMode, PowerOn, PvrRenderConfig, Region};
+use dc_bus::config::{Broadcast, CableType, CpuMode, GpuMode, PowerOn, PvrRenderConfig, Region};
 use dc_bus::dma::{DmaDirection, HollyDmaChannel};
 use dc_bus::extras::ExtraHooks;
 use dc_bus::irq::{IrqController, istnrm};
@@ -127,6 +127,8 @@ pub struct Machine {
     pub power_on: PowerOn,
     /// Resolved broadcast mode (`Ntsc`, `Pal`, or `Pal60`).
     pub broadcast: Broadcast,
+    /// Resolved physical video cable wired to SH-4 `PDTRA[9:8]` (`Vga`, `Rgb`, or `Composite`).
+    pub cable: CableType,
     /// Zero-cost optional extra plug points (all `None` by default).
     pub extras: ExtraHooks,
     /// Total video frames completed since power-on.
@@ -168,6 +170,16 @@ impl Machine {
             (Broadcast::Auto, _) => Broadcast::Ntsc,
             (explicit, _) => explicit,
         };
+        let cable = match power_on.cable {
+            CableType::Auto => {
+                if broadcast == Broadcast::Pal {
+                    CableType::Rgb
+                } else {
+                    CableType::Vga
+                }
+            }
+            explicit => explicit,
+        };
         let jit = match power_on.cpu {
             CpuMode::Interpreter => None,
             CpuMode::Automatic | CpuMode::Jit => {
@@ -197,6 +209,7 @@ impl Machine {
             external_bios: None,
             power_on,
             broadcast,
+            cable,
             extras: ExtraHooks::default(),
             frame_count: 0,
             telemetry: MachineTelemetry::default(),
@@ -308,6 +321,7 @@ impl Machine {
             external_bios: self.external_bios.clone(),
             power_on,
             broadcast: self.broadcast,
+            cable: self.cable,
             extras: ExtraHooks::default(),
             frame_count: self.frame_count,
             telemetry: self.telemetry.clone(),
@@ -347,6 +361,26 @@ impl Machine {
         Region::Usa
     }
 
+    /// Resolves `CableType::Auto` from the active broadcast mode and the mounted
+    /// disc's `IP.BIN` peripherals flags (bit 4 = VGA box support): PAL (`50 Hz`)
+    /// and non-VGA discs select `CableType::Rgb` (`PDTRA[9:8] = 0b10`), while
+    /// NTSC/PAL60 VGA-capable discs (and homebrew without `IP.BIN` flags) select
+    /// `CableType::Vga` (`PDTRA[9:8] = 0b00`).
+    fn effective_cable(&self) -> CableType {
+        match self.power_on.cable {
+            CableType::Auto => {
+                if self.broadcast == Broadcast::Pal {
+                    return CableType::Rgb;
+                }
+                if self.gdrom.identity().and_then(DiscIdentity::supports_vga) == Some(false) {
+                    return CableType::Rgb;
+                }
+                CableType::Vga
+            }
+            explicit => explicit,
+        }
+    }
+
     /// Resets the Dreamcast console to power-on state while preserving persistent
     /// VMU flash images and mounted media.
     pub fn reset(&mut self) {
@@ -361,11 +395,12 @@ impl Machine {
             },
             explicit => explicit,
         };
+        self.cable = self.effective_cable();
         self.bios.init_flash(
             &mut self.holly.flash,
             region,
             self.broadcast,
-            self.power_on.cable,
+            self.cable,
             self.power_on.language,
         );
         self.pvr.reset();
@@ -375,8 +410,12 @@ impl Machine {
         self.bios.reset();
         // Wire Dreamcast video cable type onto SH-4 BSC PDTRA[9:8] external inputs,
         // and couple Port A pins 0 and 1 per Dreamcast motherboard wiring.
+        // For HLE boot, initialize PCTRA to the post-BIOS non-zero configuration
+        // (pins 9:8 as external inputs with pull-ups disabled) so WinCE ddi.dll's
+        // PCTRA != 0 check proceeds to read PDTRA[9:8] instead of defaulting to VGA.
+        self.cpu.onchip.pctra = if self.external_bios.is_none() { 0x000A_0000 } else { 0 };
         self.cpu.onchip.pdtra_ext_mask = 0x0300;
-        self.cpu.onchip.pdtra_ext_val = self.power_on.cable.pdtra_bits() << 8;
+        self.cpu.onchip.pdtra_ext_val = self.cable.pdtra_bits() << 8;
         self.cpu.onchip.pdtra_coupled_01 = true;
         self.cpu.onchip.pdtra = self.cpu.onchip.pdtra_ext_val;
         self.frame_count = 0;
@@ -1118,7 +1157,7 @@ impl Stateful for Machine {
         if !io.loading() {
             self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
         }
-        io.section(*b"DCEM", 3, |io, v| {
+        io.section(*b"DCEM", 4, |io, v| {
             self.cpu.state(io);
             self.ram.state(io);
             self.holly.state(io);
@@ -1166,6 +1205,25 @@ impl Stateful for Machine {
                 self.ta_word_len = 0;
                 self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
                 self.dmac2_completed = false;
+            }
+            if v >= 4 {
+                let mut cable = match self.cable {
+                    CableType::Auto | CableType::Vga => 0u8,
+                    CableType::Rgb => 1u8,
+                    CableType::Composite => 2u8,
+                };
+                cable.state(io);
+                if io.loading() {
+                    self.cable = match cable {
+                        1 => CableType::Rgb,
+                        2 => CableType::Composite,
+                        _ => CableType::Vga,
+                    };
+                    self.cpu.onchip.pdtra_ext_val = self.cable.pdtra_bits() << 8;
+                }
+            } else if io.loading() {
+                self.cable = self.effective_cable();
+                self.cpu.onchip.pdtra_ext_val = self.cable.pdtra_bits() << 8;
             }
         });
     }
@@ -2103,5 +2161,67 @@ mod tests {
         machine.apply_boot_result(&wince_boot);
         assert_eq!(machine.cpu.onchip.tmu_tstr, 0);
         assert_eq!(machine.cpu.onchip.tmu[0].tcr, 0);
+    }
+
+    #[test]
+    fn cable_auto_resolves_ntsc_vga_pal_rgb_and_non_vga_rgb() {
+        // 1. NTSC + VGA-capable disc (peripherals bit 4 set) -> CableType::Vga (PDTRA[9:8] = 0b00)
+        let mut machine = Machine::new_software(PowerOn::default());
+        assert_eq!(machine.power_on.cable, CableType::Auto);
+        machine.gdrom.set_identity(DiscIdentity {
+            area_symbols: "U".into(),
+            peripherals: "0799A10".into(),
+            ..DiscIdentity::default()
+        });
+        machine.reset();
+        assert_eq!(machine.broadcast, Broadcast::Ntsc);
+        assert_eq!(machine.cable, CableType::Vga);
+        assert_eq!(machine.cpu.onchip.pctra, 0x000A_0000);
+        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0000);
+
+        // 2. PAL disc (Europe) -> CableType::Rgb (PDTRA[9:8] = 0b10), even if VGA bit is set
+        machine.gdrom.set_identity(DiscIdentity {
+            area_symbols: "E".into(),
+            peripherals: "0799A10".into(),
+            ..DiscIdentity::default()
+        });
+        machine.reset();
+        assert_eq!(machine.broadcast, Broadcast::Pal);
+        assert_eq!(machine.cable, CableType::Rgb);
+        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
+
+        // 3. NTSC + non-VGA disc (peripherals bit 4 cleared) -> CableType::Rgb (PDTRA[9:8] = 0b10)
+        machine.gdrom.set_identity(DiscIdentity {
+            area_symbols: "U".into(),
+            peripherals: "0799A00".into(),
+            ..DiscIdentity::default()
+        });
+        machine.reset();
+        assert_eq!(machine.broadcast, Broadcast::Ntsc);
+        assert_eq!(machine.cable, CableType::Rgb);
+        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
+
+        // 4. Savestate preserves resolved cable + pdtra_ext_val even onto explicit-VGA machine
+        let saved = machine.save_state();
+        let mut other =
+            Machine::new_software(PowerOn { cable: CableType::Vga, ..PowerOn::default() });
+        assert_eq!(other.cable, CableType::Vga);
+        assert_eq!(other.cpu.onchip.pdtra_ext_val, 0x0000);
+        other.load_state(&saved).expect("load_state");
+        assert_eq!(other.cable, CableType::Rgb);
+        assert_eq!(other.cpu.onchip.pdtra_ext_val, 0x0200);
+
+        // 5. Explicit CableType::Vga override stays Vga even on PAL
+        let mut forced_vga =
+            Machine::new_software(PowerOn { cable: CableType::Vga, ..PowerOn::default() });
+        forced_vga.gdrom.set_identity(DiscIdentity {
+            area_symbols: "E".into(),
+            peripherals: "0799A00".into(),
+            ..DiscIdentity::default()
+        });
+        forced_vga.reset();
+        assert_eq!(forced_vga.broadcast, Broadcast::Pal);
+        assert_eq!(forced_vga.cable, CableType::Vga);
+        assert_eq!(forced_vga.cpu.onchip.pdtra_ext_val, 0x0000);
     }
 }

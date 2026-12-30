@@ -122,6 +122,7 @@ impl IpBinHeader {
             version: self.version.clone(),
             release_date: self.release_date.clone(),
             area_symbols: self.area_symbols.clone(),
+            peripherals: self.peripherals.clone(),
             boot_filename: self.boot_filename.clone(),
             format: None,
         }

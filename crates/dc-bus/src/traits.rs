@@ -334,10 +334,26 @@ pub struct DiscIdentity {
     pub release_date: String,
     /// Area symbols from IP.BIN (`0x30..0x38`, e.g., `"JUE"`).
     pub area_symbols: String,
+    /// Peripherals hex flags from IP.BIN (`0x38..0x40`, bit 0 = WinCE, bit 4 = VGA box).
+    pub peripherals: String,
     /// Boot executable filename from IP.BIN (`0x60..0x70`, usually `"1ST_READ.BIN"`).
     pub boot_filename: String,
     /// Media container format.
     pub format: Option<DiscFormat>,
+}
+
+impl DiscIdentity {
+    /// Returns `Some(true)` if `IP.BIN` peripherals hex flags set bit 4 (VGA box
+    /// support), `Some(false)` if peripherals flags are present and clear bit 4,
+    /// or `None` when no `IP.BIN` peripherals field is available (e.g. homebrew).
+    #[must_use]
+    pub fn supports_vga(&self) -> Option<bool> {
+        let trimmed = self.peripherals.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        u32::from_str_radix(trimmed, 16).ok().map(|flags| (flags & 0x10) != 0)
+    }
 }
 
 /// Read-only sector source backing a Dreamcast optical disc image.

@@ -102,7 +102,7 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
         frames: default_frames,
         cpu: CpuMode::Automatic,
         gpu: GpuMode::Automatic,
-        cable: dc_bus::config::CableType::Vga,
+        cable: dc_bus::config::CableType::Auto,
         scale: 1,
         fxaa: false,
         anisotropy: 1,
@@ -154,12 +154,13 @@ fn parse_run_opts(rest: &[String], default_frames: u64) -> Result<RunOpts, Strin
             "--cable" => {
                 let val = rest.get(i + 1).ok_or("--cable requires a value")?;
                 opts.cable = match val.to_ascii_lowercase().as_str() {
+                    "auto" => dc_bus::config::CableType::Auto,
                     "vga" => dc_bus::config::CableType::Vga,
                     "rgb" => dc_bus::config::CableType::Rgb,
                     "composite" | "av" => dc_bus::config::CableType::Composite,
                     _ => {
                         return Err(format!(
-                            "invalid --cable '{val}' (expected vga|rgb|composite)"
+                            "invalid --cable '{val}' (expected auto|vga|rgb|composite)"
                         ));
                     }
                 };

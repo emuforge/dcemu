@@ -58,8 +58,10 @@ pub enum Broadcast {
 /// Video cable type wired to SH-4 `PDTRA[9:8]` (checked by games at boot).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CableType {
-    /// VGA box (`480p` progressive, `PDTRA[9:8] = 0b00`).
+    /// Automatically select `Rgb` for PAL broadcast or non-VGA discs and `Vga` otherwise.
     #[default]
+    Auto,
+    /// VGA box (`480p` progressive, `PDTRA[9:8] = 0b00`).
     Vga,
     /// RGB SCART cable (`PDTRA[9:8] = 0b10`).
     Rgb,
@@ -73,7 +75,7 @@ impl CableType {
     #[must_use]
     pub const fn pdtra_bits(self) -> u16 {
         match self {
-            Self::Vga => 0b00,
+            Self::Auto | Self::Vga => 0b00,
             Self::Rgb => 0b10,
             Self::Composite => 0b11,
         }
@@ -174,7 +176,7 @@ pub struct PowerOn {
     pub region: Region,
     /// Broadcast standard.
     pub broadcast: Broadcast,
-    /// Video cable type (`VGA`, `RGB`, `Composite`).
+    /// Video cable type (`Auto`, `VGA`, `RGB`, `Composite`).
     pub cable: CableType,
     /// System language stored in FlashROM.
     pub language: Language,
@@ -197,7 +199,7 @@ impl Default for PowerOn {
             cpu: CpuMode::Automatic,
             region: Region::Auto,
             broadcast: Broadcast::Auto,
-            cable: CableType::Vga,
+            cable: CableType::Auto,
             language: Language::English,
             disc_speed: DiscSpeed::Console,
             port_a_vmu: true,

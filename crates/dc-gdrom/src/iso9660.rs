@@ -125,6 +125,7 @@ pub fn parse_ip_bin_header(header: &[u8]) -> Result<DiscIdentity, String> {
     Ok(DiscIdentity {
         id: String::new(),
         area_symbols: trim(0x30..0x38),
+        peripherals: trim(0x38..0x40),
         product_number: trim(0x40..0x4A),
         version: trim(0x4A..0x50),
         release_date: trim(0x50..0x58),

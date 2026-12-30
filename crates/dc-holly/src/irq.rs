@@ -71,6 +71,34 @@ impl HollyIrq {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Computes the SH-4 `IRL[3:0]` level as if `extra_nrm` and `extra_err`
+    /// were already latched into `ISTNRM` / `ISTERR`.
+    #[inline]
+    #[must_use]
+    pub fn sh4_irl_with(&self, extra_nrm: u32, extra_err: u32) -> u8 {
+        let nrm = self.istnrm | (extra_nrm & Self::ISTNRM_WRITABLE);
+        let err = self.isterr | extra_err;
+        if (nrm & self.iml6nrm) != 0
+            || (self.istext & self.iml6ext) != 0
+            || (err & self.iml6err) != 0
+        {
+            return IrqLevel::Level6.sh4_irl();
+        }
+        if (nrm & self.iml4nrm) != 0
+            || (self.istext & self.iml4ext) != 0
+            || (err & self.iml4err) != 0
+        {
+            return IrqLevel::Level4.sh4_irl();
+        }
+        if (nrm & self.iml2nrm) != 0
+            || (self.istext & self.iml2ext) != 0
+            || (err & self.iml2err) != 0
+        {
+            return IrqLevel::Level2.sh4_irl();
+        }
+        15
+    }
 }
 
 impl IrqController for HollyIrq {

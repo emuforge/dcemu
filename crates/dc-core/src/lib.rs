@@ -9,6 +9,7 @@
 
 pub mod identify;
 
+use std::cell::Cell;
 use std::path::Path;
 
 use dc_aica::Aica;
@@ -148,6 +149,13 @@ pub struct Machine {
     dmac2_sar: u32,
     /// Whether one or more CH2 DMAs completed during the active CPU slice.
     dmac2_completed: bool,
+    /// Pending CH2 DMA completion IRQs held for 2 block exits so Kamui2 finishes
+    /// post-`SB_C2DST` queue bookkeeping (`entry->state = 3`) before IRL6 preempts.
+    ch2_irq_nrm: u32,
+    /// Pending CH2 DMA error IRQs.
+    ch2_irq_err: u32,
+    /// Block-exit countdown before `ch2_irq_nrm`/`ch2_irq_err` drive `irl_level()`.
+    ch2_irq_delay: Cell<u8>,
 }
 
 impl Machine {
@@ -199,6 +207,9 @@ impl Machine {
             dirty_ram_ranges: Vec::with_capacity(16),
             dmac2_sar: 0,
             dmac2_completed: false,
+            ch2_irq_nrm: 0,
+            ch2_irq_err: 0,
+            ch2_irq_delay: Cell::new(0),
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -307,6 +318,9 @@ impl Machine {
             dirty_ram_ranges: Vec::with_capacity(16),
             dmac2_sar: self.dmac2_sar,
             dmac2_completed: self.dmac2_completed,
+            ch2_irq_nrm: self.ch2_irq_nrm,
+            ch2_irq_err: self.ch2_irq_err,
+            ch2_irq_delay: Cell::new(self.ch2_irq_delay.get()),
         }
     }
 
@@ -640,6 +654,15 @@ impl Machine {
             self.cpu.onchip.dmac[2].chcr |= 2; // TE (Transfer End)
             self.dmac2_completed = false;
         }
+        if self.ch2_irq_nrm != 0 {
+            self.holly.irq.raise_normal(self.ch2_irq_nrm);
+            self.ch2_irq_nrm = 0;
+        }
+        if self.ch2_irq_err != 0 {
+            self.holly.irq.raise_error(self.ch2_irq_err);
+            self.ch2_irq_err = 0;
+        }
+        self.ch2_irq_delay.set(0);
 
         self.holly_events.clear();
         self.holly.drain_events(&mut self.holly_events);
@@ -946,6 +969,9 @@ impl Machine {
                 dirty_ram_ranges: &mut self.dirty_ram_ranges,
                 dmac2_sar: &mut self.dmac2_sar,
                 dmac2_completed: &mut self.dmac2_completed,
+                ch2_irq_nrm: &mut self.ch2_irq_nrm,
+                ch2_irq_err: &mut self.ch2_irq_err,
+                ch2_irq_delay: &self.ch2_irq_delay,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -990,6 +1016,9 @@ impl Machine {
                     dirty_ram_ranges: &mut self.dirty_ram_ranges,
                     dmac2_sar: &mut self.dmac2_sar,
                     dmac2_completed: &mut self.dmac2_completed,
+                    ch2_irq_nrm: &mut self.ch2_irq_nrm,
+                    ch2_irq_err: &mut self.ch2_irq_err,
+                    ch2_irq_delay: &self.ch2_irq_delay,
                     watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
@@ -1075,6 +1104,29 @@ impl Stateful for Machine {
     }
 }
 
+/// Collects normal/error IRQs produced during an in-slice CH2 DMA burst.
+#[derive(Default)]
+struct Ch2IrqSink {
+    normal: u32,
+    error: u32,
+}
+
+impl IrqController for Ch2IrqSink {
+    fn raise_normal(&mut self, bits: u32) {
+        self.normal |= bits;
+    }
+
+    fn set_external(&mut self, _bits: u32, _asserted: bool) {}
+
+    fn raise_error(&mut self, bits: u32) {
+        self.error |= bits;
+    }
+
+    fn sh4_irl(&self) -> u8 {
+        15
+    }
+}
+
 fn write_area4_or_vram_burst_with(
     pvr: &mut Pvr,
     lmmode0: u32,
@@ -1136,11 +1188,29 @@ struct SystemBus<'a> {
     dirty_ram_ranges: &'a mut Vec<(u32, u32)>,
     dmac2_sar: &'a mut u32,
     dmac2_completed: &'a mut bool,
+    ch2_irq_nrm: &'a mut u32,
+    ch2_irq_err: &'a mut u32,
+    ch2_irq_delay: &'a Cell<u8>,
     watch: Option<&'a mut BusWatch>,
 }
 
 impl SystemBus<'_> {
+    #[inline]
+    fn flush_ch2_irqs_if_ready(&mut self) {
+        if self.ch2_irq_delay.get() == 0 && (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 {
+            if *self.ch2_irq_nrm != 0 {
+                self.holly.irq.raise_normal(*self.ch2_irq_nrm);
+                *self.ch2_irq_nrm = 0;
+            }
+            if *self.ch2_irq_err != 0 {
+                self.holly.irq.raise_error(*self.ch2_irq_err);
+                *self.ch2_irq_err = 0;
+            }
+        }
+    }
+
     fn read_le(&mut self, addr: u32, size: u32, at: u64) -> u32 {
+        self.flush_ch2_irqs_if_ready();
         let p = addr & PHYS_MASK;
         if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
@@ -1230,6 +1300,7 @@ impl SystemBus<'_> {
     }
 
     fn write_le(&mut self, addr: u32, size: u32, val: u32, at: u64) {
+        self.flush_ch2_irqs_if_ready();
         let p = addr & PHYS_MASK;
         if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
@@ -1285,15 +1356,18 @@ impl SystemBus<'_> {
             }
             let reg = p & !3;
             if reg == 0x005F_6808 && (val & 1) != 0 {
-                // Execute CH2 DMA bursts immediately in strict FIFO order and raise
-                // completion IRQs directly into HOLLY so queued Kamui2 CH2 DMA chains
-                // finish before subsequent main-thread Store Queue TA writes.
+                // Execute CH2 DMA bursts immediately in strict FIFO order relative to
+                // Store Queue TA writes, while deferring completion IRQ delivery by
+                // 2 SH-4 block exits (~20-40 cycles) so Kamui2 finishes post-SB_C2DST
+                // queue bookkeeping (e.g. Alone in the Dark) before IRL6 preempts yet
+                // queued CH2 chains finish well before later SQ bursts (Vanishing Point).
                 let src = *self.dmac2_sar;
                 let dst_p = self.holly.sb_c2dstat & PHYS_MASK;
                 let byte_len = (self.holly.sb_c2dlen as usize) & !31;
                 let ram_mask = MAIN_RAM_SIZE - 1;
                 let lmmode0 = self.holly.sb_lmmode0;
                 let lmmode1 = self.holly.sb_lmmode1;
+                let mut sink = Ch2IrqSink::default();
                 let mut off = 0usize;
                 while off < byte_len {
                     let mut pkt = [0u8; 32];
@@ -1304,7 +1378,7 @@ impl SystemBus<'_> {
                         self.pvr,
                         lmmode0,
                         lmmode1,
-                        &mut self.holly.irq,
+                        &mut sink,
                         self.telemetry,
                         dst_p.wrapping_add(off as u32),
                         &pkt,
@@ -1314,7 +1388,9 @@ impl SystemBus<'_> {
                 *self.dmac2_sar = src.wrapping_add(byte_len as u32);
                 *self.dmac2_completed = true;
                 self.holly.sb_c2dst = 0;
-                self.holly.irq.raise_normal(istnrm::PVR_CH2_DMA_DONE);
+                *self.ch2_irq_nrm |= sink.normal | istnrm::PVR_CH2_DMA_DONE;
+                *self.ch2_irq_err |= sink.error;
+                self.ch2_irq_delay.set(2);
                 self.telemetry.ch2_dmas += 1;
                 return;
             }
@@ -1459,6 +1535,16 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     #[inline]
     fn irl_level(&self) -> u8 {
+        let nrm = *self.ch2_irq_nrm;
+        let err = *self.ch2_irq_err;
+        if (nrm | err) != 0 {
+            let d = self.ch2_irq_delay.get();
+            if d > 0 {
+                self.ch2_irq_delay.set(d - 1);
+                return self.holly.irq.sh4_irl();
+            }
+            return self.holly.irq.sh4_irl_with(nrm, err);
+        }
         self.holly.irq.sh4_irl()
     }
 
@@ -1833,6 +1919,9 @@ mod tests {
             dirty_ram_ranges: &mut machine.dirty_ram_ranges,
             dmac2_sar: &mut machine.dmac2_sar,
             dmac2_completed: &mut machine.dmac2_completed,
+            ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+            ch2_irq_err: &mut machine.ch2_irq_err,
+            ch2_irq_delay: &machine.ch2_irq_delay,
             watch: None,
         };
         bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
@@ -1842,6 +1931,11 @@ mod tests {
         let mut opaque_sq = [0u8; 32];
         opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
         bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
+        // CH2 completion IRQs wait 2 block exits before raising IRL, then flush at slice end.
+        assert_eq!(bus.irl_level(), 15);
+        assert_eq!(bus.irl_level(), 15);
+        drop(bus);
+        machine.service_holly_events();
 
         // CH2 DMA must have completed before the SQ burst, raising TA_TRANS_DONE (not TA_OPAQUE_DONE).
         assert_ne!(machine.holly.irq.istnrm & istnrm::PVR_CH2_DMA_DONE, 0);

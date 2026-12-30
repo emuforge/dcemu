@@ -5,14 +5,16 @@ use std::path::PathBuf;
 
 use dc_bus::config::Region;
 use dc_bus::traits::{DiscFormat, DiscIdentity};
-use forge_lab::report::{Outcome, Stage};
+use forge_lab::picture::Control;
+use forge_lab::report::{Outcome, Stage, Who};
 
+use crate::games;
 use crate::identify::{
     TitleIdentity, infer_region, is_skipped_name, release_word, stratify_sample,
 };
 use crate::run;
-use crate::session::{DcSession, controller_input_for_buttons};
-use crate::sweep::{Record, summarize_records, unattended_buttons};
+use crate::session::{DcSession, compare_control_frames, controller_input_for_buttons};
+use crate::sweep::{Record, summarize_records, unattended_buttons, vouch_with_commit};
 
 #[test]
 fn help_and_version_commands_succeed() {
@@ -63,11 +65,72 @@ fn controller_button_mapping_rejects_unknown_names() {
 }
 
 #[test]
+fn games_list_is_valid() {
+    games::check(games::GAMES).expect("apps/dcemu-lab/games.tsv must be valid");
+    assert!(!games::all(games::GAMES).is_empty());
+}
+
+#[test]
 fn unattended_schedule_holds_off_until_after_first_picture() {
     assert!(unattended_buttons(0, false).is_empty());
     assert!(unattended_buttons(239, false).is_empty());
     assert_eq!(unattended_buttons(240, false), vec!["start".to_owned()]);
     assert_eq!(unattended_buttons(340, false), vec!["a".to_owned()]);
+    // Second half never presses start (avoids pausing gameplay)
+    assert_eq!(unattended_buttons(240, true), vec!["a".to_owned()]);
+    assert_eq!(unattended_buttons(260, true), vec!["stick_right".to_owned(), "right".to_owned()]);
+}
+
+#[test]
+fn compare_control_frames_proves_directional_difference() {
+    let make = |val: u8| (16usize, 16usize, vec![val; 16 * 16 * 4]);
+    let idle = make(10);
+    let left = make(120);
+    let right = make(220);
+    let control = compare_control_frames([&idle, &idle, &left, &left, &right, &right])
+        .expect("control should measure");
+    assert!(control.proven());
+    assert!(compare_control_frames([&idle, &idle, &idle, &idle, &idle, &idle]).is_none());
+}
+
+#[test]
+fn vouch_requires_proven_directional_control() {
+    let dir = std::env::temp_dir().join(format!("dcemu-lab-vouch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ident = TitleIdentity::from_disc(
+        DiscIdentity {
+            id: "0123456789abcdef0123456789abcdef01234567".into(),
+            title: "Test".into(),
+            version: "V1.000".into(),
+            ..DiscIdentity::default()
+        },
+        "test",
+    );
+    let mut rec = Record::new("abcdef012345", &ident);
+    rec.id = "test-game".into();
+    rec.release = "usa-01234567".into();
+    rec.outcome = Outcome::Running;
+    rec.first_picture = Some(1.0);
+    rec.control = Some(Control { noise: 0.0, left_right: 30.0, idle_input: 20.0 });
+    rec.directions = false;
+    let run_dir = rec.folder(&dir);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    rec.write(&run_dir).unwrap();
+
+    let vouch_file = dir.join("seen.json");
+    std::fs::write(&vouch_file, r#"{"in-game":["test-game-usa-01234567"]}"#).unwrap();
+    assert!(vouch_with_commit(&vouch_file, Who::Agent, &dir, "abcdef012345").is_err());
+
+    rec.directions = true;
+    rec.write(&run_dir).unwrap();
+    assert_eq!(vouch_with_commit(&vouch_file, Who::Agent, &dir, "abcdef012345").unwrap(), (1, 0));
+    let updated = Record::read(&run_dir).unwrap();
+    assert_eq!(updated.vouched, Some(Who::Agent));
+    assert_eq!(updated.stage(), Stage::InGame);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

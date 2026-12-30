@@ -1,8 +1,8 @@
 //! Unattended batch sweeping, summary reporting, batch packing, and savestate
 //! reload determinism checking on top of `forge-lab`.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,8 +16,9 @@ use forge_lab::queue::{self, Ended};
 use forge_lab::report::{Outcome, Stage, Who, signature, today};
 use serde::{Deserialize, Serialize};
 
+use crate::games::{self, Game};
 use crate::identify::{self, TitleIdentity};
-use crate::session::{DcSession, JPEG_QUALITY, SessionConfig};
+use crate::session::{DcSession, JPEG_QUALITY, SessionConfig, encode_jpeg_rgba};
 
 /// Emulator id registered in `dcemu-compatibility/emulator.json`.
 pub(crate) const EMULATOR_ID: &str = "dcemu";
@@ -34,12 +35,24 @@ const RECORD_FILE: &str = "sweep.json";
 const LOOK_EVERY: u32 = 30;
 /// Frames after the first picture before unattended presses begin.
 const FIRST_PRESS: u32 = 240;
+/// How often controls are measured from a saved state, in frames (10 s at 60 Hz).
+const MEASURE_EVERY: u32 = 600;
+/// How long each control-probing branch holds its input, in frames (1 s at 60 Hz).
+const HOLD_FRAMES: u32 = 60;
+/// Control input pairs probed in priority order (directions first, then action buttons).
+const CONTROL_PAIRS: [(&[&str], &[&str]); 3] = [
+    (&["left", "stick_left"], &["right", "stick_right"]),
+    (&["up", "stick_up"], &["down", "stick_down"]),
+    (&["a"], &["start"]),
+];
+/// Number of leading pairs in [`CONTROL_PAIRS`] that are directional inputs.
+const DIRECTIONS: usize = 2;
 /// Mean greyscale distance above which a picture counts as a new scene.
 const NEW_SCENE: f64 = 12.0;
 /// Maximum distinct scenes kept in memory before selecting `SHOWN` (2) JPEGs.
 const SCENES_KEPT: usize = 24;
 /// Subprocess wall-clock timeout multiplier per emulated second.
-const LIMIT_MULTIPLIER: u64 = 12;
+const LIMIT_MULTIPLIER: u64 = 16;
 
 /// Per-run JSON record written beside a title's sweep pictures.
 ///
@@ -69,6 +82,9 @@ pub(crate) struct Record {
     /// Control proof measurement, if performed.
     #[serde(default)]
     pub control: Option<Control>,
+    /// True when directional inputs proved control (required for `in-game` vouching).
+    #[serde(default)]
+    pub directions: bool,
     /// Who vouched for `in-game` or `playable`, if anyone.
     #[serde(default)]
     pub vouched: Option<Who>,
@@ -82,6 +98,9 @@ pub(crate) struct Record {
     /// Active CPU+GPU backend string (e.g. `jit-vulkan` or `jit-software`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Active Vulkan physical device name when hardware rendering was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_device: Option<String>,
     /// Wall-clock seconds taken by the sweep run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_seconds: Option<f64>,
@@ -184,10 +203,12 @@ impl Record {
             first_picture: None,
             scenes: 0,
             control: None,
+            directions: false,
             vouched: None,
             movie: None,
             audio_peak: None,
             backend: None,
+            gpu_device: None,
             wall_seconds: None,
             avg_fps: None,
             p95_frame_ms: None,
@@ -218,6 +239,16 @@ impl Record {
             is_wince: identity.is_wince,
             scif_output: None,
         }
+    }
+
+    /// Creates an initial record from a curated `games.tsv` catalog entry and
+    /// IP.BIN identity metadata.
+    pub(crate) fn new_from_game(commit: &str, game: &Game, identity: &TitleIdentity) -> Self {
+        let mut rec = Self::new(commit, identity);
+        rec.id = game.id.to_owned();
+        rec.release = game.release.to_owned();
+        rec.name = game.name.to_owned();
+        rec
     }
 
     /// Run output folder under `out` (`<id>-<release>`).
@@ -350,8 +381,12 @@ pub(crate) fn all_records(out: &Path) -> Vec<(PathBuf, Record)> {
     records
 }
 
-/// Unattended Dreamcast button schedule using Start and A presses to advance
-/// past publisher logos, title screens, and menus without pressing B.
+/// Unattended Dreamcast button schedule:
+/// - First half: alternates Start and A every 100 frames to advance past
+///   publisher logos, VMU prompts, intro FMVs, title screens, and menus
+///   (without pressing B).
+/// - Second half: holds right (`stick_right` + `right`) and taps A / X without
+///   pressing Start (which pauses gameplay) or B (which backs out of menus).
 pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<String> {
     let Some(time) = since_first.checked_sub(FIRST_PRESS) else {
         return Vec::new();
@@ -361,13 +396,12 @@ pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<Str
     if second_half {
         if (20..60).contains(&at) {
             out.push("stick_right".to_owned());
+            out.push("right".to_owned());
         }
         if at < 10 {
-            if turn.is_multiple_of(3) {
-                out.push("start".to_owned());
-            } else {
-                out.push("a".to_owned());
-            }
+            out.push("a".to_owned());
+        } else if (50..60).contains(&at) {
+            out.push("x".to_owned());
         }
     } else if at < 10 {
         if turn.is_multiple_of(2) {
@@ -380,8 +414,8 @@ pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<Str
 }
 
 /// Runs a single title inside the current process (`sweep --run-one`), writing
-/// its `sweep.json` record and up to 2 JPEG pictures (`forge_lab::data::chosen`)
-/// plus `last.jpg` into `folder`.
+/// its `sweep.json` record, up to 2 JPEG pictures (`forge_lab::data::chosen`),
+/// `control.jpg` (when controls are proven), and `last.jpg` into `folder`.
 pub(crate) fn run_one_with_commit(
     game: &Path,
     seconds: u64,
@@ -390,17 +424,23 @@ pub(crate) fn run_one_with_commit(
     config: SessionConfig,
 ) -> Result<Record, String> {
     let ident = identify::identify_path(game)?;
-    check_not_blocked(SYSTEM_ID, &ident.id)?;
+    let catalog = games::all(games::GAMES);
+    let mut record = match catalog.get(ident.id.as_str()) {
+        Some(entry) => Record::new_from_game(commit, entry, &ident),
+        None => Record::new(commit, &ident),
+    };
+    check_not_blocked(SYSTEM_ID, &record.id)?;
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     for old in scene_files(folder) {
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
-    let last_jpg_path = folder.join("last.jpg");
-    if last_jpg_path.is_file() {
-        let _ = std::fs::remove_file(&last_jpg_path);
+    for extra in ["last.jpg", "control.jpg"] {
+        let p = folder.join(extra);
+        if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
-    let mut record = Record::new(commit, &ident);
     let mut session = match DcSession::open(game, ident, config) {
         Ok(session) => session,
         Err(why) => {
@@ -413,8 +453,11 @@ pub(crate) fn run_one_with_commit(
     };
 
     record.backend = Some(session.backend_label());
+    record.gpu_device = session.gpu_device().map(ToOwned::to_owned);
     let rate = session.rate();
     let total_frames = ((seconds as f64) * rate).round().max(1.0) as u32;
+    let final_probe_frame = total_frames.saturating_sub(HOLD_FRAMES);
+    let mut best_pair = CONTROL_PAIRS.len() - 1;
     let mut seen: Vec<Print> = Vec::new();
     let mut scene_jpegs: Vec<Vec<u8>> = Vec::new();
     let mut first_frame: Option<u32> = None;
@@ -461,6 +504,29 @@ pub(crate) fn run_one_with_commit(
                 }
             }
         }
+
+        let probe_due = since >= FIRST_PRESS
+            && frame + HOLD_FRAMES <= total_frames
+            && (frame.is_multiple_of(MEASURE_EVERY) || frame == final_probe_frame);
+        if probe_due {
+            let (pw, ph, prgba) = {
+                let (w, h, rgba) = session.capture();
+                (w, h, rgba.to_vec())
+            };
+            if let Ok(Some((pair, control))) =
+                session.measure_control(&CONTROL_PAIRS[..=best_pair], HOLD_FRAMES)
+            {
+                best_pair = pair;
+                record.control = Some(control);
+                record.directions = pair < DIRECTIONS;
+                if pw > 0
+                    && ph > 0
+                    && let Ok(jpg) = encode_jpeg_rgba(pw, ph, &prgba, JPEG_QUALITY)
+                {
+                    let _ = std::fs::write(folder.join("control.jpg"), jpg);
+                }
+            }
+        }
     }
     let wall_s = wall_start.elapsed().as_secs_f64().max(1e-6);
 
@@ -470,7 +536,7 @@ pub(crate) fn run_one_with_commit(
         std::fs::write(&path, jpg).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Ok(jpg) = session.encode_jpeg(JPEG_QUALITY) {
-        let _ = std::fs::write(&last_jpg_path, jpg);
+        let _ = std::fs::write(folder.join("last.jpg"), jpg);
     }
 
     frame_ms_list.sort_by(f64::total_cmp);
@@ -590,12 +656,12 @@ pub(crate) fn sweep(
     config: SessionConfig,
 ) -> Result<(), String> {
     let all_files = identify::find_games(paths)?;
-    let files = identify::stratify_sample(all_files, count);
-    println!("{} files to inspect", files.len());
+    let catalog = games::all(games::GAMES);
+    println!("{} files to inspect", all_files.len());
 
     let mut work: BTreeMap<PathBuf, (PathBuf, Record)> = BTreeMap::new();
     let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for path in files {
+    for path in all_files {
         let ident = match identify::identify_path(&path) {
             Ok(ident) => ident,
             Err(_) => {
@@ -603,11 +669,15 @@ pub(crate) fn sweep(
                 continue;
             }
         };
-        if check_not_blocked(SYSTEM_ID, &ident.id).is_err() {
+        let Some(game) = catalog.get(ident.id.as_str()) else {
+            *skipped.entry("not in games.tsv").or_default() += 1;
+            continue;
+        };
+        if check_not_blocked(SYSTEM_ID, game.id).is_err() {
             *skipped.entry("blocked by forge_lab::data::BLOCKED").or_default() += 1;
             continue;
         }
-        let record = Record::new(COMMIT, &ident);
+        let record = Record::new_from_game(COMMIT, game, &ident);
         let folder = record.folder(out);
         match work.entry(folder) {
             Entry::Vacant(entry) => {
@@ -620,6 +690,15 @@ pub(crate) fn sweep(
     }
     for (why, count) in skipped {
         println!("skipped: {count:5}  {why}");
+    }
+
+    if let Some(n) = count
+        && n < work.len()
+    {
+        let keys: Vec<PathBuf> = work.keys().cloned().collect();
+        let sampled: BTreeSet<PathBuf> =
+            identify::stratify_sample(keys, Some(n)).into_iter().collect();
+        work.retain(|folder, _| sampled.contains(folder));
     }
 
     let total_found = work.len();
@@ -671,8 +750,14 @@ pub(crate) fn sweep(
                 } else {
                     format!(" {}", done_rec.why)
                 };
+                let stage = done_rec.stage().name();
+                let ctrl = if done_rec.control.is_some_and(|c| c.proven()) {
+                    if done_rec.directions { " dir-ok" } else { " btn-ok" }
+                } else {
+                    ""
+                };
                 println!(
-                    "[{idx}/{to_run}] {} ({}): {} scenes={} renders={} sys={}{fps}{why_part}{tag}",
+                    "[{idx}/{to_run}] {} ({}): {} {stage}{ctrl} scenes={} renders={} sys={}{fps}{why_part}{tag}",
                     done_rec.name,
                     done_rec.release,
                     done_rec.outcome.name(),
@@ -833,9 +918,81 @@ pub(crate) fn print_summary(out: &Path) {
     }
 }
 
+/// Lists the files in `paths` that match `games.tsv`, printing `id`, `release`,
+/// `name`, and `path` (tab-separated) to stdout and skipped counts to stderr.
+pub(crate) fn list_games(paths: &[String]) -> Result<(), String> {
+    let files = identify::find_games(paths)?;
+    let catalog = games::all(games::GAMES);
+    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for path in files {
+        let Ok(ident) = identify::identify_path(&path) else {
+            *skipped.entry("cannot be read").or_default() += 1;
+            continue;
+        };
+        let Some(game) = catalog.get(ident.id.as_str()) else {
+            *skipped.entry("not in games.tsv").or_default() += 1;
+            continue;
+        };
+        if check_not_blocked(SYSTEM_ID, game.id).is_err() {
+            *skipped.entry("blocked by forge_lab::data::BLOCKED").or_default() += 1;
+            continue;
+        }
+        println!("{}\t{}\t{}\t{}", game.id, game.release, game.name, path.display());
+    }
+    for (why, n) in skipped {
+        eprintln!("left out: {n:5}  {why}");
+    }
+    Ok(())
+}
+
+/// JSON payload accepted by `dcemu-lab vouch FILE --by agent|person`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Seen {
+    in_game: BTreeSet<String>,
+    playable: BTreeMap<String, Movie>,
+}
+
+/// Records human or agent visual vouching for `in-game` or `playable` runs in `out`.
+/// Validates every listed run before writing anything.
+pub(crate) fn vouch_with_commit(
+    file: &Path,
+    by: Who,
+    out: &Path,
+    commit: &str,
+) -> Result<(usize, usize), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let seen: Seen = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut records: BTreeMap<String, (PathBuf, Record)> = all_records(out)
+        .into_iter()
+        .filter(|(_, record)| record.commit == commit)
+        .map(|(folder, record)| (format!("{}-{}", record.id, record.release), (folder, record)))
+        .collect();
+
+    let names: BTreeSet<&String> = seen.in_game.iter().chain(seen.playable.keys()).collect();
+    for &name in &names {
+        let (_, record) = records.get_mut(name).ok_or_else(|| format!("{name}: no such run"))?;
+        record.movie = seen.playable.get(name).cloned();
+        if record.movie.is_none() && !record.control.is_some_and(|c| c.proven()) {
+            return Err(format!("{name}: nothing proves that its controls work"));
+        }
+        if record.movie.is_none() && !record.directions {
+            return Err(format!("{name}: no direction did anything, as in a demo"));
+        }
+        record.vouched = Some(by);
+    }
+    for name in names {
+        let (folder, record) = &records[name];
+        record.write(folder)?;
+    }
+    println!("in game: {}, playable: {}", seen.in_game.len(), seen.playable.len());
+    Ok((seen.in_game.len(), seen.playable.len()))
+}
+
 /// Packs current-commit runs from `out` into a new batch directory `to`,
-/// validating against `database_dir` (`emulator.json` and `titles.json`) and
-/// calling `forge_lab::batch::write` (which refuses `-dirty` builds).
+/// merging any missing `games.tsv` titles into `titles.json`, validating
+/// against `database_dir` (`emulator.json` and `titles.json`), and calling
+/// `forge_lab::batch::write` (which refuses `-dirty` builds).
 pub(crate) fn pack_with_commit(
     to: &Path,
     database_dir: &Path,
@@ -847,23 +1004,35 @@ pub(crate) fn pack_with_commit(
         return Err("the database is for another emulator or console".into());
     }
 
+    let mut titles = database.titles;
+    let catalog: BTreeMap<(&str, &str), Game> =
+        games::all(games::GAMES).into_values().map(|g| ((g.id, g.release), g)).collect();
+
     let mut found = Vec::new();
-    let mut unknown_titles = Vec::new();
-    let mut skipped_other_commit = 0usize;
+    let mut skipped_other = 0usize;
+    let mut gpu_name: Option<String> = None;
 
     for (folder, record) in all_records(out) {
         if record.commit != commit {
-            skipped_other_commit += 1;
+            skipped_other += 1;
             continue;
         }
         if check_not_blocked(SYSTEM_ID, &record.id).is_err() {
             continue;
         }
-        let Some(title) = database.titles.get(&record.id) else {
-            unknown_titles.push(record.id.clone());
+        let Some(game) = catalog.get(&(&*record.id, &*record.release)) else {
+            skipped_other += 1;
             continue;
         };
+        let title = titles.entry(record.id.clone()).or_insert_with(|| game.title());
         title.validate().map_err(|why| format!("titles.json: {}: {why}", title.id))?;
+
+        if gpu_name.is_none()
+            && let Some(dev) = record.gpu_device.as_deref()
+            && !dev.trim().is_empty()
+        {
+            gpu_name = Some(dev.to_owned());
+        }
 
         let pictures = if title.pictures {
             let all_pics = scene_files(&folder);
@@ -878,23 +1047,29 @@ pub(crate) fn pack_with_commit(
         found.push(Found { run: record.to_run(), pictures });
     }
 
-    if !unknown_titles.is_empty() {
-        unknown_titles.sort();
-        unknown_titles.dedup();
+    let refused: Vec<String> = titles
+        .values()
+        .filter_map(|t| t.validate().err().map(|why| format!("{}: {why} ({:?})", t.id, t.name)))
+        .collect();
+    if !refused.is_empty() {
         return Err(format!(
-            "titles missing from {}/titles.json: {}",
-            database_dir.display(),
-            unknown_titles.join(", ")
+            "the database would refuse these titles; change games.tsv:\n{}",
+            refused.join("\n")
         ));
     }
 
-    let host = batch::host("not used");
+    let host = batch::host(gpu_name.as_deref().unwrap_or("not used"));
     let batch = batch::write(to, EMULATOR_ID, COMPAT_REPO, commit, host, found)?;
+    let lines: Result<Vec<_>, _> = titles.values().map(serde_json::to_string).collect();
+    let text = format!("[\n{}\n]\n", lines.map_err(|e| e.to_string())?.join(",\n"));
+    let titles_path = to.join("titles.json");
+    std::fs::write(&titles_path, text).map_err(|e| format!("{}: {e}", titles_path.display()))?;
     println!(
-        "{}: {} runs, {:.1} MB of pictures; {skipped_other_commit} other-build record(s) skipped",
+        "{}: {} runs, {:.1} MB of pictures, {} titles; {skipped_other} other-build/non-catalog record(s) skipped",
         to.join(&batch.id).display(),
         batch.runs.len(),
-        batch.media.as_ref().map_or(0.0, |m| m.bytes as f64 / 1e6)
+        batch.media.as_ref().map_or(0.0, |m| m.bytes as f64 / 1e6),
+        titles.len()
     );
     Ok(batch)
 }

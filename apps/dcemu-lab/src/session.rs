@@ -15,7 +15,6 @@ use dc_bus::traits::{
 use dc_core::Machine;
 use dc_pvr::SoftwarePvrBackend;
 use dc_pvr_vk::VulkanPvrBackend;
-#[cfg(any(unix, test))]
 use forge_lab::picture::Control;
 use forge_lab::picture::Print;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -192,12 +191,59 @@ pub(crate) struct SessionTelemetry {
     pub scif_output: String,
 }
 
+/// Minimum changed pixels required for a control measurement (matching `forge-sweep`).
+const CHANGED_PIXELS: usize = 32;
+/// Maximum changed pixels fed to `Print::from_rgba` (stride-sampled above this for speed).
+const MAX_CHANGED_SAMPLE: usize = 4096;
+
+/// Compares six captured RGBA8888 frames (`[idle1, idle2, a1, a2, b1, b2]`)
+/// over pixels that differ across any of them, matching `forge-sweep`.
+pub(crate) fn compare_control_frames(frames: [&(usize, usize, Vec<u8>); 6]) -> Option<Control> {
+    let shape = |f: &&(usize, usize, Vec<u8>)| (f.0, f.1, f.2.len());
+    let expected = shape(&frames[0]);
+    if expected.0 == 0 || expected.1 == 0 || frames.iter().any(|f| shape(f) != expected) {
+        return None;
+    }
+    let pixel_count = expected.0.checked_mul(expected.1)?;
+    if expected.2 != pixel_count.checked_mul(4)? {
+        return None;
+    }
+    let px = frames.map(|f| f.2.as_chunks::<4>().0);
+    let mut changed: Vec<usize> = Vec::new();
+    for i in 0..pixel_count {
+        let base = px[0][i];
+        if px[1..].iter().any(|p| p[i][0] != base[0] || p[i][1] != base[1] || p[i][2] != base[2]) {
+            changed.push(i);
+        }
+    }
+    if changed.len() < CHANGED_PIXELS {
+        return None;
+    }
+    let sampled: Vec<usize> = if changed.len() > MAX_CHANGED_SAMPLE {
+        let step = changed.len() / MAX_CHANGED_SAMPLE;
+        changed.into_iter().step_by(step.max(1)).take(MAX_CHANGED_SAMPLE).collect()
+    } else {
+        changed
+    };
+    let width = u32::try_from(sampled.len()).ok()?;
+    let make_print = |pixels: &[[u8; 4]]| {
+        let mut rgba = Vec::with_capacity(sampled.len() * 4);
+        for &i in &sampled {
+            rgba.extend_from_slice(&[pixels[i][0], pixels[i][1], pixels[i][2], 0xFF]);
+        }
+        Print::from_rgba(width, 1, &rgba)
+    };
+    let prints = px.into_iter().map(make_print).collect::<Option<Vec<_>>>()?;
+    Control::measure(&prints[..2], &prints[2..4], &prints[4..])
+}
+
 /// A live headless Sega Dreamcast console running one title with zero extras enabled.
 pub(crate) struct DcSession {
     machine: Machine,
     /// Canonical identity of the loaded title.
     #[cfg(any(unix, test))]
     pub identity: TitleIdentity,
+    gpu_device: Option<String>,
     pad_a: ControllerInput,
     frame_buf: PvrFrame,
     audio_scratch: Vec<i16>,
@@ -215,7 +261,7 @@ impl DcSession {
         identity: TitleIdentity,
         config: SessionConfig,
     ) -> Result<Self, String> {
-        let mut machine = Self::new_base_machine(&identity, config)?;
+        let (mut machine, gpu_device) = Self::new_base_machine(&identity, config)?;
         if matches!(identity.format, Some(DiscFormat::Elf | DiscFormat::Bin)) {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -224,13 +270,14 @@ impl DcSession {
         } else {
             machine.load_disc_path(path)?;
         }
-        Ok(Self::finish(machine, identity))
+        Ok(Self::finish(machine, identity, gpu_device))
     }
 
     /// Creates a headless session directly from an in-memory binary executable.
     #[cfg(test)]
     pub(crate) fn from_binary(bytes: &[u8], identity: TitleIdentity) -> Result<Self, String> {
-        let mut machine = Self::new_base_machine(&identity, SessionConfig::deterministic())?;
+        let (mut machine, gpu_device) =
+            Self::new_base_machine(&identity, SessionConfig::deterministic())?;
         let disc_id = dc_bus::traits::DiscIdentity {
             id: identity.id.clone(),
             title: identity.label.clone(),
@@ -238,13 +285,13 @@ impl DcSession {
             ..dc_bus::traits::DiscIdentity::default()
         };
         machine.load_binary(bytes, disc_id)?;
-        Ok(Self::finish(machine, identity))
+        Ok(Self::finish(machine, identity, gpu_device))
     }
 
     fn new_base_machine(
         identity: &TitleIdentity,
         config: SessionConfig,
-    ) -> Result<Machine, String> {
+    ) -> Result<(Machine, Option<String>), String> {
         let power_on = PowerOn {
             cpu: config.cpu,
             gpu: config.gpu,
@@ -253,26 +300,35 @@ impl DcSession {
             render: PvrRenderConfig::default(),
             ..PowerOn::default()
         };
-        let backend: Box<dyn PvrBackend> = match config.gpu {
-            GpuMode::Software => Box::new(SoftwarePvrBackend::new()),
-            GpuMode::Vulkan => Box::new(VulkanPvrBackend::try_new(power_on.render)?),
+        let (backend, gpu_device): (Box<dyn PvrBackend>, Option<String>) = match config.gpu {
+            GpuMode::Software => (Box::new(SoftwarePvrBackend::new()), None),
+            GpuMode::Vulkan => {
+                let vk = VulkanPvrBackend::try_new(power_on.render)?;
+                let name = vk.device_name().to_owned();
+                (Box::new(vk), Some(name))
+            }
             GpuMode::Automatic => match VulkanPvrBackend::try_new(power_on.render) {
-                Ok(vk) => Box::new(vk),
-                Err(_) => Box::new(SoftwarePvrBackend::new()),
+                Ok(vk) => {
+                    let name = vk.device_name().to_owned();
+                    (Box::new(vk), Some(name))
+                }
+                Err(_) => (Box::new(SoftwarePvrBackend::new()), None),
             },
         };
-        Ok(Machine::new(power_on, backend))
+        Ok((Machine::new(power_on, backend), gpu_device))
     }
 
     fn finish(
         machine: Machine,
         #[cfg(any(unix, test))] identity: TitleIdentity,
         #[cfg(not(any(unix, test)))] _identity: TitleIdentity,
+        gpu_device: Option<String>,
     ) -> Self {
         Self {
             machine,
             #[cfg(any(unix, test))]
             identity,
+            gpu_device,
             pad_a: ControllerInput::default(),
             frame_buf: PvrFrame::default(),
             audio_scratch: Vec::with_capacity(2048),
@@ -281,6 +337,12 @@ impl DcSession {
             audio_peak: 0,
             last_audio_hash: 1,
         }
+    }
+
+    /// Active Vulkan physical device name, if hardware rendering is active.
+    #[must_use]
+    pub(crate) fn gpu_device(&self) -> Option<&str> {
+        self.gpu_device.as_deref()
     }
 
     /// Active video frame rate in Hz (~59.94 NTSC/PAL60, 50.0 PAL).
@@ -417,6 +479,78 @@ impl DcSession {
         let state_bytes = self.machine.save_state();
         let state = hash_bytes(1, &state_bytes);
         [ram, vram, pic, audio, state]
+    }
+
+    fn run_control_branch(
+        &mut self,
+        saved: &[u8],
+        held: &[&str],
+        frames: u32,
+    ) -> Result<(usize, usize, Vec<u8>), String> {
+        self.load_state(saved)?;
+        if held.is_empty() {
+            self.clear_buttons();
+        } else {
+            let owned: Vec<String> = held.iter().map(|s| (*s).to_owned()).collect();
+            self.set_buttons(&owned)?;
+        }
+        for _ in 0..frames {
+            self.step_frame();
+        }
+        let (w, h, rgba) = self.capture();
+        Ok((w, h, rgba.to_vec()))
+    }
+
+    /// Probes `pairs` in order from a saved snapshot using `forge-sweep`'s
+    /// changed-pixel `Control::measure` algorithm, restoring state afterward.
+    pub(crate) fn measure_control(
+        &mut self,
+        pairs: &[(&[&str], &[&str])],
+        hold_frames: u32,
+    ) -> Result<Option<(usize, Control)>, String> {
+        let frames = hold_frames.max(1);
+        let saved = self.save_state();
+        #[cfg(any(unix, test))]
+        let saved_frames = self.frames;
+        let saved_peak = self.audio_peak;
+        let saved_pad = self.pad_a;
+
+        let result = (|| -> Result<Option<(usize, Control)>, String> {
+            let idle1 = self.run_control_branch(&saved, &[], frames)?;
+            let mut idle2: Option<(usize, usize, Vec<u8>)> = None;
+            for (idx, &(one, other)) in pairs.iter().enumerate() {
+                let a1 = self.run_control_branch(&saved, one, frames)?;
+                let b1 = self.run_control_branch(&saved, other, frames)?;
+                if compare_control_frames([&idle1, &idle1, &a1, &a1, &b1, &b1])
+                    .is_none_or(|c| !c.proven())
+                {
+                    continue;
+                }
+                if idle2.is_none() {
+                    idle2 = Some(self.run_control_branch(&saved, &[], frames)?);
+                }
+                let a2 = self.run_control_branch(&saved, one, frames)?;
+                let b2 = self.run_control_branch(&saved, other, frames)?;
+                if let Some(control) =
+                    compare_control_frames([&idle1, idle2.as_ref().unwrap(), &a1, &a2, &b1, &b2])
+                        .filter(Control::proven)
+                {
+                    return Ok(Some((idx, control)));
+                }
+            }
+            Ok(None)
+        })();
+
+        let restore = self.load_state(&saved);
+        self.pad_a = saved_pad;
+        self.machine.set_controller(MaplePort::A, self.pad_a);
+        #[cfg(any(unix, test))]
+        {
+            self.frames = saved_frames;
+        }
+        self.audio_peak = saved_peak;
+        restore?;
+        result
     }
 
     #[cfg(any(unix, test))]

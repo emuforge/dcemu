@@ -8,6 +8,7 @@
 //! `-dirty` by `build.rs`.
 #![forbid(unsafe_code)]
 
+mod games;
 mod identify;
 mod server;
 mod session;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dc_bus::config::{CpuMode, GpuMode};
-use forge_lab::report::Outcome;
+use forge_lab::report::{Outcome, Who};
 
 /// Git commit stamped at build time (used when publishing lab results).
 pub const LAB_COMMIT: &str = env!("LAB_COMMIT");
@@ -35,16 +36,23 @@ const USAGE: &str = "\
 usage:
   dcemu-lab identify GAME|FOLDER... [--count N]
       identify Dreamcast discs (.chd/.gdi/.cdi/.cue/.iso/.zip) and .elf/.bin files
+  dcemu-lab list GAME|FOLDER...
+      list retail releases present in games.tsv (id, release, name, path)
   dcemu-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME]
       [--count N] [--out DIR] [--cpu auto|jit|interpreter] [--gpu software|vulkan|auto]
-      run each title in its own subprocess with a wall-clock timeout, writing
-      sweep.json and up to 2 JPEG pictures per release (plus last.jpg).
+      run each retail release in games.tsv in its own subprocess with a wall-clock
+      timeout, measuring controls (control.jpg) and writing sweep.json and up to 2
+      JPEG pictures per release (plus last.jpg).
       Defaults to --cpu auto --gpu software for portable CI safety.
   dcemu-lab summary [--out DIR]
       group sweep outcomes and failure causes by normalized signature
+  dcemu-lab vouch FILE --by agent|person [--out DIR]
+      note what was seen of this build's runs. FILE is JSON:
+      {\"in-game\": [RUN...], \"playable\": {RUN: MOVIE}}. In game requires a proven
+      directional control measurement and visual inspection of control.jpg.
   dcemu-lab pack FOLDER --database DIR [--out DIR]
-      validate runs against DIR/titles.json and write a publishable batch JSON
-      and pictures tar to new FOLDER (refuses -dirty builds)
+      validate runs against games.tsv and DIR/titles.json and write a publishable
+      batch JSON, pictures tar, and updated titles.json to new FOLDER (refuses -dirty)
   dcemu-lab serve GAME [--out DIR] [--cpu auto|jit|interpreter] [--gpu software|vulkan|auto]
       open GAME read-only and accept interactive commands on OUT/socket
   dcemu-lab ask SOCKET COMMAND...
@@ -206,6 +214,24 @@ fn cmd_summary(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_list(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &[], &[])?;
+    sweep::list_games(&parsed.plain)
+}
+
+fn cmd_vouch(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["by", "out"], &[])?;
+    let file = parsed.one_path()?;
+    let by = match parsed.options.get("by").map(String::as_str) {
+        Some("agent") => Who::Agent,
+        Some("person") => Who::Person,
+        _ => return Err("--by agent or --by person is required".into()),
+    };
+    let out = parsed.out(DEFAULT_OUT);
+    let _ = sweep::vouch_with_commit(file, by, &out, LAB_COMMIT)?;
+    Ok(())
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(args, &["database", "out"], &[])?;
     let to = parsed.one_path()?;
@@ -266,8 +292,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "identify" => cmd_identify(rest),
+        "list" => cmd_list(rest),
         "sweep" => cmd_sweep(rest),
         "summary" => cmd_summary(rest),
+        "vouch" => cmd_vouch(rest),
         "pack" => cmd_pack(rest),
         "serve" => cmd_serve(rest),
         "ask" => cmd_ask(rest),

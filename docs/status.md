@@ -39,9 +39,11 @@ progress.
 - **Developer CLI (`apps/dcemu-dev`):** `info`, `run` (with `--cpu`, `--gpu`, `--scale`, `--fxaa`,
   `--af`, extras flags, `--tap`, `--screenshot-at`, `--trace-syscalls`, `--firmware`), `reload`,
   and opt-in `--features firmware` (`firmware` subcommand via `forge-firmware`).
-- **Lab (`apps/dcemu-lab`):** `identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, and
-  `reload` running the pure base hardware with zero optional extras enabled (Commandment 8).
-  Defaults to `--gpu software` for portable CI safety and supports `--gpu vulkan` for
+- **Lab (`apps/dcemu-lab`):** `identify`, `list`, `sweep`, `summary`, `vouch`, `pack`, `serve`,
+  `ask`, and `reload` running the pure base hardware with zero optional extras enabled
+  (Commandment 8). Filters retail releases via `games.tsv`, measures directional and button
+  control responsiveness (`control.jpg`), emits `titles.json` alongside publishable batches,
+  defaults to `--gpu software` for portable CI safety, and supports `--gpu vulkan` for
   hardware-accelerated local sweeps.
 
 ## Full-library unattended sweep (`dcemu-lab`)

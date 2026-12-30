@@ -42,9 +42,41 @@ progress.
 - **Lab (`apps/dcemu-lab`):** `identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, and
   `reload` running the pure base hardware with zero optional extras enabled (Commandment 8).
   Defaults to `--gpu software` for portable CI safety and supports `--gpu vulkan` for
-  hardware-accelerated local sweeps. Scoped 200-title local Vulkan sweeps (`197` unique releases,
-  20 s each) reach `97-98%` picture rate (`15/16` Windows CE) with zero crashes, hangs, or boot
-  errors.
+  hardware-accelerated local sweeps.
+
+## Full-library unattended sweep (`dcemu-lab`)
+
+Measured on a full local Dreamcast library (`1,583` CHD images / `1,456` unique releases, 20 s
+per title, `--jobs 16 --gpu vulkan`, 11m20s wall time on an NVIDIA RTX 3060) comparing baseline
+`dcemu` `791af2c` against `dcemu` `2b0083f` (`forge` `afdc5eb`):
+
+| Metric | Baseline (`791af2c`) | Current (`2b0083f`) | Delta |
+|---|---:|---:|---:|
+| ROM files / Unique releases | 1,583 / 1,456 | 1,583 / 1,456 | 0 |
+| **Picture** | **1,390 (95.47%)** | **1,453 (99.79%)** | **+63 (+4.32 pp)** |
+| **Nothing (no picture)** | **66 (4.53%)** | **3 (0.21%)** | **-63** |
+| Crashed / Hung / Fatal / Boot-error | 0 / 0 / 0 / 6 | **0 / 0 / 0 / 0** | **-6 boot-errors** |
+| **Windows CE (`0WINCEOS.BIN`)** | **107 / 128 (83.59%)** | **128 / 128 (100.00%)** | **+21 (100% WinCE)** |
+| `zero_renders` (running) | 53 | 14 | -39 |
+| `went_black` (early `lp < 15s` subset) | 135 (29 early) | 145 (21 early) | +10 (-8 early) |
+| Audio (audible / silent) | 1,194 / 256 | **1,276 / 180** | **+82 audible / -76 silent** |
+| Speed (`avg_fps` median / mean) | 206.7 / 254.7 | **207.1 / 256.5** | **+0.4 / +1.8 fps** |
+
+Zero picture regressions occurred across all 1,456 unique releases. The only 3 releases without
+a picture inside the 20 s sweep window are:
+
+1. **`Project Berkley` (`VF3tb+1`, Japan):** Runs cleanly with active YUV video decoding and
+   audio (`588` renders, `2,324,520` YUV packets, audible); its opening Sofdec `.sfd` stream
+   plays ~30 s of encoded black frames before displaying video (`54%` non-black past 30 s).
+2. **`Ghost Blade` (Unlicensed, `09.DAT`):** Custom `IP.BIN` Bootstrap 1/2 decryptor derives its
+   XOR payload key from proprietary retail Dreamcast Boot ROM bytes (anti-HLE DRM; cannot be
+   satisfied by a clean-room MPL-2.0 HLE BIOS and requires an owner's Boot ROM dump).
+3. **`Pier Solar and the Great Architects` (Unlicensed, `17.DAT`):** Uses the same retail Boot
+   ROM XOR DRM scheme as `Ghost Blade`.
+
+Excluding those two retail-BIOS-ROM XOR DRM titles, **1,453 / 1,454 (99.93%)** of unique
+Dreamcast releases produce a picture within 20 seconds (and 100% of tested commercial titles
+produce a picture once `Project Berkley`'s 30 s opening finishes).
 - **WebAssembly (`apps/dcemu-wasm`):** intentionally omitted. Because `dcemu` is a live
   (`Pace::Own`) core relying on native JIT compilation and Vulkan 1.1 hardware rendering, it is
   distributed as native desktop and mobile targets rather than a browser Wasm build.
@@ -67,11 +99,16 @@ progress.
   highlight regions), normal bump-map lighting, and trilinear mipmap interpolation are simplified
   or unimplemented.
 - **PowerVR2 SPG and DMA timing:** Scanline `VBLANK`/`HBLANK` windows follow public NTSC/PAL SPG
-  defaults; HOLLY CH2 DMA executes immediately in FIFO order with cycle-paced completion IRQs
-  (`256 + min(byte_len / 2, 8192)` SH-4 cycles), while Maple, G1 GD-DMA, G2 AICA, PVR-DMA, and
-  Sort-DMA complete immediately on trigger without bus-contention stalls.
-- **Savestate mid-scene reload:** `Pvr::state` clears in-flight unrendered TA geometry (`PvrScene`)
-  on load, so reloading a savestate taken mid-TA-binning can drop one frame before converging.
+  defaults with exact `Pvr::next_irq_cycle` CPU-slice clamping; HOLLY CH2 DMA (`256 + min(len / 2,
+  8192)` cycles), Maple DMA (`100,000` cycles), and G2 4-channel DMA (`max(len * 10, 2048)`
+  cycles) defer status clear and completion IRQs via `Bus::next_event_cycle`, while G1 GD-DMA,
+  PVR-DMA, and Sort-DMA still complete immediately on trigger without bus-contention stalls.
+- **Savestate reload:** `PVR2` v4 serializes the full Tile Accelerator parser, active `PvrScene`,
+  `active_ta_isp_base`, and double-buffered `stashed_scenes`, and `DCEM` v6 / `BIOS` v4 preserve
+  all deferred DMA and queued GDC read state for frame-exact reload determinism across non-MMU
+  and MMU titles. On MMU-enabled titles, reloading clears the interpreter decoded-block cache,
+  which can shift internal ITLB refill slot indices (`SH4\0` metadata) without altering guest
+  execution, RAM, video, or audio.
 - **AICA audio mixing and DSP:** Channel attenuation curves, filter resonance, and uncommon DSP
   microcode flags are under ongoing refinement against hardware documentation and audio listening
   tests.

@@ -624,7 +624,12 @@ impl Gl2Pvr2Runner {
                 p.clear_color[2],
                 p.clear_color[3],
             );
-            self.gl.clear_depth_f32(p.bg_depth_ndc);
+            let clear_z = if p.bg_depth_ndc <= 0.0 {
+                0.0
+            } else {
+                ((p.bg_depth_ndc.max(1e-30).log2() + 100.0) * 0.01 - 2e-7).clamp(0.0, 1.0)
+            };
+            self.gl.clear_depth_f32(clear_z);
             self.gl.clear_stencil(0);
             self.gl
                 .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);

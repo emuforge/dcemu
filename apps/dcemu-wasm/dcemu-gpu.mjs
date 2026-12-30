@@ -2297,6 +2297,12 @@ out vec4 v_off;
 flat out vec4 v_base_flat;
 flat out vec4 v_off_flat;
 
+float encode_gl_z(float z01) {
+  if (z01 <= 0.0) return -1.0;
+  float u = clamp((log2(max(z01, 1e-30)) + 100.0) * 0.01, 0.0, 1.0);
+  return u * 2.0 - 1.0;
+}
+
 void main() {
   bool use_vol1 = (u_flags.x & (1u << 19u)) != 0u;
   v_uv = use_vol1 ? a_uv.zw : a_uv.xy;
@@ -2310,7 +2316,7 @@ void main() {
   float inv_w = max(a_pos_z.z, 1e-7);
   float ndc_x = (a_pos_z.x / u_vp_fog.x) * 2.0 - 1.0;
   float ndc_y = 1.0 - (a_pos_z.y / u_vp_fog.y) * 2.0;
-  float ndc_z = (u_z_zero_to_one != 0) ? a_pos_z.w : (a_pos_z.w * 2.0 - 1.0);
+  float ndc_z = (u_z_zero_to_one != 0) ? a_pos_z.w : encode_gl_z(a_pos_z.w);
   float w_clip = 1.0 / inv_w;
   gl_Position = vec4(ndc_x * w_clip, ndc_y * w_clip, ndc_z * w_clip, w_clip);
 }
@@ -2472,10 +2478,15 @@ precision highp float;
 layout(location = 0) in vec3 a_pos;
 uniform vec2 u_vp;
 uniform int u_z_zero_to_one;
+float encode_gl_z(float z01) {
+  if (z01 <= 0.0) return -1.0;
+  float u = clamp((log2(max(z01, 1e-30)) + 100.0) * 0.01, 0.0, 1.0);
+  return u * 2.0 - 1.0;
+}
 void main() {
   float ndc_x = (a_pos.x / u_vp.x) * 2.0 - 1.0;
   float ndc_y = 1.0 - (a_pos.y / u_vp.y) * 2.0;
-  float ndc_z = (u_z_zero_to_one != 0) ? a_pos.z : (a_pos.z * 2.0 - 1.0);
+  float ndc_z = (u_z_zero_to_one != 0) ? a_pos.z : encode_gl_z(a_pos.z);
   gl_Position = vec4(ndc_x, ndc_y, ndc_z, 1.0);
 }
 `;
@@ -2932,7 +2943,12 @@ export class WebGl2Pvr2Renderer {
     gl.depthMask(true);
     gl.stencilMask(0xff);
     gl.clearColor(p.clearColor[0], p.clearColor[1], p.clearColor[2], p.clearColor[3]);
-    gl.clearDepth(p.bgDepthNdc);
+    const clearZ = this._zZeroToOne
+      ? p.bgDepthNdc
+      : p.bgDepthNdc <= 0.0
+        ? 0.0
+        : Math.max(0.0, Math.min(1.0, (Math.log2(Math.max(p.bgDepthNdc, 1e-30)) + 100.0) * 0.01 - 2e-7));
+    gl.clearDepth(clearZ);
     gl.clearStencil(0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
 

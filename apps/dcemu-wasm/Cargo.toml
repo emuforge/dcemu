@@ -1,0 +1,21 @@
+[package]
+name = "dcemu-wasm"
+description = "dcemu as a WebAssembly core: forge's Wasm adapter over dcemu's Sega Dreamcast core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "dcemu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+forge-wasm.workspace = true
+dcemu = { path = "../dcemu", default-features = false, features = ["widescreen", "vmu_overlay", "texupscale"] }

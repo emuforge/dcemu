@@ -16,18 +16,25 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 /// Cap on wall-clock pace catch-up debt (one quarter of a frame).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PACE_DEBT_DIVISOR: u32 = 4;
 /// Minimum queued stereo-frame watermark for `SoundFeed` audio-clock pacing
 /// (~45 ms at 44.1 kHz, absorbing single-frame GPU/CPU spikes without underrun).
+#[cfg(not(target_arch = "wasm32"))]
 const AUDIO_PACE_MIN_TARGET: usize = 2000;
 /// If the audio device has not drained for this long while queued >= target,
 /// fall back to wall-clock pacing so a stalled sink never blocks emulation.
+#[cfg(not(target_arch = "wasm32"))]
 const AUDIO_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(250);
 
 use dc_bus::clock::AUDIO_HZ;
@@ -36,9 +43,11 @@ use dc_bus::config::{
     PvrRenderConfig, Region, TextureFilter,
 };
 use dc_bus::map::{AICA_RAM_SIZE, BIOS_SIZE, FLASH_SIZE, MAIN_RAM_SIZE, VRAM_SIZE};
+#[cfg(not(target_arch = "wasm32"))]
+use dc_bus::traits::RumbleState;
 use dc_bus::traits::{
     BiosInterface, ControllerInput, DiscFormat, DiscIdentity, GdromDrive, MapleBusInterface,
-    MaplePort, PvrBackend, PvrFrame, RumbleState, VMU_FLASH_SIZE, controller_buttons,
+    MaplePort, PvrBackend, PvrFrame, VMU_FLASH_SIZE, controller_buttons,
 };
 use dc_core::identify::{identify_binary_bytes, identify_path};
 use dc_core::{
@@ -47,6 +56,9 @@ use dc_core::{
 #[cfg(feature = "hdpacks")]
 use dc_hdpacks::HdPacks;
 use dc_pvr::SoftwarePvrBackend;
+#[cfg(target_arch = "wasm32")]
+use dc_pvr_packet::{PVR2_FORMAT, PacketPvrBackend};
+#[cfg(not(target_arch = "wasm32"))]
 use dc_pvr_vk::VulkanPvrBackend;
 #[cfg(unix)]
 use dc_pvr_vk::{DmabufFrame, SharedBufferExport, SharedFrame};
@@ -64,12 +76,16 @@ use forge_app::screen::{
 };
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Pointer, Setting,
-    SoundFeed, Start, Values, Waker,
+    Start, Values,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use forge_app::standalone::{SoundFeed, Waker};
 
 /// Embedded brand-free Dreamcast controller diagram SVG.
+#[cfg(not(target_arch = "wasm32"))]
 const CONTROLLER_SVG: &str = include_str!("../../../assets/controller/dcemu-controller.svg");
 /// Embedded Dreamcast controller hotspot layout TOML.
+#[cfg(not(target_arch = "wasm32"))]
 const CONTROLLER_LAYOUT: &str = include_str!("../../../assets/controller/dcemu-layout.toml");
 /// Embedded emulator icon PNG bytes.
 const ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/dcemu.png");
@@ -478,6 +494,7 @@ pub static DESKTOP: desktop::App =
     desktop::App { id: "dcemu", icon: Some(ICON_PNG), entry: Some(DESKTOP_ENTRY) };
 
 /// Integrator assets and canonical identifier exported through `forge-c` v0.2.
+#[cfg(not(target_arch = "wasm32"))]
 pub static ASSETS: forge_c::Assets = forge_c::Assets {
     system_id: "dreamcast",
     system_name: "Sega Dreamcast",
@@ -493,6 +510,7 @@ pub static ASSETS: forge_c::Assets = forge_c::Assets {
 ///
 /// # Errors
 /// Returns an error if `path` cannot be identified as a Dreamcast disc or binary.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn identify_for_c(path: &Path) -> Result<forge_c::Identity, String> {
     let info = identify_path(path)?;
     Ok(forge_c::Identity {
@@ -600,6 +618,7 @@ fn power_on_from_start(start: &Start) -> PowerOn {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_backend(power_on: PowerOn) -> Box<dyn PvrBackend> {
     match power_on.gpu {
         GpuMode::Software => Box::new(SoftwarePvrBackend::new()),
@@ -610,6 +629,14 @@ fn build_backend(power_on: PowerOn) -> Box<dyn PvrBackend> {
                 Box::new(SoftwarePvrBackend::new())
             }
         },
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_backend(power_on: PowerOn) -> Box<dyn PvrBackend> {
+    match power_on.gpu {
+        GpuMode::Software => Box::new(SoftwarePvrBackend::new()),
+        GpuMode::Vulkan | GpuMode::Automatic => Box::new(PacketPvrBackend::new(power_on.render)),
     }
 }
 
@@ -769,6 +796,7 @@ pub fn load_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String>
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct GateState {
     running: bool,
     quit: bool,
@@ -777,6 +805,7 @@ struct GateState {
     cmd_running: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct FrameInbox {
     ready: bool,
     width: u32,
@@ -797,6 +826,7 @@ struct FrameInbox {
     picture: Option<forge_app::gpu_picture::Frame>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type MachineCommand = Box<dyn FnOnce(&mut Machine) + Send>;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -807,6 +837,7 @@ struct PendingMouse {
     dz: i16,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SharedState {
     gate: Mutex<GateState>,
     cvar: Condvar,
@@ -835,6 +866,7 @@ struct SharedState {
 
 /// Live (`Pace::Own`) Sega Dreamcast console adapter for `forge-app`,
 /// `forge-c`, and `forge-libretro`.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DcConsole {
     identity: DiscIdentity,
     is_disc: bool,
@@ -863,6 +895,7 @@ pub struct DcConsole {
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DcConsole {
     fn spawn(
         mut machine: Machine,
@@ -1017,6 +1050,7 @@ impl DcConsole {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DcConsole {
     fn drop(&mut self) {
         {
@@ -1033,6 +1067,7 @@ impl Drop for DcConsole {
 }
 
 /// Computes the target queued stereo-frame watermark for `SoundFeed` audio-clock pacing.
+#[cfg(not(target_arch = "wasm32"))]
 fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -> usize {
     if capacity == 0 {
         return 0;
@@ -1046,6 +1081,7 @@ fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -
 /// Smooth audio-clock frame scheduler matching `ps2emu`'s `FrameClock`: keeps
 /// frames evenly spaced on wall time while gently nudging frame length within
 /// `+/-0.5%` to track the live sound device's drain clock without underruns.
+#[cfg(not(target_arch = "wasm32"))]
 struct FrameClock {
     next: Instant,
     over: f64,
@@ -1053,6 +1089,7 @@ struct FrameClock {
     show_after: Duration,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FrameClock {
     const MOST: f64 = 0.005;
     const SMOOTH: f64 = 0.05;
@@ -1100,6 +1137,7 @@ impl FrameClock {
 }
 
 /// Wall-clock deadline advance used when no live audio sink is draining.
+#[cfg(not(target_arch = "wasm32"))]
 fn advance_frame_deadline(
     next_deadline: &mut Instant,
     now: Instant,
@@ -1117,6 +1155,7 @@ fn advance_frame_deadline(
 }
 
 /// Sleeps until `at`, waking immediately on pause, host command, or quit.
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_until(shared: &SharedState, at: Instant) {
     let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
     while let Some(remaining) = at.checked_duration_since(Instant::now()) {
@@ -1127,6 +1166,7 @@ fn wait_until(shared: &SharedState, at: Instant) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
     let mut frame_buf = PvrFrame::default();
     let mut audio_buf = Vec::with_capacity(2048);
@@ -1430,6 +1470,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Console for DcConsole {
     fn data(&self) -> Vec<u8> {
         self.identity.id.as_bytes().to_vec()
@@ -1948,6 +1989,459 @@ impl Console for DcConsole {
         self.vmu_b_copy = b;
         let _ = VMU_FLASH_SIZE;
         let _ = setting_index_by_name;
+    }
+}
+
+/// Stepped (`Pace::Step`) Sega Dreamcast console adapter for `wasm32` targets.
+///
+/// Runs synchronously on the caller's thread with zero host imports and emits
+/// `"PVR2"` GPU command packets when the host advertises `"PVR2"` support.
+#[cfg(target_arch = "wasm32")]
+pub struct DcConsole {
+    machine: Machine,
+    identity: DiscIdentity,
+    is_disc: bool,
+    hdpacks_dir: PathBuf,
+    last_size: (u32, u32),
+    port_devices: [PortDeviceKind; 2],
+    last_mouse_dot: Option<(i32, i32)>,
+    lightgun: LightGunInput,
+    keyboard: KeyboardInput,
+    mouse: PendingMouse,
+    frame: PvrFrame,
+    sound: Vec<i16>,
+    packet_buf: Vec<u8>,
+    vmu_overlay_mode: u8,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DcConsole {
+    fn spawn(
+        mut machine: Machine,
+        identity: DiscIdentity,
+        start: &Start,
+        hdpacks_dir: PathBuf,
+        is_disc: bool,
+    ) -> Self {
+        let port_a_dev = port_device_from_setting(
+            start.settings().get(SETTING_PORT_A_DEVICE).copied().unwrap_or(0),
+        );
+        let port_b_dev = port_device_from_setting(
+            start.settings().get(SETTING_PORT_B_DEVICE).copied().unwrap_or(0),
+        );
+        machine.set_device_kind(MaplePort::A, port_a_dev);
+        if port_b_dev != PortDeviceKind::Controller {
+            machine.set_device_kind(MaplePort::B, port_b_dev);
+        }
+        if let Ok(Some(bytes)) = start.card(0) {
+            machine.maple.load_vmu_flash(MaplePort::A, &bytes);
+        }
+        if let Ok(Some(bytes)) = start.card(1) {
+            machine.maple.load_vmu_flash(MaplePort::B, &bytes);
+        }
+        #[cfg(feature = "vmu_overlay")]
+        let vmu_overlay_mode = setting_index_by_name(dc_vmu_overlay::SETTING_NAME)
+            .and_then(|idx| start.settings().get(idx).copied())
+            .map_or(0, |v| if (1..=4).contains(&v) { v as u8 } else { 0 });
+        #[cfg(not(feature = "vmu_overlay"))]
+        let vmu_overlay_mode = 0u8;
+        let _ = VMU_FLASH_SIZE;
+        Self {
+            machine,
+            identity,
+            is_disc,
+            hdpacks_dir,
+            last_size: (640, 480),
+            port_devices: [port_a_dev, port_b_dev],
+            last_mouse_dot: None,
+            lightgun: LightGunInput::default(),
+            keyboard: KeyboardInput::default(),
+            mouse: PendingMouse::default(),
+            frame: PvrFrame::default(),
+            sound: Vec::with_capacity(2048),
+            packet_buf: Vec::new(),
+            vmu_overlay_mode,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Console for DcConsole {
+    fn data(&self) -> Vec<u8> {
+        self.identity.id.as_bytes().to_vec()
+    }
+
+    fn game_id(&self) -> Option<String> {
+        Some(self.identity.id.clone())
+    }
+
+    fn title(&self) -> Option<String> {
+        (!self.identity.title.is_empty()).then(|| self.identity.title.clone())
+    }
+
+    fn about(&self) -> (&'static str, String) {
+        if !self.identity.product_number.is_empty() {
+            ("Serial", self.identity.product_number.clone())
+        } else {
+            let short = self.identity.id.len().min(12);
+            ("Dream", self.identity.id[..short].to_owned())
+        }
+    }
+
+    fn axes(&self) -> &'static [Axis] {
+        &AXES
+    }
+
+    fn analog(&self) -> &'static [usize] {
+        &ANALOG
+    }
+
+    fn uses_mouse(&self) -> bool {
+        self.port_devices
+            .iter()
+            .any(|&d| matches!(d, PortDeviceKind::LightGun | PortDeviceKind::Mouse))
+    }
+
+    fn controller(&self) -> Option<String> {
+        (self.port_devices[0] == PortDeviceKind::LightGun).then(|| "gun".to_owned())
+    }
+
+    fn set_pointer(&mut self, pointer: Pointer) {
+        let (w, h) = self.last_size;
+        let (x, y, on_screen) = match pointer.dot {
+            Some((px, py))
+                if w > 0 && h > 0 && px >= 0 && py >= 0 && px < w as i32 && py < h as i32 =>
+            {
+                (
+                    (px as f32 / w as f32).clamp(0.0, 1.0),
+                    (py as f32 / h as f32).clamp(0.0, 1.0),
+                    true,
+                )
+            }
+            _ => (0.5, 0.5, false),
+        };
+        self.lightgun = LightGunInput {
+            x,
+            y,
+            on_screen: on_screen && !pointer.buttons[1],
+            trigger: pointer.buttons[0],
+            reload: pointer.buttons[1],
+        };
+        let (dx, dy) = match (self.last_mouse_dot, pointer.dot) {
+            (Some((lx, ly)), Some((px, py))) => {
+                ((px - lx).clamp(-511, 511) as i16, (py - ly).clamp(-511, 511) as i16)
+            }
+            _ => (0, 0),
+        };
+        self.last_mouse_dot = pointer.dot;
+        let mut btns = 0u8;
+        if pointer.buttons[0] {
+            btns |= mouse_buttons::LEFT;
+        }
+        if pointer.buttons[1] {
+            btns |= mouse_buttons::RIGHT;
+        }
+        self.mouse.buttons = btns;
+        self.mouse.dx = self.mouse.dx.saturating_add(dx).clamp(-511, 511);
+        self.mouse.dy = self.mouse.dy.saturating_add(dy).clamp(-511, 511);
+    }
+
+    fn keys(&self) -> &'static [&'static str] {
+        KEYBOARD_KEYS
+    }
+
+    fn set_keys(&mut self, held: u128) {
+        self.keyboard = held_keys_to_maple(held);
+    }
+
+    fn changes_discs(&self) -> bool {
+        self.is_disc
+    }
+
+    fn insert_disc_at(&mut self, path: &Path) -> Result<(), String> {
+        if !self.is_disc {
+            return Err("this game is not a disc image".into());
+        }
+        let new_id = self.machine.swap_disc_path(path)?;
+        self.identity = new_id;
+        Ok(())
+    }
+
+    fn rumbles(&self) -> bool {
+        true
+    }
+
+    fn motors(&self, player: usize) -> [f32; 2] {
+        let port = match player {
+            0 => MaplePort::A,
+            1 => MaplePort::B,
+            2 => MaplePort::C,
+            3 => MaplePort::D,
+            _ => return [0.0, 0.0],
+        };
+        let state = self.machine.rumble(port);
+        [state.low, state.high]
+    }
+
+    fn plug(&mut self, player: usize, plugged: bool) {
+        let port = match player {
+            0 => MaplePort::A,
+            1 => MaplePort::B,
+            2 => MaplePort::C,
+            3 => MaplePort::D,
+            _ => return,
+        };
+        self.machine.maple.set_plugged(port, plugged);
+    }
+
+    fn pace(&self) -> Pace {
+        Pace::Steps
+    }
+
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        self.machine.set_controller(MaplePort::A, input_to_controller(input[0]));
+        self.machine.set_controller(MaplePort::B, input_to_controller(input[1]));
+        self.machine.set_controller(MaplePort::C, input_to_controller(input[2]));
+        self.machine.set_controller(MaplePort::D, input_to_controller(input[3]));
+        let mouse = self.mouse;
+        self.mouse.dx = 0;
+        self.mouse.dy = 0;
+        self.mouse.dz = 0;
+        for port in [MaplePort::A, MaplePort::B] {
+            match self.machine.maple.device_kind(port) {
+                PortDeviceKind::LightGun => self.machine.set_lightgun(port, self.lightgun),
+                PortDeviceKind::Keyboard => self.machine.set_keyboard(port, self.keyboard),
+                PortDeviceKind::Mouse => {
+                    self.machine.push_mouse_input(
+                        port,
+                        mouse.buttons,
+                        mouse.dx,
+                        mouse.dy,
+                        mouse.dz,
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.machine.run_frame();
+        self.sound.clear();
+        self.machine.drain_audio(&mut self.sound);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> bool {
+        self.machine.reset();
+        true
+    }
+
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if screen.accepts_gpu_packet(PVR2_FORMAT) {
+            let mut active_lcds: Vec<[u8; 192]> = Vec::new();
+            if self.vmu_overlay_mode != 0 {
+                for (_port, lcd) in self.machine.maple.active_vmu_lcds() {
+                    let has_content = lcd.revision > 0 || lcd.pixels.iter().any(|&b| b != 0);
+                    if has_content {
+                        active_lcds.push(lcd.pixels);
+                        if active_lcds.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(pkt) =
+                self.machine.pvr.backend.as_any_mut().downcast_mut::<PacketPvrBackend>()
+                && let Some((w, h)) = pkt.write_gpu_packet_with_vmu(
+                    &self.machine.pvr.vram,
+                    self.vmu_overlay_mode,
+                    &active_lcds,
+                    &mut self.packet_buf,
+                )
+                && let Some(dst) = screen.gpu_packet(PVR2_FORMAT, (w, h))
+            {
+                dst.extend_from_slice(&self.packet_buf);
+                self.last_size = (w, h);
+                return Ok(());
+            }
+        }
+        self.machine.capture_frame(&mut self.frame);
+        let w = self.frame.width;
+        let h = self.frame.height;
+        let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if w > 0 && h > 0 && self.frame.rgba.len() >= needed {
+            let dst = screen.pixels(w, h);
+            if dst.len() == needed {
+                dst.copy_from_slice(&self.frame.rgba[..needed]);
+            }
+            self.last_size = (w, h);
+        }
+        Ok(())
+    }
+
+    fn gpu_feedback(&mut self, format: [u8; 4], _data: &[u8]) {
+        if format == PVR2_FORMAT
+            && let Some(pkt) =
+                self.machine.pvr.backend.as_any_mut().downcast_mut::<PacketPvrBackend>()
+        {
+            pkt.request_full_sync();
+        }
+    }
+
+    fn square(&self) -> f64 {
+        let (w, h) = self.last_size;
+        if h == 0 { 4.0 / 3.0 } else { f64::from(w) / f64::from(h) }
+    }
+
+    fn preferred_shape(&self) -> Option<f64> {
+        self.machine.preferred_aspect()
+    }
+
+    fn sound(&self) -> &[i16] {
+        &self.sound
+    }
+
+    fn sound_rate(&self) -> f64 {
+        f64::from(AUDIO_HZ)
+    }
+
+    fn frame_rate(&self) -> f64 {
+        self.machine.frame_rate()
+    }
+
+    fn set(&mut self, setting: usize, value: i32) {
+        if setting == SETTING_PORT_A_DEVICE || setting == SETTING_PORT_B_DEVICE {
+            let kind = port_device_from_setting(value);
+            let (idx, port) = if setting == SETTING_PORT_A_DEVICE {
+                (0, MaplePort::A)
+            } else {
+                (1, MaplePort::B)
+            };
+            self.port_devices[idx] = kind;
+            self.last_mouse_dot = None;
+            self.machine.set_device_kind(port, kind);
+            return;
+        }
+        if setting == SETTING_DISC_SPEED {
+            let speed = if value == 1 { DiscSpeed::Fast } else { DiscSpeed::Console };
+            self.machine.gdrom.set_speed(speed);
+            return;
+        }
+        if matches!(
+            setting,
+            SETTING_RENDER_SCALE
+                | SETTING_FXAA
+                | SETTING_ANISOTROPY
+                | SETTING_TEXTURE_FILTER
+                | SETTING_DEINTERLACE
+        ) {
+            let mut cfg = self.machine.power_on.render;
+            match setting {
+                SETTING_RENDER_SCALE => {
+                    cfg.render_scale = match value {
+                        1 => 2,
+                        2 => 3,
+                        3 => 4,
+                        4 => 6,
+                        5 => 8,
+                        _ => 1,
+                    };
+                }
+                SETTING_FXAA => cfg.fxaa = value != 0,
+                SETTING_ANISOTROPY => {
+                    cfg.anisotropy = match value {
+                        1 => 2,
+                        2 => 4,
+                        3 => 8,
+                        4 => 16,
+                        _ => 1,
+                    };
+                }
+                SETTING_TEXTURE_FILTER => {
+                    cfg.texture_filter = match value {
+                        1 => TextureFilter::Bilinear,
+                        2 => TextureFilter::Nearest,
+                        _ => TextureFilter::Native,
+                    };
+                }
+                SETTING_DEINTERLACE => {
+                    cfg.deinterlace = match value {
+                        1 => DeinterlaceMode::Blend,
+                        2 => DeinterlaceMode::Weave,
+                        _ => DeinterlaceMode::Bob,
+                    };
+                }
+                _ => {}
+            }
+            self.machine.set_render_config(cfg);
+            return;
+        }
+        if setting >= BASE_SETTINGS_COUNT {
+            #[cfg(feature = "vmu_overlay")]
+            if SETTINGS.get(setting).is_some_and(|m| m.name == dc_vmu_overlay::SETTING_NAME) {
+                self.vmu_overlay_mode = if (1..=4).contains(&value) { value as u8 } else { 0 };
+            }
+            let hdpacks_dir = self.hdpacks_dir.clone();
+            apply_extra_setting(&mut self.machine, setting, value, Some(&hdpacks_dir));
+        }
+    }
+
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        Ok(self.machine.save_state())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.machine.load_state(data)
+    }
+
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        match port {
+            0 => self.machine.maple.vmu_flash(MaplePort::A),
+            1 => self.machine.maple.vmu_flash(MaplePort::B),
+            _ => None,
+        }
+    }
+
+    fn memory(&self) -> &'static [Memory] {
+        &MEMORY
+    }
+
+    fn read_memory(&mut self, region: usize, address: u64, buf: &mut [u8]) -> Result<(), String> {
+        let slice: &[u8] = match region {
+            0 => &self.machine.ram,
+            1 => &self.machine.pvr.vram,
+            2 => &self.machine.aica.wave_ram,
+            3 => &self.machine.holly.flash,
+            4 => self.machine.bios.rom(),
+            _ => return Err(format!("unknown memory region {region}")),
+        };
+        let start = usize::try_from(address).map_err(|_| "address out of range".to_owned())?;
+        let end = start.checked_add(buf.len()).ok_or_else(|| "length overflow".to_owned())?;
+        if end > slice.len() {
+            return Err("read exceeds memory region bounds".into());
+        }
+        buf.copy_from_slice(&slice[start..end]);
+        Ok(())
+    }
+
+    fn write_memory(&mut self, region: usize, address: u64, data: &[u8]) -> Result<(), String> {
+        let slice: &mut [u8] = match region {
+            0 => &mut self.machine.ram,
+            1 => &mut self.machine.pvr.vram,
+            2 => &mut self.machine.aica.wave_ram,
+            3 => &mut self.machine.holly.flash,
+            4 => return Err("bios_rom is read-only".into()),
+            _ => return Err(format!("unknown memory region {region}")),
+        };
+        let start = usize::try_from(address).map_err(|_| "address out of range".to_owned())?;
+        let end = start.checked_add(data.len()).ok_or_else(|| "length overflow".to_owned())?;
+        if end > slice.len() {
+            return Err("write exceeds memory region bounds".into());
+        }
+        slice[start..end].copy_from_slice(data);
+        Ok(())
     }
 }
 

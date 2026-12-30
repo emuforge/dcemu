@@ -27,11 +27,16 @@ hdpacks = ["dep:dc-hdpacks"]
 dc-bus.workspace = true
 dc-core.workspace = true
 dc-pvr.workspace = true
-dc-pvr-vk.workspace = true
 dc-widescreen = { workspace = true, optional = true }
 dc-vmu-overlay = { workspace = true, optional = true }
 dc-texupscale = { workspace = true, optional = true }
 dc-hdpacks = { workspace = true, optional = true }
 forge-app.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dc-pvr-packet.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dc-pvr-vk.workspace = true
 forge-c.workspace = true
 log.workspace = true

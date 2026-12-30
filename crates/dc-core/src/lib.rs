@@ -2505,10 +2505,8 @@ mod tests {
 
     #[test]
     fn run_frame_clamps_cpu_slice_to_exact_pvr_spg_irq_cycle() {
-        let mut machine = Machine::new_software(PowerOn {
-            cpu: CpuMode::Interpreter,
-            ..PowerOn::default()
-        });
+        let mut machine =
+            Machine::new_software(PowerOn { cpu: CpuMode::Interpreter, ..PowerOn::default() });
         let mut dummy_irq = dc_holly::HollyIrq::default();
         // Scanline 1 fires VBLANK_OUT at exactly 6355 SH-4 cycles (not a 4096 multiple).
         machine.pvr.write_reg(reg_offset::SPG_LOAD, (524 << 16) | 857, &mut dummy_irq);

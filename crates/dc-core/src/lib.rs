@@ -1080,6 +1080,15 @@ impl Machine {
         let prev_pc = self.cpu.pc;
         self.dirty_ram_ranges.clear();
         self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
+        let deferred_irq_at = calc_deferred_irq_at(
+            self.ch2_irq_nrm,
+            self.ch2_irq_err,
+            self.ch2_irq_deliver_at,
+            self.maple_irq_pending,
+            self.maple_irq_deliver_at,
+            &self.g2_irq_pending,
+            &self.g2_irq_deliver_at,
+        );
         {
             let mut bus = SystemBus {
                 ram: &mut self.ram,
@@ -1105,6 +1114,7 @@ impl Machine {
                 g2_irq_pending: &mut self.g2_irq_pending,
                 g2_irq_deliver_at: &mut self.g2_irq_deliver_at,
                 g2_pending_len: &mut self.g2_pending_len,
+                deferred_irq_at,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -1136,6 +1146,15 @@ impl Machine {
             let chunk = SLICE.min(target - self.cpu.cycles).min(pvr_budget);
             self.dirty_ram_ranges.clear();
             self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
+            let deferred_irq_at = calc_deferred_irq_at(
+                self.ch2_irq_nrm,
+                self.ch2_irq_err,
+                self.ch2_irq_deliver_at,
+                self.maple_irq_pending,
+                self.maple_irq_deliver_at,
+                &self.g2_irq_pending,
+                &self.g2_irq_deliver_at,
+            );
             {
                 let mut bus = SystemBus {
                     ram: &mut self.ram,
@@ -1161,6 +1180,7 @@ impl Machine {
                     g2_irq_pending: &mut self.g2_irq_pending,
                     g2_irq_deliver_at: &mut self.g2_irq_deliver_at,
                     g2_pending_len: &mut self.g2_pending_len,
+                    deferred_irq_at,
                     watch: None,
                 };
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1435,7 +1455,33 @@ struct SystemBus<'a> {
     g2_irq_pending: &'a mut [bool; 4],
     g2_irq_deliver_at: &'a mut [u64; 4],
     g2_pending_len: &'a mut [u32; 4],
+    deferred_irq_at: u64,
     watch: Option<&'a mut BusWatch>,
+}
+
+#[inline]
+fn calc_deferred_irq_at(
+    ch2_nrm: u32,
+    ch2_err: u32,
+    ch2_at: u64,
+    maple_pending: bool,
+    maple_at: u64,
+    g2_pending: &[bool; 4],
+    g2_at: &[u64; 4],
+) -> u64 {
+    let mut next = u64::MAX;
+    if (ch2_nrm | ch2_err) != 0 {
+        next = next.min(ch2_at);
+    }
+    if maple_pending {
+        next = next.min(maple_at);
+    }
+    for ch in 0..4 {
+        if g2_pending[ch] {
+            next = next.min(g2_at[ch]);
+        }
+    }
+    next
 }
 
 #[inline]
@@ -1450,7 +1496,29 @@ const fn g2_irq_bit(ch: usize) -> u32 {
 
 impl SystemBus<'_> {
     #[inline]
+    fn refresh_deferred_irq_at(&mut self) {
+        self.deferred_irq_at = calc_deferred_irq_at(
+            *self.ch2_irq_nrm,
+            *self.ch2_irq_err,
+            *self.ch2_irq_deliver_at,
+            *self.maple_irq_pending,
+            *self.maple_irq_deliver_at,
+            self.g2_irq_pending,
+            self.g2_irq_deliver_at,
+        );
+    }
+
+    #[inline(always)]
     fn flush_ch2_irqs_if_due(&mut self, at: u64) {
+        if at < self.deferred_irq_at {
+            return;
+        }
+        self.flush_ch2_irqs_slow(at);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_ch2_irqs_slow(&mut self, at: u64) {
         if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 && at >= *self.ch2_irq_deliver_at {
             if *self.ch2_irq_nrm != 0 {
                 self.holly.irq.raise_normal(*self.ch2_irq_nrm);
@@ -1477,6 +1545,7 @@ impl SystemBus<'_> {
                 self.g2_pending_len[ch] = 0;
             }
         }
+        self.refresh_deferred_irq_at();
     }
 
     fn read_le(&mut self, addr: u32, size: u32, at: u64) -> u32 {
@@ -1668,6 +1737,7 @@ impl SystemBus<'_> {
                 // (~288 cycles) well before main-thread Store Queue writes (Vanishing Point).
                 let latency = 256u64.saturating_add(((byte_len as u64) >> 1).min(8192));
                 *self.ch2_irq_deliver_at = at.saturating_add(latency);
+                self.refresh_deferred_irq_at();
                 self.telemetry.ch2_dmas += 1;
                 return;
             }
@@ -1693,6 +1763,7 @@ impl SystemBus<'_> {
                     // preempt it before MAPLE_DMA_DONE fires.
                     *self.maple_irq_pending = true;
                     *self.maple_irq_deliver_at = at.saturating_add(100_000);
+                    self.refresh_deferred_irq_at();
                     self.telemetry.maple_dmas += 1;
                 } else if !start {
                     self.holly.sb_mdst = 0;
@@ -1702,6 +1773,7 @@ impl SystemBus<'_> {
             if reg == 0x005F_6C14 && (val & 1) == 0 {
                 *self.maple_irq_pending = false;
                 *self.maple_irq_deliver_at = 0;
+                self.refresh_deferred_irq_at();
             }
             if (0x005F_7800..=0x005F_787C).contains(&reg) {
                 self.flush_ch2_irqs_if_due(at);
@@ -1753,12 +1825,14 @@ impl SystemBus<'_> {
                         self.g2_irq_pending[ch] = true;
                         self.g2_irq_deliver_at[ch] = at.saturating_add(latency);
                         self.g2_pending_len[ch] = req.len;
+                        self.refresh_deferred_irq_at();
                         self.telemetry.g2_dmas += 1;
                     } else if !start {
                         self.holly.g2_dma[ch].st = 0;
                         self.g2_irq_pending[ch] = false;
                         self.g2_irq_deliver_at[ch] = 0;
                         self.g2_pending_len[ch] = 0;
+                        self.refresh_deferred_irq_at();
                     }
                     return;
                 }
@@ -1841,6 +1915,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
         self.ram
     }
 
+    #[inline]
+    fn ram_area_size(&self) -> u32 {
+        MAIN_RAM_AREA_END - MAIN_RAM_BASE + 1
+    }
+
     fn read_u8(&mut self, addr: u32, at: u64) -> u8 {
         self.read_le(addr, 1, at) as u8
     }
@@ -1853,6 +1932,20 @@ impl forge_sh4::Bus for SystemBus<'_> {
         self.read_le(addr, 4, at)
     }
 
+    fn read_u64(&mut self, addr: u32, at: u64) -> u64 {
+        self.flush_ch2_irqs_if_due(at);
+        let p = addr & PHYS_MASK;
+        if (AICA_RAM_BASE..=0x00FF_FFFF).contains(&p) {
+            let off = ((p - AICA_RAM_BASE) as usize) & (AICA_RAM_SIZE - 1);
+            if let Some(s) = self.aica.wave_ram().get(off..off + 8) {
+                return u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            }
+        }
+        let lo = u64::from(self.read_le(addr, 4, at));
+        let hi = u64::from(self.read_le(addr.wrapping_add(4), 4, at));
+        lo | (hi << 32)
+    }
+
     fn write_u8(&mut self, addr: u32, val: u8, at: u64) {
         self.write_le(addr, 1, u32::from(val), at);
     }
@@ -1863,6 +1956,20 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     fn write_u32(&mut self, addr: u32, val: u32, at: u64) {
         self.write_le(addr, 4, val, at);
+    }
+
+    fn write_u64(&mut self, addr: u32, val: u64, at: u64) {
+        self.flush_ch2_irqs_if_due(at);
+        let p = addr & PHYS_MASK;
+        if (AICA_RAM_BASE..=0x00FF_FFFF).contains(&p) {
+            let off = ((p - AICA_RAM_BASE) as usize) & (AICA_RAM_SIZE - 1);
+            if let Some(s) = self.aica.wave_ram_mut().get_mut(off..off + 8) {
+                s.copy_from_slice(&val.to_le_bytes());
+                return;
+            }
+        }
+        self.write_le(addr, 4, val as u32, at);
+        self.write_le(addr.wrapping_add(4), 4, (val >> 32) as u32, at);
     }
 
     fn store_queue_burst(&mut self, addr: u32, data: &[u8; 32], at: u64) {
@@ -1909,6 +2016,9 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     #[inline]
     fn irl_level_at(&self, at: u64) -> u8 {
+        if at < self.deferred_irq_at {
+            return self.holly.irq.sh4_irl();
+        }
         let mut nrm = 0u32;
         let mut err = 0u32;
         if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 && at >= *self.ch2_irq_deliver_at {
@@ -1929,26 +2039,19 @@ impl forge_sh4::Bus for SystemBus<'_> {
         self.holly.irq.sh4_irl()
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_event_cycle(&self) -> u64 {
-        let mut next = u64::MAX;
-        if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 {
-            next = next.min(*self.ch2_irq_deliver_at);
-        }
-        if *self.maple_irq_pending {
-            next = next.min(*self.maple_irq_deliver_at);
-        }
-        for ch in 0..4 {
-            if self.g2_irq_pending[ch] {
-                next = next.min(self.g2_irq_deliver_at[ch]);
-            }
-        }
-        next
+        self.deferred_irq_at
     }
 
     #[inline]
     fn has_pc_hooks(&self) -> bool {
         self.external_bios.is_none()
+    }
+
+    #[inline(always)]
+    fn pc_may_hook(&self, pc: u32) -> bool {
+        self.external_bios.is_none() && (pc & 0x1FFF_E000) == 0x0C00_0000
     }
 
     #[inline]
@@ -2419,6 +2522,7 @@ mod tests {
                 g2_irq_pending: &mut machine.g2_irq_pending,
                 g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
                 g2_pending_len: &mut machine.g2_pending_len,
+                deferred_irq_at: u64::MAX,
                 watch: None,
             };
             bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
@@ -2627,6 +2731,7 @@ mod tests {
                 g2_irq_pending: &mut machine.g2_irq_pending,
                 g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
                 g2_pending_len: &mut machine.g2_pending_len,
+                deferred_irq_at: u64::MAX,
                 watch: None,
             };
             machine.cpu.run(&mut bus, 32);
@@ -2682,6 +2787,7 @@ mod tests {
                 g2_irq_pending: &mut machine.g2_irq_pending,
                 g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
                 g2_pending_len: &mut machine.g2_pending_len,
+                deferred_irq_at: u64::MAX,
                 watch: None,
             };
             bus.write_u32(0x005F_6C18, 1, 100); // SB_MDST = 1 at cycle 100
@@ -2779,6 +2885,7 @@ mod tests {
                 g2_irq_pending: &mut machine.g2_irq_pending,
                 g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
                 g2_pending_len: &mut machine.g2_pending_len,
+                deferred_irq_at: u64::MAX,
                 watch: None,
             };
             // Program AICA G2 DMA ch0: 1024 bytes RAM 0x0C03_0000 -> Wave RAM 0x0080_1000.
@@ -2856,6 +2963,7 @@ mod tests {
             g2_irq_pending: &mut machine.g2_irq_pending,
             g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
             g2_pending_len: &mut machine.g2_pending_len,
+            deferred_irq_at: u64::MAX,
             watch: None,
         };
         assert!(!bus.needs_jit_invalidation());
@@ -2894,6 +3002,7 @@ mod tests {
                 g2_irq_pending: &mut machine.g2_irq_pending,
                 g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
                 g2_pending_len: &mut machine.g2_pending_len,
+                deferred_irq_at: u64::MAX,
                 watch: None,
             };
 

@@ -508,8 +508,17 @@ impl Machine {
         self.cpu.set_sr(boot.sr);
         self.cpu.set_fpscr(boot.fpscr);
         self.cpu.vbr = boot.vbr;
-        if self.external_bios.is_none() && !boot.is_wince {
-            self.init_hle_tmu0_defaults();
+        if self.external_bios.is_none() {
+            if !boot.is_wince {
+                self.init_hle_tmu0_defaults();
+            }
+            if boot.identity.is_some() {
+                let prod_off = dc_bios::boot::IP_BIN_RAM_OFFSET + 0x40;
+                dc_bios::flash_init::seed_playlog_entry(
+                    &mut self.holly.flash,
+                    &self.ram[prod_off..prod_off + 10],
+                );
+            }
         }
         self.invalidate_all_code();
     }

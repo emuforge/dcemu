@@ -1897,4 +1897,35 @@ mod tests {
         // Guest RAM at 0x0C01_1000 (mapped from VA 0) must remain completely untouched.
         assert!(ram[0x01_1000..0x01_1800].iter().all(|&b| b == 0xAA));
     }
+
+    #[test]
+    fn seed_playlog_entry_writes_valid_partition3_blocks_and_crcs() {
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        flash_init::init_clean_flash(
+            &mut flash,
+            Region::Japan,
+            Broadcast::Ntsc,
+            CableType::Vga,
+            Language::Japanese,
+        );
+        // Before seeding, Partition 3 allocation bitmap is all free (0xFF).
+        assert_eq!(flash[0x17FC0], 0xFF);
+
+        flash_init::seed_playlog_entry(&mut flash, b"HDR-0115  ");
+        assert_eq!(flash[0x17FC0], 0x0F);
+
+        let mut combined = [0u8; 240];
+        for i in 0..4usize {
+            let off = 0x10000 + (i + 1) * 64;
+            let blk = &flash[off..off + 64];
+            let block_id = u16::from_le_bytes([blk[0], blk[1]]);
+            assert_eq!(block_id, 24 + i as u16);
+            let stored_crc = u16::from_le_bytes([blk[62], blk[63]]);
+            assert_eq!(stored_crc, flash_init::flash_crc16(&blk[0..62]));
+            combined[i * 60..(i + 1) * 60].copy_from_slice(&blk[2..62]);
+        }
+        assert_eq!(&combined[2..12], b"HDR-0115  ");
+        let payload_crc = u16::from_le_bytes([combined[112], combined[113]]);
+        assert_eq!(payload_crc, flash_init::flash_crc16(&combined[2..112]));
+    }
 }

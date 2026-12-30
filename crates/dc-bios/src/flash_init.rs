@@ -125,3 +125,40 @@ pub fn init_clean_flash(
     let p2_bitmap = 0x1C000 + 0x4000 - 64;
     flash[p2_bitmap] = 0x7F;
 }
+
+/// Seeds a clean 4-block PlayLog entry in FlashROM Partition 3 (`0x10000`,
+/// physical blocks `1..=4`, `block_id = 24..=27`) for `product_code_10`
+/// (`IP.BIN` bytes `0x40..0x4A`, space-padded to 10 ASCII bytes), matching
+/// what the Dreamcast Boot ROM writes before launching `1ST_READ.BIN`.
+///
+/// Titles using Sega's PlayLog library (such as *Cardcaptor Sakura: Tomoyo no
+/// Video Daisakusen*) scan Partition 3 for their own product code and verify
+/// both the combined payload CRC-16-CCITT (`combined[2..112]` at `[112..114]`)
+/// and each 64-byte logical block's CRC-16-CCITT (`blk[0..62]` at `[62..64]`).
+pub fn seed_playlog_entry(flash: &mut [u8], product_code_10: &[u8]) {
+    if flash.len() < FLASH_SIZE {
+        return;
+    }
+    let mut combined = [0u8; 240];
+    combined[2..12].fill(b' ');
+    let copy_len = product_code_10.len().min(10);
+    combined[2..2 + copy_len].copy_from_slice(&product_code_10[..copy_len]);
+    let payload_crc = flash_crc16(&combined[2..112]);
+    combined[112..114].copy_from_slice(&payload_crc.to_le_bytes());
+
+    let p3_base = FLASH_PARTITIONS[3].0 as usize; // 0x10000
+    for i in 0..4usize {
+        let mut blk = [0u8; 64];
+        blk[0..2].copy_from_slice(&(24u16 + i as u16).to_le_bytes());
+        blk[2..62].copy_from_slice(&combined[i * 60..(i + 1) * 60]);
+        let blk_crc = flash_crc16(&blk[0..62]);
+        blk[62..64].copy_from_slice(&blk_crc.to_le_bytes());
+        let dst = p3_base + (i + 1) * 64;
+        flash[dst..dst + 64].copy_from_slice(&blk);
+    }
+
+    // Mark physical blocks 1..=4 (bitmap indices 0..=3, MSB-first) as allocated
+    // in Partition 3's allocation bitmap at the final 64-byte block (0x17FC0).
+    let p3_bitmap = p3_base + FLASH_PARTITIONS[3].1 as usize - 64;
+    flash[p3_bitmap] = 0x0F;
+}

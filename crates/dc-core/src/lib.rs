@@ -1912,6 +1912,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
         self.external_bios.is_none()
     }
 
+    #[inline]
+    fn needs_jit_invalidation(&self) -> bool {
+        !self.dirty_ram_ranges.is_empty()
+    }
+
     fn on_pc_hook(&mut self, pc: u32, cpu: &mut Sh4) -> bool {
         if self.external_bios.is_some() {
             return false;
@@ -2777,5 +2782,41 @@ mod tests {
             machine.pvr.read_reg(reg_offset::FB_R_SIZE),
             (1u32 << 20) | (479u32 << 10) | 639u32
         );
+    }
+
+    #[test]
+    fn system_bus_requests_immediate_jit_invalidation_when_ram_dirtied() {
+        use forge_sh4::Bus;
+
+        let mut machine = Machine::new_software(PowerOn::default());
+        let bus = SystemBus {
+            ram: &mut machine.ram,
+            holly: &mut machine.holly,
+            pvr: &mut machine.pvr,
+            aica: &mut machine.aica,
+            maple: &mut machine.maple,
+            gdrom: &mut machine.gdrom,
+            bios: &mut machine.bios,
+            extras: &mut machine.extras,
+            external_bios: None,
+            telemetry: &mut machine.telemetry,
+            ta_word_buf: &mut machine.ta_word_buf,
+            ta_word_len: &mut machine.ta_word_len,
+            dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+            dmac2_sar: &mut machine.dmac2_sar,
+            dmac2_completed: &mut machine.dmac2_completed,
+            ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+            ch2_irq_err: &mut machine.ch2_irq_err,
+            ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+            maple_irq_pending: &mut machine.maple_irq_pending,
+            maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+            g2_irq_pending: &mut machine.g2_irq_pending,
+            g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+            g2_pending_len: &mut machine.g2_pending_len,
+            watch: None,
+        };
+        assert!(!bus.needs_jit_invalidation());
+        bus.dirty_ram_ranges.push((MAIN_RAM_BASE + 0x14_0000, 2048));
+        assert!(bus.needs_jit_invalidation());
     }
 }

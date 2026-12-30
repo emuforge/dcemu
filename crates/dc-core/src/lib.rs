@@ -492,10 +492,16 @@ impl Machine {
         self.pvr.write_reg(reg_offset::SPG_HBLANK, (166 << 16) | 845, &mut dummy_irq);
         // SPG_CONTROL: sync enable
         self.pvr.write_reg(reg_offset::SPG_CONTROL, 0x0000_0100, &mut dummy_irq);
-        // FB_R_CTRL: enable RGB565 scanout by default (bit 0 = enable, bits 3:2 = 1 RGB565)
-        self.pvr.write_reg(reg_offset::FB_R_CTRL, 0x0000_0005, &mut dummy_irq);
-        // FB_R_SIZE: 640x480 RGB565 -> x_size = (640*2/4)-1 = 319, y_size = 479, modulus = 1
-        let fb_r_size = (1u32 << 20) | (479u32 << 10) | 319u32;
+        // FB_R_SOF1/2 + FB_R_CTRL + FB_R_SIZE: match the post-IPL / Sega license
+        // screen display configuration (640x480 RGB0888 at VRAM 0x0020_0000) so
+        // FB-direct titles that blit straight into 0xA520_0000 without rewriting
+        // display registers (e.g. Action Replay CDX, DC-UA) scan out cleanly.
+        self.pvr.write_reg(reg_offset::FB_R_SOF1, 0x0020_0000, &mut dummy_irq);
+        self.pvr.write_reg(reg_offset::FB_R_SOF2, 0x0020_0000, &mut dummy_irq);
+        // FB_R_CTRL: bit 0 = fb_enable (1), bits 3:2 = fb_depth (3 = Rgb0888)
+        self.pvr.write_reg(reg_offset::FB_R_CTRL, 0x0000_000D, &mut dummy_irq);
+        // FB_R_SIZE: 640x480 RGB0888 -> x_size = (640*4/4)-1 = 639, y_size = 479, modulus = 1
+        let fb_r_size = (1u32 << 20) | (479u32 << 10) | 639u32;
         self.pvr.write_reg(reg_offset::FB_R_SIZE, fb_r_size, &mut dummy_irq);
         // FB_W_CTRL: RGB565 (1)
         self.pvr.write_reg(reg_offset::FB_W_CTRL, 0x0000_0001, &mut dummy_irq);
@@ -2759,5 +2765,17 @@ mod tests {
         assert!(restored.g2_irq_pending[0]);
         assert_eq!(restored.g2_irq_deliver_at[0], 98_765);
         assert_eq!(restored.g2_pending_len[0], 4096);
+    }
+
+    #[test]
+    fn hle_video_defaults_configure_post_ipl_rgb0888_at_vram_0x200000() {
+        let machine = Machine::new_software(PowerOn::default());
+        assert_eq!(machine.pvr.read_reg(reg_offset::FB_R_SOF1), 0x0020_0000);
+        assert_eq!(machine.pvr.read_reg(reg_offset::FB_R_SOF2), 0x0020_0000);
+        assert_eq!(machine.pvr.read_reg(reg_offset::FB_R_CTRL), 0x0000_000D);
+        assert_eq!(
+            machine.pvr.read_reg(reg_offset::FB_R_SIZE),
+            (1u32 << 20) | (479u32 << 10) | 639u32
+        );
     }
 }

@@ -435,6 +435,9 @@ impl Machine {
             // before launching 1ST_READ.BIN; KOS pvr_dma_transfer requires
             // (DMAOR & 0x8007) == 0x8001.
             self.cpu.onchip.dmaor = 0x8201;
+            // Copy PDTRA[9:8] cable bits into AICA 0x0070_2C00[9:8] (VREG),
+            // matching Dreamcast Boot ROM / IP.BIN initialization.
+            self.aica.set_vreg(self.cable.pdtra_bits());
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
             self.init_hle_video_defaults();
         }
@@ -2197,6 +2200,7 @@ mod tests {
         assert_eq!(machine.cable, CableType::Vga);
         assert_eq!(machine.cpu.onchip.pctra, 0x000A_0000);
         assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0000);
+        assert_eq!(machine.aica.vreg(), 0);
 
         // 2. PAL disc (Europe) -> CableType::Rgb (PDTRA[9:8] = 0b10), even if VGA bit is set
         machine.gdrom.set_identity(DiscIdentity {
@@ -2208,6 +2212,7 @@ mod tests {
         assert_eq!(machine.broadcast, Broadcast::Pal);
         assert_eq!(machine.cable, CableType::Rgb);
         assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
+        assert_eq!(machine.aica.vreg(), 2);
 
         // 3. NTSC + non-VGA disc (peripherals bit 4 cleared) -> CableType::Rgb (PDTRA[9:8] = 0b10)
         machine.gdrom.set_identity(DiscIdentity {
@@ -2219,6 +2224,7 @@ mod tests {
         assert_eq!(machine.broadcast, Broadcast::Ntsc);
         assert_eq!(machine.cable, CableType::Rgb);
         assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
+        assert_eq!(machine.aica.vreg(), 2);
 
         // 4. Savestate preserves resolved cable + pdtra_ext_val even onto explicit-VGA machine
         let saved = machine.save_state();

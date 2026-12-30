@@ -17,9 +17,9 @@ use forge_arm7tdmi::{Arm7Jit, Arm7Tdmi, ArmArch, ArmBus};
 use forge_state::{StateIo, Stateful};
 
 /// Maximum ARM7DI cycles accumulated before flushing a JIT slice (1 audio sample
-/// = 512 ARM7 cycles so ARM7 sound drivers such as WinCE `SNDCORE.dll` that poll
-/// `CA` at `0x0080_2814` immediately after `KYONEX` observe advancing sample
-/// positions instead of a 32-sample frozen `CA`).
+/// = 64 effective ARM7 cycles so ARM7 sound drivers such as WinCE `SNDCORE.dll`
+/// that poll `CA` at `0x0080_2814` immediately after `KYONEX` observe advancing
+/// sample positions instead of a multi-sample frozen `CA`).
 const ARM7_BATCH_CYCLES: i32 = ARM_CYCLES_PER_SAMPLE;
 
 use crate::channel::Channel;
@@ -29,8 +29,10 @@ use crate::tables::{SEND_LEVEL_TABLE, level_pan_gains};
 /// Seconds between Dreamcast RTC epoch (`1950-01-01`) and `1998-11-27` default boot time.
 pub const DEFAULT_RTC_SECONDS: u32 = 1_543_276_800;
 
-/// ARM7DI cycles executed per 44.1 kHz audio sample (`45.1584 MHz / 2 / 44,100 Hz = 512`).
-pub const ARM_CYCLES_PER_SAMPLE: i32 = 512;
+/// Effective ARM7DI cycles executed per 44.1 kHz audio sample
+/// (`45.1584 MHz / 16 / 44,100 Hz = 64`, ~2.8224 MHz effective throughput across
+/// the shared 16-bit Wave RAM SDRAM bus, matching real Dreamcast AICA hardware).
+pub const ARM_CYCLES_PER_SAMPLE: i32 = 64;
 
 /// Interrupt bit masks for `SCIEB`/`SCIPD`/`SCIRE` (ARM7) and `MCIEB`/`MCIPD`/`MCIRE` (SH-4).
 pub mod irq_bits {
@@ -140,6 +142,8 @@ struct AicaState {
     intreq_latched: u8,
     /// True when an unacknowledged ARM7 FIQ edge is active.
     arm_fiq_pending: bool,
+    /// Video/cable mode bits `[9:8]` stored in `0x2C00` (`VREG`, copied from `PDTRA[9:8]` by Boot ROM).
+    vreg: u8,
     /// 44.1 kHz sample counter for 1 Hz RTC ticking.
     rtc_sample_accum: u32,
 }
@@ -170,6 +174,7 @@ impl AicaState {
             mcipd: 0,
             intreq_latched: 0,
             arm_fiq_pending: false,
+            vreg: 0,
             rtc_sample_accum: 0,
         }
     }
@@ -193,6 +198,7 @@ impl AicaState {
         self.mcieb = 0;
         self.mcipd = 0;
         self.intreq_latched = 0;
+        self.vreg = 0;
         self.arm_fiq_pending = false;
         self.rtc_sample_accum = 0;
     }
@@ -282,7 +288,7 @@ impl AicaState {
             0x28B0 => u16::from(self.scilv[2]),
             0x28B4 => self.mcieb,
             0x28B8 => self.mcipd,
-            0x2C00 => u16::from(arm_reset),
+            0x2C00 => ((u16::from(self.vreg & 3)) << 8) | u16::from(arm_reset),
             0x2D00 => u16::from(self.intreq_latched & 7),
             0x3000..=0x45FC => self.dsp.read_reg16(reg_offset),
             _ => 0,
@@ -377,6 +383,7 @@ impl AicaState {
                 self.mcipd &= !(val & irq_bits::MASK);
             }
             0x2C00 => {
+                self.vreg = ((val >> 8) & 3) as u8;
                 return Some((val & 1) != 0);
             }
             0x2D04 => {
@@ -838,6 +845,18 @@ impl Aica {
         }
     }
 
+    /// Sets the 2-bit `VREG` field (`0x0070_2C00` bits `[9:8]`), matching the
+    /// Dreamcast Boot ROM / `IP.BIN` copy of `PDTRA[9:8]` cable bits.
+    pub fn set_vreg(&mut self, bits: u16) {
+        self.state.vreg = (bits & 3) as u8;
+    }
+
+    /// Returns the 2-bit `VREG` field (`0x0070_2C00` bits `[9:8]`).
+    #[must_use]
+    pub const fn vreg(&self) -> u8 {
+        self.state.vreg & 3
+    }
+
     /// Advances AICA by exactly one 44.1 kHz audio sample period.
     fn step_one_sample(&mut self) {
         // 1. Real-Time Clock 1 Hz tick.
@@ -868,8 +887,8 @@ impl Aica {
             self.state.evaluate_arm_fiq();
         }
 
-        // 3. Accumulate ARM7DI cycles (512 cycles per 44.1 kHz sample) and flush on
-        // FIQ edges or horizon batch threshold.
+        // 3. Accumulate ARM7DI cycles (64 effective cycles per 44.1 kHz sample) and
+        // flush on FIQ edges or horizon batch threshold.
         if !self.arm_reset {
             self.arm7_pending_cycles += ARM_CYCLES_PER_SAMPLE;
             if fiq_event
@@ -970,7 +989,7 @@ impl Stateful for Aica {
         if !io.loading() {
             self.flush_arm7();
         }
-        io.section(*b"AICA", 3, |io, v| {
+        io.section(*b"AICA", 4, |io, v| {
             self.wave_ram.state(io);
             self.arm7.arch = ArmArch::Armv3;
             self.arm7.state(io);
@@ -1018,6 +1037,14 @@ impl Stateful for Aica {
                 self.cdda_queue.state(io);
             } else if io.loading() {
                 self.cdda_queue.clear();
+            }
+            if v >= 4 {
+                self.state.vreg.state(io);
+                if io.loading() {
+                    self.state.vreg &= 3;
+                }
+            } else if io.loading() {
+                self.state.vreg = 0;
             }
             if io.loading() {
                 self.audio_buf.clear();
@@ -1795,6 +1822,135 @@ mod tests {
         assert!(
             observed_ca >= 2,
             "ARM7 must observe advancing CA within 4 samples, got {observed_ca}"
+        );
+    }
+
+    #[test]
+    fn aica_2c00_vreg_read_write_and_savestate_roundtrip() {
+        let mut aica = Aica::new();
+        assert_eq!(aica.vreg(), 0);
+        assert_eq!(aica.read_reg(0x2C00, 4, 0), 0x0001); // arm_reset=1, vreg=0
+
+        // Boot ROM / HLE initialization sets VREG bits [9:8] (e.g. RGB cable = 2).
+        aica.set_vreg(0b10);
+        assert_eq!(aica.vreg(), 2);
+        assert_eq!(aica.read_reg(0x2C00, 4, 0), 0x0201);
+
+        // Byte write to 0x2C00 (bit 0 = 0) releases ARM7 without clobbering VREG.
+        aica.write_reg(0x2C00, 1, 0, 0);
+        assert!(!aica.arm_reset);
+        assert_eq!(aica.read_reg(0x2C00, 4, 0), 0x0200);
+
+        // 32-bit write updates VREG bits [9:8] and arm_reset bit 0 together.
+        aica.write_reg(0x2C00, 4, 0x0301, 0);
+        assert!(aica.arm_reset);
+        assert_eq!(aica.vreg(), 3);
+        assert_eq!(aica.read_reg(0x2C00, 4, 0), 0x0301);
+
+        // Savestate v4 roundtrip preserves VREG.
+        let mut writer = StateIo::save();
+        aica.state(&mut writer);
+        let bytes = writer.into_bytes();
+
+        let mut restored = Aica::new();
+        let mut reader = StateIo::load(bytes);
+        restored.state(&mut reader);
+        assert!(reader.failed().is_none());
+        assert_eq!(restored.vreg(), 3);
+        assert_eq!(restored.read_reg(0x2C00, 4, 0), 0x0301);
+    }
+
+    #[test]
+    fn arm7_sees_ca_advance_for_22khz_voice_after_sndcore_delay_loops() {
+        // Reproduces WinCE SNDCORE.dll's ARM7 voice startup check:
+        // Keys on a 22,050 Hz (OCT = -1 -> 0x7800, 0.5 samples/tick) looping PCM8
+        // voice on slot 48, runs two 17-iteration delay loops straddling MSLC=48
+        // (matching SNDCORE 0x6E8C..0x6EE8), then reads CA (0x0080_2814). With
+        // realistic Wave RAM throughput (64 cycles/sample), the delay spans >= 2
+        // audio samples so CA advances >= 1 instead of reading 0 and killing the voice.
+        let mut aica = Aica::new();
+        let mut irqs = DummyIrq::default();
+
+        // Configure slot 48 (offset 48 * 0x80 = 0x1800): 22.05 kHz looping PCM8.
+        let slot48 = 48 * 0x80;
+        aica.write_reg(slot48 + 0x04, 4, 0x4000, 0); // SA_LO
+        aica.write_reg(slot48 + 0x0C, 4, 2939, 0); // LEA
+        aica.write_reg(slot48 + 0x10, 4, 31, 0); // AR=31
+        aica.write_reg(slot48 + 0x14, 4, 0x3C00, 0);
+        aica.write_reg(slot48 + 0x18, 4, 0x7800, 0); // OCT = -1 (0xF << 11), FNS = 0 -> 22,050 Hz
+        aica.write_reg(slot48 + 0x24, 4, 0x0F00, 0);
+
+        // ARMv3 program at 0x0000:
+        //   0x00: ldr r0, [pc, #68]   ; 0x004C = 0x0080_1800 (slot 48 ctrl)
+        //   0x04: ldr r1, [pc, #68]   ; 0x0050 = 0x0000_C280 (KYONEX|KYONB|LPCTL|PCM8)
+        //   0x08: str r1, [r0]        ; key on slot 48
+        //   0x0C: mov r13, #0x200     ; scratch stack slot in Wave RAM
+        //   0x10: mov r2, #17
+        // loop1 (0x14):
+        //   0x14: nop
+        //   0x18: str r7, [r13]
+        //   0x1C: ldr r7, [r13]
+        //   0x20: subs r2, r2, #1
+        //   0x24: bpl loop1           ; 0x14 (-6 -> 0xEAFF_FFFA)
+        //   0x28: ldr r0, [pc, #36]   ; 0x0054 = 0x0080_280C (MSLC)
+        //   0x2C: mov r1, #0x3000     ; MSLC = 48 (48 << 8)
+        //   0x30: str r1, [r0]
+        //   0x34: mov r2, #17
+        // loop2 (0x38):
+        //   0x38: nop
+        //   0x3C: str r7, [r13]
+        //   0x40: ldr r7, [r13]
+        //   0x44: subs r2, r2, #1
+        //   0x48: bpl loop2           ; 0x38 (-6 -> 0xEAFF_FFFA)
+        //   0x4C: b read_ca           ; skip literal pool? Place literal pool at 0x60!
+        let prog: [u32; 29] = [
+            0xE59F_0058, // 0x00: ldr r0, [pc, #0x58] -> 0x60 (0x0080_1800)
+            0xE59F_1058, // 0x04: ldr r1, [pc, #0x58] -> 0x64 (0x0000_C280)
+            0xE580_1000, // 0x08: str r1, [r0]
+            0xE3A0_D402, // 0x0C: mov sp, #0x02000000 -> use #0x200 below!
+            0xE3A0_2011, // 0x10: mov r2, #17
+            0xE1A0_0000, // 0x14: nop
+            0xE58D_7000, // 0x18: str r7, [sp]
+            0xE59D_7000, // 0x1C: ldr r7, [sp]
+            0xE252_2001, // 0x20: subs r2, r2, #1
+            0x5AFF_FFFA, // 0x24: bpl 0x14
+            0xE59F_0038, // 0x28: ldr r0, [pc, #0x38] -> 0x68 (0x0080_280C)
+            0xE3A0_1C30, // 0x2C: mov r1, #0x3000 (48 << 8)
+            0xE580_1000, // 0x30: str r1, [r0]
+            0xE3A0_2011, // 0x34: mov r2, #17
+            0xE1A0_0000, // 0x38: nop
+            0xE58D_7000, // 0x3C: str r7, [sp]
+            0xE59D_7000, // 0x40: ldr r7, [sp]
+            0xE252_2001, // 0x44: subs r2, r2, #1
+            0x5AFF_FFFA, // 0x48: bpl 0x38
+            0xE59F_0018, // 0x4C: ldr r0, [pc, #0x18] -> 0x6C (0x0080_2814 CA)
+            0xE590_3000, // 0x50: ldr r3, [r0]
+            0xE59F_1014, // 0x54: ldr r1, [pc, #0x14] -> 0x70 (0x0000_0100 result)
+            0xE581_3000, // 0x58: str r3, [r1]
+            0xEAFF_FFFE, // 0x5C: b . (halt loop)
+            0x0080_1800, // 0x60
+            0x0000_C280, // 0x64 (KYONEX|KYONB|LPCTL|PCM8)
+            0x0080_280C, // 0x68 (MSLC)
+            0x0080_2814, // 0x6C (CA)
+            0x0000_0100, // 0x70 (result slot)
+        ];
+        for (i, &word) in prog.iter().enumerate() {
+            // Fix 0x0C: mov sp, #0x200 -> rotate right by 24 (imm8=2, rot=12 -> 0xE3A0_DC02)
+            let w = if i == 3 { 0xE3A0_DC02 } else { word };
+            aica.wave_ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Marker 0xFFFF_FFFF in result slot to prove the ARM7 completed both delay loops.
+        aica.wave_ram[0x100..0x104].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        // Release ARM7 from reset and run 16 audio samples (~1024 effective ARM7 cycles).
+        aica.write_reg(0x2C00, 4, 0, 0);
+        step_samples(&mut aica, &mut irqs, 16);
+
+        let observed_ca = u32::from_le_bytes(aica.wave_ram[0x100..0x104].try_into().unwrap());
+        assert_ne!(observed_ca, 0xFFFF_FFFF, "ARM7 should have finished both 17-iter delay loops");
+        assert!(
+            observed_ca >= 1,
+            "22.05 kHz voice must advance CA >= 1 during SNDCORE's two 17-iter delay loops, got {observed_ca}"
         );
     }
 }

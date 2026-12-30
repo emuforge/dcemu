@@ -15,7 +15,7 @@ Top-level container tag: `DCEM` (version `4`, backwards-compatible load for `v1`
 | (raw `Vec<u8>`) | `1` | `dc-core` | 16 MiB Main System SDRAM |
 | `HLLY` | `2` | `dc-holly` | HOLLY `ISTNRM`/`ISTEXT`/`ISTERR`, `IML2`/`IML4`/`IML6` masks, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM |
 | `PVR2` | `4` | `dc-pvr` | 8 MiB VRAM (canonical 32-bit layout), 1024-entry Palette RAM, core registers, SPG scanline timing, YUV converter state, TA parser active global & strip state, binned `PvrScene`, `active_ta_isp_base`, and double-buffered `stashed_scenes` (`v4`) |
-| `AICA` | `3` | `dc-aica` | 2 MiB AICA Wave RAM, embedded ARM7DI (`forge-arm7tdmi`), 64 channel slots and latched `keyed_on` states (`v2`), common/timer registers, 128-step DSP RAM/registers, reset latch, RTC, audio cycle accumulator, queued CD-DA stereo samples (`v3`) |
+| `AICA` | `4` | `dc-aica` | 2 MiB AICA Wave RAM, embedded ARM7DI (`forge-arm7tdmi`), 64 channel slots and latched `keyed_on` states (`v2`), common/timer registers, 128-step DSP RAM/registers, reset latch, `VREG` (`0x2C00[9:8]`, `v4`), RTC, audio cycle accumulator, queued CD-DA stereo samples (`v3`) |
 | `MAPL` | `2` | `dc-maple` | Transient controller/mouse/lightgun/keyboard inputs, 48x32 VMU LCD bitmaps and multi-phase `BWRITE` staging buffer, Puru Puru rumble state and decay timers, light gun latch (explicitly excludes persistent 128 KiB VMU flash) |
 | `GDRM` | `1` | `dc-gdrom` | ATA/SPI status, error, byte count, packet transfer state, lid-open timer, CD-DA playback cursor |
 | `BIOS` | `3` | `dc-bios` | Font lock flag, HLE syscall counter, GDC command server and streaming transfer cursor (`v3`, backwards-compatible load for `v2`), menu/reboot flags |

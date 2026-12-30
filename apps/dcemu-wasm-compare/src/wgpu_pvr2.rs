@@ -283,6 +283,7 @@ pub struct WgpuPvr2Runner {
     pvr_pipes: HashMap<u32, wgpu::RenderPipeline>,
     oit_cap_pipes: HashMap<u32, wgpu::RenderPipeline>,
     mod_parity_pipes: HashMap<u32, wgpu::RenderPipeline>,
+    mod_direct_pipes: HashMap<u32, wgpu::RenderPipeline>,
     _dummy_tex: wgpu::Texture,
     dummy_bg: wgpu::BindGroup,
     tex_slots: Vec<Option<TexSlot>>,
@@ -926,6 +927,7 @@ impl WgpuPvr2Runner {
             pvr_pipes: HashMap::new(),
             oit_cap_pipes: HashMap::new(),
             mod_parity_pipes: HashMap::new(),
+            mod_direct_pipes: HashMap::new(),
             _dummy_tex: dummy_tex,
             dummy_bg,
             tex_slots,
@@ -1358,6 +1360,75 @@ impl WgpuPvr2Runner {
         key
     }
 
+    fn ensure_mod_direct_pipe(&mut self, cull_mode: u32, inclusion: bool) -> u32 {
+        let key = (cull_mode & 3) | if inclusion { 4 } else { 0 };
+        if self.mod_direct_pipes.contains_key(&key) {
+            return key;
+        }
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: if inclusion {
+                wgpu::StencilOperation::Replace
+            } else {
+                wgpu::StencilOperation::Zero
+            },
+        };
+        const ATTR: &[wgpu::VertexAttribute] = &[wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mod_direct"),
+            layout: Some(&self.pl_modvol),
+            vertex: wgpu::VertexState {
+                module: &self.modvol_mod,
+                entry_point: Some("vs_modvol"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: ATTR,
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.modvol_mod,
+                entry_point: Some("fs_noop"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: map_cull(cull_mode & 3),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: self.depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Greater,
+                stencil: wgpu::StencilState {
+                    front: face,
+                    back: face,
+                    read_mask: 0x02,
+                    write_mask: 0x02,
+                },
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        self.mod_direct_pipes.insert(key, pipe);
+        key
+    }
+
     fn write_uniform_slot(
         &mut self,
         slot_idx: usize,
@@ -1597,8 +1668,13 @@ impl WgpuPvr2Runner {
             };
         }
         for i in 0..p.mod_op_count as usize {
-            let cull = (p.mod_ops[i * 3 + 2] >> 2) & 3;
+            let mode = p.mod_ops[i * 3 + 2];
+            let kind = mode & 3;
+            let cull = (mode >> 2) & 3;
             let _ = self.ensure_mod_parity_pipe(cull);
+            if kind == 1 || kind == 2 {
+                let _ = self.ensure_mod_direct_pipe(cull, kind == 1);
+            }
         }
 
         self.queue.write_buffer(&self.draw_uniform_buf, 0, &self.draw_uniform_cpu[..needed_u]);
@@ -1718,6 +1794,7 @@ impl WgpuPvr2Runner {
 
             if p.has_modvols && p.mod_op_count > 0 && p.mod_vert_count > 0 {
                 rpass.set_vertex_buffer(0, self.mod_vtx_buf.slice(..));
+                let mut parity_dirty = false;
                 for i in 0..p.mod_op_count as usize {
                     let b = i * 3;
                     let first_v = p.mod_ops[b];
@@ -1725,22 +1802,45 @@ impl WgpuPvr2Runner {
                     let mode = p.mod_ops[b + 2];
                     let kind = mode & 3;
                     let cull = (mode >> 2) & 3;
-                    if count_v > 0 {
-                        rpass.set_pipeline(&self.mod_parity_pipes[&cull]);
-                        rpass.set_stencil_reference(0x01);
-                        rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
-                        rpass.draw(first_v..first_v + count_v, 0..1);
-                    }
-                    if kind == 1 {
-                        rpass.set_pipeline(&self.mod_inc_pipe);
-                        rpass.set_stencil_reference(0x02);
-                        rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
-                        rpass.draw(0..3, 0..1);
-                    } else if kind == 2 {
-                        rpass.set_pipeline(&self.mod_exc_pipe);
-                        rpass.set_stencil_reference(0x01);
-                        rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
-                        rpass.draw(0..3, 0..1);
+                    if kind == 0 {
+                        if count_v > 0 {
+                            rpass.set_pipeline(&self.mod_parity_pipes[&cull]);
+                            rpass.set_stencil_reference(0x01);
+                            rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
+                            rpass.draw(first_v..first_v + count_v, 0..1);
+                            parity_dirty = true;
+                        }
+                    } else if kind == 1 || kind == 2 {
+                        let inclusion = kind == 1;
+                        let mut rem_first = first_v;
+                        let mut rem_count = count_v;
+                        if parity_dirty {
+                            if rem_count >= 3 {
+                                rpass.set_pipeline(&self.mod_parity_pipes[&cull]);
+                                rpass.set_stencil_reference(0x01);
+                                rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
+                                rpass.draw(rem_first..rem_first + 3, 0..1);
+                                rem_first += 3;
+                                rem_count -= 3;
+                            }
+                            if inclusion {
+                                rpass.set_pipeline(&self.mod_inc_pipe);
+                                rpass.set_stencil_reference(0x02);
+                            } else {
+                                rpass.set_pipeline(&self.mod_exc_pipe);
+                                rpass.set_stencil_reference(0x01);
+                            }
+                            rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
+                            rpass.draw(0..3, 0..1);
+                            parity_dirty = false;
+                        }
+                        if rem_count > 0 {
+                            let dkey = (cull & 3) | if inclusion { 4 } else { 0 };
+                            rpass.set_pipeline(&self.mod_direct_pipes[&dkey]);
+                            rpass.set_stencil_reference(if inclusion { 0x02 } else { 0x00 });
+                            rpass.set_bind_group(0, &self.bg_dyn_params, &[0]);
+                            rpass.draw(rem_first..rem_first + rem_count, 0..1);
+                        }
                     }
                 }
                 if p.simple_shadow {

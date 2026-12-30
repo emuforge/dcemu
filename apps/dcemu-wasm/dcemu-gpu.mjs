@@ -1269,6 +1269,7 @@ export class WebGpuPvr2Renderer {
     });
 
     this._modParityPipes = new Map();
+    this._modDirectPipes = new Map();
     this._pvrPipes = new Map();
     this._oitCapPipes = new Map();
 
@@ -1675,6 +1676,52 @@ export class WebGpuPvr2Renderer {
     return pipe;
   }
 
+  _getModDirectPipe(cullMode, inclusion) {
+    const key = (cullMode & 3) | (inclusion ? 4 : 0);
+    let pipe = this._modDirectPipes.get(key);
+    if (pipe) return pipe;
+    const face = {
+      compare: "always",
+      failOp: "keep",
+      depthFailOp: "keep",
+      passOp: inclusion ? "replace" : "zero",
+    };
+    pipe = this._device.createRenderPipeline({
+      layout: this._plModvol,
+      vertex: {
+        module: this._modvolMod,
+        entryPoint: "vs_modvol",
+        buffers: [
+          {
+            arrayStride: 12,
+            attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
+          },
+        ],
+      },
+      fragment: {
+        module: this._modvolMod,
+        entryPoint: "fs_noop",
+        targets: [{ format: "rgba8unorm", writeMask: 0 }],
+      },
+      primitive: {
+        topology: "triangle-list",
+        frontFace: "cw",
+        cullMode: WGSL_CULL_MODE[cullMode & 3],
+      },
+      depthStencil: {
+        format: this._depthFormat,
+        depthWriteEnabled: false,
+        depthCompare: "greater",
+        stencilReadMask: 0x02,
+        stencilWriteMask: 0x02,
+        stencilFront: face,
+        stencilBack: face,
+      },
+    });
+    this._modDirectPipes.set(key, pipe);
+    return pipe;
+  }
+
   _writeUniformSlot(slotIdx, p, flagsX, userClip, oitMeta) {
     const byteOff = slotIdx * UNIFORM_STRIDE;
     const f32 = new Float32Array(this._drawUniformCpu, byteOff, 24);
@@ -2049,6 +2096,7 @@ export class WebGpuPvr2Renderer {
     if (p.hasModvols && p.modOpCount > 0 && p.modVertCount > 0) {
       rpass.setVertexBuffer(0, this._modVtxBuf);
       const mops = p.modOps;
+      let parityDirty = false;
       for (let i = 0; i < p.modOpCount; i++) {
         const b = i * 3;
         const firstV = mops[b];
@@ -2056,22 +2104,39 @@ export class WebGpuPvr2Renderer {
         const mode = mops[b + 2];
         const kind = mode & 3;
         const cull = (mode >> 2) & 3;
-        if (countV > 0) {
-          rpass.setPipeline(this._getModParityPipe(cull));
-          rpass.setStencilReference(0x01);
-          rpass.setBindGroup(0, this._bgDynParams, [0]);
-          rpass.draw(countV, 1, firstV, 0);
-        }
-        if (kind === 1) {
-          rpass.setPipeline(this._modIncPipe);
-          rpass.setStencilReference(0x02);
-          rpass.setBindGroup(0, this._bgDynParams, [0]);
-          rpass.draw(3, 1, 0, 0);
-        } else if (kind === 2) {
-          rpass.setPipeline(this._modExcPipe);
-          rpass.setStencilReference(0x01);
-          rpass.setBindGroup(0, this._bgDynParams, [0]);
-          rpass.draw(3, 1, 0, 0);
+        if (kind === 0) {
+          if (countV > 0) {
+            rpass.setPipeline(this._getModParityPipe(cull));
+            rpass.setStencilReference(0x01);
+            rpass.setBindGroup(0, this._bgDynParams, [0]);
+            rpass.draw(countV, 1, firstV, 0);
+            parityDirty = true;
+          }
+        } else if (kind === 1 || kind === 2) {
+          const inclusion = kind === 1;
+          let remFirst = firstV;
+          let remCount = countV;
+          if (parityDirty) {
+            if (remCount >= 3) {
+              rpass.setPipeline(this._getModParityPipe(cull));
+              rpass.setStencilReference(0x01);
+              rpass.setBindGroup(0, this._bgDynParams, [0]);
+              rpass.draw(3, 1, remFirst, 0);
+              remFirst += 3;
+              remCount -= 3;
+            }
+            rpass.setPipeline(inclusion ? this._modIncPipe : this._modExcPipe);
+            rpass.setStencilReference(inclusion ? 0x02 : 0x01);
+            rpass.setBindGroup(0, this._bgDynParams, [0]);
+            rpass.draw(3, 1, 0, 0);
+            parityDirty = false;
+          }
+          if (remCount > 0) {
+            rpass.setPipeline(this._getModDirectPipe(cull, inclusion));
+            rpass.setStencilReference(inclusion ? 0x02 : 0x00);
+            rpass.setBindGroup(0, this._bgDynParams, [0]);
+            rpass.draw(remCount, 1, remFirst, 0);
+          }
         }
       }
 
@@ -3023,6 +3088,28 @@ export class WebGl2Pvr2Renderer {
       const mops = p.modOps;
       gl.disable(gl.BLEND);
       gl.enable(gl.STENCIL_TEST);
+      let parityDirty = false;
+      const drawModTris = (firstV, countV, cull, direct, inclusion) => {
+        gl.useProgram(this._modProg);
+        gl.uniform2f(this._uModVp, p.baseW, p.baseH);
+        gl.uniform1i(this._uModZ01, this._zZeroToOne);
+        gl.bindVertexArray(this._modVao);
+        gl.colorMask(false, false, false, false);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.GREATER);
+        gl.depthMask(false);
+        applyGlCull(gl, cull);
+        if (direct) {
+          gl.stencilFunc(gl.ALWAYS, inclusion ? 0x02 : 0x00, 0x02);
+          gl.stencilOp(gl.KEEP, gl.KEEP, inclusion ? gl.REPLACE : gl.ZERO);
+          gl.stencilMask(0x02);
+        } else {
+          gl.stencilFunc(gl.ALWAYS, 0x01, 0x01);
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
+          gl.stencilMask(0x01);
+        }
+        gl.drawArrays(gl.TRIANGLES, firstV, countV);
+      };
       for (let i = 0; i < p.modOpCount; i++) {
         const b = i * 3;
         const firstV = mops[b];
@@ -3030,36 +3117,40 @@ export class WebGl2Pvr2Renderer {
         const mode = mops[b + 2];
         const kind = mode & 3;
         const cull = (mode >> 2) & 3;
-        if (countV > 0) {
-          gl.useProgram(this._modProg);
-          gl.uniform2f(this._uModVp, p.baseW, p.baseH);
-          gl.uniform1i(this._uModZ01, this._zZeroToOne);
-          gl.bindVertexArray(this._modVao);
-          gl.colorMask(false, false, false, false);
-          gl.enable(gl.DEPTH_TEST);
-          gl.depthFunc(gl.GREATER);
-          gl.depthMask(false);
-          applyGlCull(gl, cull);
-          gl.stencilFunc(gl.ALWAYS, 0x01, 0x01);
-          gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
-          gl.stencilMask(0x01);
-          gl.drawArrays(gl.TRIANGLES, firstV, countV);
-        }
-        if (kind === 1 || kind === 2) {
-          gl.useProgram(this._shadowProg);
-          gl.bindVertexArray(this._emptyVao);
-          gl.colorMask(false, false, false, false);
-          gl.disable(gl.DEPTH_TEST);
-          gl.disable(gl.CULL_FACE);
-          if (kind === 1) {
-            gl.stencilFunc(gl.NOTEQUAL, 0x02, 0x01);
-            gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
-          } else {
-            gl.stencilFunc(gl.EQUAL, 0x01, 0x01);
-            gl.stencilOp(gl.KEEP, gl.KEEP, gl.ZERO);
+        if (kind === 0) {
+          if (countV > 0) {
+            drawModTris(firstV, countV, cull, false, false);
+            parityDirty = true;
           }
-          gl.stencilMask(0x03);
-          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        } else if (kind === 1 || kind === 2) {
+          const inclusion = kind === 1;
+          let remFirst = firstV;
+          let remCount = countV;
+          if (parityDirty) {
+            if (remCount >= 3) {
+              drawModTris(remFirst, 3, cull, false, false);
+              remFirst += 3;
+              remCount -= 3;
+            }
+            gl.useProgram(this._shadowProg);
+            gl.bindVertexArray(this._emptyVao);
+            gl.colorMask(false, false, false, false);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.CULL_FACE);
+            if (inclusion) {
+              gl.stencilFunc(gl.NOTEQUAL, 0x02, 0x01);
+              gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+            } else {
+              gl.stencilFunc(gl.EQUAL, 0x01, 0x01);
+              gl.stencilOp(gl.KEEP, gl.KEEP, gl.ZERO);
+            }
+            gl.stencilMask(0x03);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            parityDirty = false;
+          }
+          if (remCount > 0) {
+            drawModTris(remFirst, remCount, cull, true, inclusion);
+          }
         }
       }
       if (p.simpleShadow) {

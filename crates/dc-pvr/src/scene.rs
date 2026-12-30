@@ -901,11 +901,17 @@ pub fn resolve_render_bounds(
     let (mut min_y, mut max_y) = scene.clip_y;
     let tile_w = scene.tile_clip.0.saturating_mul(32);
     let tile_h = scene.tile_clip.1.saturating_mul(32);
-    if min_x == 0 && max_x == 0 {
-        max_x = tile_w.saturating_sub(1).clamp(63, 1023);
-    }
-    if min_y == 0 && max_y == 0 {
-        max_y = tile_h.saturating_sub(1).clamp(63, 1023);
+    // Only fall back to full tile-grid bounds when TA_GLOB_TILE_CLIP has never been
+    // programmed (uninitialized test/boot state). Games such as Soulcalibur intentionally
+    // write FB_X_CLIP = 0 and FB_Y_CLIP = 0 during scene transitions (while streaming new
+    // stage textures over old VRAM addresses) to suppress full-screen rendering.
+    if !scene.tile_clip_programmed {
+        if min_x == 0 && max_x == 0 {
+            max_x = tile_w.saturating_sub(1).clamp(63, 1023);
+        }
+        if min_y == 0 && max_y == 0 {
+            max_y = tile_h.saturating_sub(1).clamp(63, 1023);
+        }
     }
     if max_x < min_x {
         std::mem::swap(&mut min_x, &mut max_x);

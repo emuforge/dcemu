@@ -540,42 +540,111 @@ impl SoftwareRasterizer {
     ) {
         self.shadow_mask.fill(0);
         self.mod_parity.fill(0);
+        let mut parity_dirty = false;
 
         for draw in &scene.opaque_modifiers {
             let start = draw.first_tri as usize;
             let end = (start + draw.tri_count as usize).min(scene.opaque_mod_triangles.len());
-            for tri in &scene.opaque_mod_triangles[start..end] {
-                self.raster_modifier_triangle(
-                    tri,
-                    draw.culling_mode,
-                    scene.cull_val,
-                    min_x,
-                    max_x,
-                    min_y,
-                    max_y,
-                    ws_scale,
-                );
-            }
+            let tris = &scene.opaque_mod_triangles[start..end];
             match draw.mode {
-                ModifierVolumeMode::Normal => {}
+                ModifierVolumeMode::Normal => {
+                    for tri in tris {
+                        self.raster_modifier_triangle(
+                            tri,
+                            draw.culling_mode,
+                            scene.cull_val,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            ws_scale,
+                            ModifierOp::Parity,
+                        );
+                        parity_dirty = true;
+                    }
+                }
                 ModifierVolumeMode::InclusionLast => {
-                    for (mask, parity) in
-                        self.shadow_mask.iter_mut().zip(self.mod_parity.iter_mut())
-                    {
-                        if *parity != 0 {
-                            *mask |= 1;
-                            *parity = 0;
+                    let mut iter = tris.iter();
+                    if parity_dirty {
+                        if let Some(first) = iter.next() {
+                            self.raster_modifier_triangle(
+                                first,
+                                draw.culling_mode,
+                                scene.cull_val,
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                                ws_scale,
+                                ModifierOp::Parity,
+                            );
                         }
+                        for (mask, parity) in
+                            self.shadow_mask.iter_mut().zip(self.mod_parity.iter_mut())
+                        {
+                            if *parity != 0 {
+                                *mask |= 1;
+                                *parity = 0;
+                            }
+                        }
+                        parity_dirty = false;
+                    }
+                    // On PowerVR2 ISP hardware, InclusionLast resolves after each polygon:
+                    // any remaining triangles (or all triangles when no Normal volume is open,
+                    // as in Soulcalibur's projected character shadows) act as independent
+                    // single-triangle inclusion volumes whose union sets the shadow bit.
+                    for tri in iter {
+                        self.raster_modifier_triangle(
+                            tri,
+                            draw.culling_mode,
+                            scene.cull_val,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            ws_scale,
+                            ModifierOp::Include,
+                        );
                     }
                 }
                 ModifierVolumeMode::ExclusionLast => {
-                    for (mask, parity) in
-                        self.shadow_mask.iter_mut().zip(self.mod_parity.iter_mut())
-                    {
-                        if *parity != 0 {
-                            *mask &= !1;
-                            *parity = 0;
+                    let mut iter = tris.iter();
+                    if parity_dirty {
+                        if let Some(first) = iter.next() {
+                            self.raster_modifier_triangle(
+                                first,
+                                draw.culling_mode,
+                                scene.cull_val,
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                                ws_scale,
+                                ModifierOp::Parity,
+                            );
                         }
+                        for (mask, parity) in
+                            self.shadow_mask.iter_mut().zip(self.mod_parity.iter_mut())
+                        {
+                            if *parity != 0 {
+                                *mask &= !1;
+                                *parity = 0;
+                            }
+                        }
+                        parity_dirty = false;
+                    }
+                    for tri in iter {
+                        self.raster_modifier_triangle(
+                            tri,
+                            draw.culling_mode,
+                            scene.cull_val,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            ws_scale,
+                            ModifierOp::Exclude,
+                        );
                     }
                 }
             }
@@ -609,6 +678,7 @@ impl SoftwareRasterizer {
         min_y: usize,
         max_y: usize,
         ws_scale: Option<f32>,
+        op: ModifierOp,
     ) {
         let vp_w = self.width as f32;
         let [mut a, mut b, mut c] = tri.verts;
@@ -640,7 +710,11 @@ impl SoftwareRasterizer {
                     let idx = row_base + x;
                     // Count intersections strictly in front of the stored scene pixel (1/W > depth).
                     if z_mod > self.depth[idx] {
-                        self.mod_parity[idx] ^= 1;
+                        match op {
+                            ModifierOp::Parity => self.mod_parity[idx] ^= 1,
+                            ModifierOp::Include => self.shadow_mask[idx] |= 1,
+                            ModifierOp::Exclude => self.shadow_mask[idx] &= !1,
+                        }
                     }
                 }
                 e0 += setup.step_x0;
@@ -1006,11 +1080,11 @@ impl SoftwareRasterizer {
 
         for y in min_y..=max_y {
             let row_addr = if interlace {
-                let field_row = (y - min_y) >> 1;
-                let base = if ((y - min_y) & 1) == 0 { sof1 } else { sof2 };
+                let field_row = y >> 1;
+                let base = if (y & 1) == 0 { sof1 } else { sof2 };
                 base.wrapping_add((field_row * stride) as u32)
             } else {
-                sof1.wrapping_add(((y - min_y) * stride) as u32)
+                sof1.wrapping_add((y * stride) as u32)
             };
 
             let src_row = y * self.width;
@@ -1018,13 +1092,14 @@ impl SoftwareRasterizer {
                 let col = self.primary[src_row + x];
                 let dither_delta =
                     if ctrl.dither { (BAYER_4X4[y & 3][x & 3] - 8) as f32 / 16.0 } else { 0.0 };
-                let dst_addr = row_addr.wrapping_add(((x - min_x) * bpp) as u32);
+                let dst_addr = row_addr.wrapping_add((x * bpp) as u32);
                 pack_pixel_to_vram(vram, dst_addr, is_64bit, col, ctrl, dither_delta);
             }
+            let dirty_addr = row_addr.wrapping_add((min_x * bpp) as u32);
             if is_64bit {
-                dirty.mark_dirty_64(row_addr, (clip_w * bpp) as u32);
+                dirty.mark_dirty_64(dirty_addr, (clip_w * bpp) as u32);
             } else {
-                dirty.mark_dirty_32(row_addr, (clip_w * bpp) as u32);
+                dirty.mark_dirty_32(dirty_addr, (clip_w * bpp) as u32);
             }
         }
     }
@@ -1762,6 +1837,13 @@ fn eval_blend_factor(factor: BlendFactor, src: [f32; 4], dst: [f32; 4], is_src: 
     }
 }
 
+#[derive(Clone, Copy)]
+enum ModifierOp {
+    Parity,
+    Include,
+    Exclude,
+}
+
 /// Evaluates whether a translucent fragment at `(px, py, inv_w)` lies inside
 /// the resolved set of translucent modifier volumes (`ListType::TranslucentModifier`).
 fn point_inside_modifiers(
@@ -1777,10 +1859,11 @@ fn point_inside_modifiers(
     let spy = to_subpixel(py);
     let mut inside = false;
     let mut parity = false;
+    let mut parity_dirty = false;
     for draw in draws {
         let start = draw.first_tri as usize;
         let end = (start + draw.tri_count as usize).min(tris.len());
-        for tri in &tris[start..end] {
+        let hit_tri = |tri: &ModifierTriangle| -> bool {
             let [mut a, mut b, mut c] = tri.verts;
             if ws_scale.is_some() {
                 a[0] = apply_widescreen_x(a[0], a[2], vp_w, false, ws_scale);
@@ -1795,7 +1878,7 @@ fn point_inside_modifiers(
             let sy2 = to_subpixel(c[1]);
             let det = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
             if det == 0 {
-                continue;
+                return false;
             }
             let (a0x, a0y, b0x, b0y, a1x, a1y, b1x, b1y, a2x, a2y, b2x, b2y) = if det > 0 {
                 (sx1, sy1, sx2, sy2, sx2, sy2, sx0, sy0, sx0, sy0, sx1, sy1)
@@ -1817,23 +1900,59 @@ fn point_inside_modifiers(
             {
                 let inv_det = 1.0 / (det.unsigned_abs() as f32);
                 let z_mod = (e0 as f32 * a[2] + e1 as f32 * b[2] + e2 as f32 * c[2]) * inv_det;
-                if z_mod > inv_w {
-                    parity = !parity;
+                z_mod > inv_w
+            } else {
+                false
+            }
+        };
+        let slice = &tris[start..end];
+        match draw.mode {
+            ModifierVolumeMode::Normal => {
+                for tri in slice {
+                    if hit_tri(tri) {
+                        parity = !parity;
+                    }
+                    parity_dirty = true;
                 }
             }
-        }
-        match draw.mode {
-            ModifierVolumeMode::Normal => {}
             ModifierVolumeMode::InclusionLast => {
-                if parity {
-                    inside = true;
-                    parity = false;
+                let mut iter = slice.iter();
+                if parity_dirty {
+                    if let Some(first) = iter.next()
+                        && hit_tri(first)
+                    {
+                        parity = !parity;
+                    }
+                    if parity {
+                        inside = true;
+                        parity = false;
+                    }
+                    parity_dirty = false;
+                }
+                for tri in iter {
+                    if hit_tri(tri) {
+                        inside = true;
+                    }
                 }
             }
             ModifierVolumeMode::ExclusionLast => {
-                if parity {
-                    inside = false;
-                    parity = false;
+                let mut iter = slice.iter();
+                if parity_dirty {
+                    if let Some(first) = iter.next()
+                        && hit_tri(first)
+                    {
+                        parity = !parity;
+                    }
+                    if parity {
+                        inside = false;
+                        parity = false;
+                    }
+                    parity_dirty = false;
+                }
+                for tri in iter {
+                    if hit_tri(tri) {
+                        inside = false;
+                    }
                 }
             }
         }

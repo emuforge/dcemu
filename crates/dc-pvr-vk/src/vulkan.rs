@@ -159,6 +159,9 @@ pub(crate) enum GraphicsPipelineKind {
     OitCapture { culling: CullingMode },
     /// Modifier volume parity invert pass (depth test GREATER, stencil XOR bit 0).
     ModifierParity { culling: CullingMode },
+    /// Direct single-polygon InclusionLast/ExclusionLast pass (depth test GREATER,
+    /// sets or clears stencil bit 1 directly without XOR cancelling overlapping triangles).
+    ModifierDirect { culling: CullingMode, inclusion: bool },
     /// Full-screen stencil transfer: Inclusion (`set bit 1, clear bit 0`) or Exclusion (`clear bits 0..1`).
     ModifierResolve { inclusion: bool },
     /// Full-screen Cheap Shadow multiplicative pass gated on stencil `(val & 0x06) == 0x06`.
@@ -1293,7 +1296,8 @@ impl VkContext {
         let (vert_mod, frag_mod) = match kind {
             GraphicsPipelineKind::Color { .. } => (pvr_vert, pvr_frag),
             GraphicsPipelineKind::OitCapture { .. } => (pvr_vert, oit_frag),
-            GraphicsPipelineKind::ModifierParity { .. } => (modvol_vert, modvol_frag),
+            GraphicsPipelineKind::ModifierParity { .. }
+            | GraphicsPipelineKind::ModifierDirect { .. } => (modvol_vert, modvol_frag),
             GraphicsPipelineKind::ModifierResolve { .. }
             | GraphicsPipelineKind::CheapShadowApply => (fullscreen_vert, shadow_frag),
         };
@@ -1362,7 +1366,8 @@ impl VkContext {
                     .vertex_binding_descriptions(std::slice::from_ref(&pvr_binding))
                     .vertex_attribute_descriptions(&pvr_attrs)
             }
-            GraphicsPipelineKind::ModifierParity { .. } => {
+            GraphicsPipelineKind::ModifierParity { .. }
+            | GraphicsPipelineKind::ModifierDirect { .. } => {
                 vk::PipelineVertexInputStateCreateInfo::default()
                     .vertex_binding_descriptions(std::slice::from_ref(&mod_binding))
                     .vertex_attribute_descriptions(&mod_attrs)
@@ -1382,7 +1387,8 @@ impl VkContext {
         let cull_mode = match kind {
             GraphicsPipelineKind::Color { culling, .. }
             | GraphicsPipelineKind::OitCapture { culling }
-            | GraphicsPipelineKind::ModifierParity { culling } => map_cull_mode(culling),
+            | GraphicsPipelineKind::ModifierParity { culling }
+            | GraphicsPipelineKind::ModifierDirect { culling, .. } => map_cull_mode(culling),
             GraphicsPipelineKind::ModifierResolve { .. }
             | GraphicsPipelineKind::CheapShadowApply => vk::CullModeFlags::NONE,
         };
@@ -1465,6 +1471,23 @@ impl VkContext {
                     .front(st)
                     .back(st)
             }
+            GraphicsPipelineKind::ModifierDirect { inclusion, .. } => {
+                let st = vk::StencilOpState::default()
+                    .fail_op(vk::StencilOp::KEEP)
+                    .pass_op(if inclusion { vk::StencilOp::REPLACE } else { vk::StencilOp::ZERO })
+                    .depth_fail_op(vk::StencilOp::KEEP)
+                    .compare_op(vk::CompareOp::ALWAYS)
+                    .compare_mask(0x02)
+                    .write_mask(0x02)
+                    .reference(if inclusion { 0x02 } else { 0x00 });
+                vk::PipelineDepthStencilStateCreateInfo::default()
+                    .depth_test_enable(true)
+                    .depth_write_enable(false)
+                    .depth_compare_op(vk::CompareOp::GREATER)
+                    .stencil_test_enable(true)
+                    .front(st)
+                    .back(st)
+            }
             GraphicsPipelineKind::ModifierResolve { inclusion } => {
                 // Inclusion: test `(stencil & 1) != (0x02 & 1) == 0` (i.e. bit 0 == 1),
                 // then REPLACE with `0x02` under write_mask `0x03` (sets bit 1, clears bit 0).
@@ -1525,6 +1548,7 @@ impl VkContext {
             }
             GraphicsPipelineKind::OitCapture { .. }
             | GraphicsPipelineKind::ModifierParity { .. }
+            | GraphicsPipelineKind::ModifierDirect { .. }
             | GraphicsPipelineKind::ModifierResolve { .. } => {
                 vk::PipelineColorBlendAttachmentState::default()
                     .blend_enable(false)

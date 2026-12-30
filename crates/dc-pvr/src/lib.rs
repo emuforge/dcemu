@@ -3297,4 +3297,122 @@ mod tests {
         pvr.write_reg(reg_offset::SPG_HBLANK_INT, (1 << 12) | 10, &mut irqs);
         assert_eq!(pvr.next_irq_cycle(), 490 * cpl);
     }
+
+    #[test]
+    fn overlapping_inclusion_last_modifier_triangles_do_not_cancel_shadows() {
+        // Reproduces Soulcalibur's flat projected character shadows: multiple overlapping
+        // triangles submitted under a single InclusionLast header with no preceding Normal
+        // polygons must union into a solid shadow without XOR parity holes.
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        let fb_addr = 0x0010_0000u32;
+        pvr.write_reg(reg_offset::TA_GLOB_TILE_CLIP, (1 << 16) | 1, &mut irqs); // 64x64
+        pvr.write_reg(reg_offset::FB_X_CLIP, 63 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 63 << 16, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_CTRL, 6, &mut irqs); // ARGB8888
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, (64 * 4) / 8, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 0x0000_000D, &mut irqs); // RGB0888 | enable
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 63, &mut irqs);
+        pvr.write_reg(reg_offset::FPU_SHAD_SCALE, 0x0000_0180, &mut irqs); // simple shadow 0.5x
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+
+        // Shadow-affected white opaque floor quad at z=0.5 covering (0..64, 0..64).
+        let isp = (DepthMode::Always as u32) << 29;
+        let tsp = (FogMode::Disabled as u32) << 22;
+        let g_opq = make_poly_global_32(ListType::Opaque, 1 << 7, isp, tsp, 0);
+        pvr.submit_ta_packet(&g_opq, &mut irqs);
+        let make_v0 = |x: f32, y: f32, eos: bool| {
+            let mut p = [0u8; 32];
+            write_u32_le(&mut p, 0, (7 << 29) | (u32::from(eos) << 28));
+            write_f32_le(&mut p, 4, x);
+            write_f32_le(&mut p, 8, y);
+            write_f32_le(&mut p, 12, 0.5);
+            write_u32_le(&mut p, 24, 0xFFFF_FFFF);
+            p
+        };
+        pvr.submit_ta_packet(&make_v0(0.0, 0.0, false), &mut irqs);
+        pvr.submit_ta_packet(&make_v0(64.0, 0.0, false), &mut irqs);
+        pvr.submit_ta_packet(&make_v0(0.0, 64.0, false), &mut irqs);
+        pvr.submit_ta_packet(&make_v0(64.0, 64.0, true), &mut irqs);
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        // Two IDENTICAL overlapping triangles at z=0.9 under a single InclusionLast header.
+        let g_mod = make_poly_global_32(
+            ListType::OpaqueModifier,
+            0,
+            (ModifierVolumeMode::InclusionLast as u32) << 29,
+            0,
+            0,
+        );
+        pvr.submit_ta_packet(&g_mod, &mut irqs);
+        for _ in 0..2 {
+            let mut m1 = [0u8; 32];
+            let mut m2 = [0u8; 32];
+            write_u32_le(&mut m1, 0, 7 << 29);
+            write_f32_le(&mut m1, 4, 4.0);
+            write_f32_le(&mut m1, 8, 4.0);
+            write_f32_le(&mut m1, 12, 0.9);
+            write_f32_le(&mut m1, 16, 40.0);
+            write_f32_le(&mut m1, 20, 4.0);
+            write_f32_le(&mut m1, 24, 0.9);
+            write_f32_le(&mut m1, 28, 4.0);
+            write_f32_le(&mut m2, 0, 40.0);
+            write_f32_le(&mut m2, 4, 0.9);
+            pvr.submit_ta_packet(&m1, &mut irqs);
+            pvr.submit_ta_packet(&m2, &mut irqs);
+        }
+        pvr.submit_ta_packet(&make_eol(), &mut irqs);
+
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+
+        let px = |x: usize, y: usize| frame.rgba[(y * 64 + x) * 4];
+        // Inside overlapping triangles (10, 10): darkened to ~128 instead of cancelling to 255!
+        assert!(px(10, 10) < 150, "overlapping InclusionLast shadow cancelled: {}", px(10, 10));
+        // Outside triangles (55, 55): remains full white 255.
+        assert!(px(55, 55) > 240, "outside pixel unexpectedly darkened: {}", px(55, 55));
+    }
+
+    #[test]
+    fn zero_fb_clip_with_programmed_tile_clip_and_nonzero_min_clip_writeback() {
+        let mut pvr = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs = MockIrq::default();
+
+        let fb_addr = 0x0010_0000u32;
+        pvr.write_reg(reg_offset::TA_GLOB_TILE_CLIP, (1 << 16) | 1, &mut irqs); // 64x64
+        pvr.write_reg(reg_offset::FB_W_CTRL, 6, &mut irqs); // ARGB8888
+        pvr.write_reg(reg_offset::FB_W_LINESTRIDE, (64 * 4) / 8, &mut irqs);
+        pvr.write_reg(reg_offset::FB_W_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SOF1, fb_addr, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_CTRL, 0x0000_000D, &mut irqs);
+        pvr.write_reg(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 63, &mut irqs);
+        pvr.write_reg(reg_offset::VO_BORDER_COL, 0x00FF_0000, &mut irqs);
+
+        // Explicit FB_X_CLIP = 0, FB_Y_CLIP = 0 with TA_GLOB_TILE_CLIP programmed must
+        // NOT expand to full screen (0..63, 0..63).
+        pvr.write_reg(reg_offset::FB_X_CLIP, 0, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, 0, &mut irqs);
+        pvr.scene.populate_render_state(&pvr.pvr_regs(), &pvr.vram);
+        assert_eq!(resolve_render_bounds(&pvr.scene, None), (0, 0, 0, 0, 64, 64));
+
+        // Non-zero (min_x, min_y) scissor (20..=30, 16..=24) must write to (20..=30, 16..=24)
+        // in VRAM rather than shifting to (0, 0).
+        pvr.write_reg(reg_offset::FB_X_CLIP, (30 << 16) | 20, &mut irqs);
+        pvr.write_reg(reg_offset::FB_Y_CLIP, (24 << 16) | 16, &mut irqs);
+        pvr.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs);
+        pvr.write_reg(reg_offset::STARTRENDER, 1, &mut irqs);
+
+        let mut frame = PvrFrame::default();
+        pvr.read_display_rgba(&mut frame);
+        let px = |x: usize, y: usize| {
+            let o = (y * 64 + x) * 4;
+            [frame.rgba[o], frame.rgba[o + 1], frame.rgba[o + 2]]
+        };
+        assert_eq!(px(0, 0), [0, 0, 0], "top-left outside clip must stay untouched");
+        assert_eq!(px(25, 20), [255, 0, 0], "center inside clip must receive red background");
+    }
 }

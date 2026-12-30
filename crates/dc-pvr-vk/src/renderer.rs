@@ -93,12 +93,21 @@ impl PendingVramWriteback {
             && scene.fb_w_sof2 != 0
             && scene.fb_w_sof2 != scene.fb_w_sof1;
         let (range1_start, range1_len, range2_start, range2_len) = if interlace {
-            let field_rows = clip_h.div_ceil(2);
-            let span = (field_rows.saturating_sub(1) * stride + row_bytes) as u32;
-            (scene.fb_w_sof1 & VRAM_MASK, span, scene.fb_w_sof2 & VRAM_MASK, span)
+            let y0 = (min_y as usize) >> 1;
+            let y1 = (max_y as usize) >> 1;
+            let x_off = (min_x as usize) * bpp;
+            let start_off = (y0 * stride + x_off) as u32;
+            let span = (y1.saturating_sub(y0) * stride + row_bytes) as u32;
+            (
+                scene.fb_w_sof1.wrapping_add(start_off) & VRAM_MASK,
+                span,
+                scene.fb_w_sof2.wrapping_add(start_off) & VRAM_MASK,
+                span,
+            )
         } else {
+            let start_off = ((min_y as usize) * stride + (min_x as usize) * bpp) as u32;
             let span = (clip_h.saturating_sub(1) * stride + row_bytes) as u32;
-            (scene.fb_w_sof1 & VRAM_MASK, span, 0, 0)
+            (scene.fb_w_sof1.wrapping_add(start_off) & VRAM_MASK, span, 0, 0)
         };
         Self {
             fb_w_sof1: scene.fb_w_sof1,
@@ -268,6 +277,7 @@ struct FrameScratch {
     two_vol_pipes: Vec<(usize, vk::Pipeline)>,
     pt_pipes: Vec<vk::Pipeline>,
     mod_parity_pipes: Vec<vk::Pipeline>,
+    mod_direct_pipes: Vec<vk::Pipeline>,
     trans_pipes: Vec<vk::Pipeline>,
 }
 
@@ -289,6 +299,7 @@ impl FrameScratch {
         self.two_vol_pipes.clear();
         self.pt_pipes.clear();
         self.mod_parity_pipes.clear();
+        self.mod_direct_pipes.clear();
         self.trans_pipes.clear();
     }
 }
@@ -1453,6 +1464,22 @@ impl VkPvrRenderer {
                 scratch.mod_parity_pipes.push(self.get_pipeline(
                     GraphicsPipelineKind::ModifierParity { culling: d.culling_mode },
                 )?);
+                let direct_pipe = match d.mode {
+                    ModifierVolumeMode::Normal => vk::Pipeline::null(),
+                    ModifierVolumeMode::InclusionLast => {
+                        self.get_pipeline(GraphicsPipelineKind::ModifierDirect {
+                            culling: d.culling_mode,
+                            inclusion: true,
+                        })?
+                    }
+                    ModifierVolumeMode::ExclusionLast => {
+                        self.get_pipeline(GraphicsPipelineKind::ModifierDirect {
+                            culling: d.culling_mode,
+                            inclusion: false,
+                        })?
+                    }
+                };
+                scratch.mod_direct_pipes.push(direct_pipe);
             }
             (
                 Some(self.get_pipeline(GraphicsPipelineKind::ModifierResolve { inclusion: true })?),
@@ -1690,36 +1717,59 @@ impl VkPvrRenderer {
             self.vk.cmd_bind_vertex_only(&self.render_slots[cur_slot].mod_vtx_buf);
             last_pipe = vk::Pipeline::null();
             last_set0 = vk::DescriptorSet::null();
+            let mut parity_dirty = false;
             for (i, d) in scene.opaque_modifiers.iter().enumerate() {
-                if d.tri_count > 0 {
-                    let p = scratch.mod_parity_pipes[i];
-                    if p != last_pipe {
-                        self.vk.cmd_bind_graphics_pipeline(p);
-                        last_pipe = p;
-                    }
-                    self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
-                    self.vk.cmd_draw(d.tri_count * 3, d.first_tri * 3);
-                }
                 match d.mode {
-                    ModifierVolumeMode::Normal => {}
-                    ModifierVolumeMode::InclusionLast => {
-                        if let Some(p) = mod_inc_pipe {
+                    ModifierVolumeMode::Normal => {
+                        if d.tri_count > 0 {
+                            let p = scratch.mod_parity_pipes[i];
                             if p != last_pipe {
                                 self.vk.cmd_bind_graphics_pipeline(p);
                                 last_pipe = p;
                             }
                             self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
-                            self.vk.cmd_draw(3, 0);
+                            self.vk.cmd_draw(d.tri_count * 3, d.first_tri * 3);
+                            parity_dirty = true;
                         }
                     }
-                    ModifierVolumeMode::ExclusionLast => {
-                        if let Some(p) = mod_exc_pipe {
+                    ModifierVolumeMode::InclusionLast | ModifierVolumeMode::ExclusionLast => {
+                        let resolve_pipe = if d.mode == ModifierVolumeMode::InclusionLast {
+                            mod_inc_pipe
+                        } else {
+                            mod_exc_pipe
+                        };
+                        let mut rem_first = d.first_tri;
+                        let mut rem_count = d.tri_count;
+                        if parity_dirty {
+                            if rem_count > 0 {
+                                let p = scratch.mod_parity_pipes[i];
+                                if p != last_pipe {
+                                    self.vk.cmd_bind_graphics_pipeline(p);
+                                    last_pipe = p;
+                                }
+                                self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
+                                self.vk.cmd_draw(3, rem_first * 3);
+                                rem_first += 1;
+                                rem_count -= 1;
+                            }
+                            if let Some(p) = resolve_pipe {
+                                if p != last_pipe {
+                                    self.vk.cmd_bind_graphics_pipeline(p);
+                                    last_pipe = p;
+                                }
+                                self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
+                                self.vk.cmd_draw(3, 0);
+                            }
+                            parity_dirty = false;
+                        }
+                        if rem_count > 0 {
+                            let p = scratch.mod_direct_pipes[i];
                             if p != last_pipe {
                                 self.vk.cmd_bind_graphics_pipeline(p);
                                 last_pipe = p;
                             }
                             self.vk.cmd_push_pvr_constants(self.gfx_layout, &base_pc);
-                            self.vk.cmd_draw(3, 0);
+                            self.vk.cmd_draw(rem_count * 3, rem_first * 3);
                         }
                     }
                 }
@@ -2538,15 +2588,15 @@ fn pack_rgba_to_vram(
 
     for y in min_y..=max_y {
         let row_addr = if interlace {
-            let field_row = (y - min_y) >> 1;
-            let base = if ((y - min_y) & 1) == 0 { sof1 } else { sof2 };
+            let field_row = y >> 1;
+            let base = if (y & 1) == 0 { sof1 } else { sof2 };
             base.wrapping_add((field_row * stride) as u32)
         } else {
-            sof1.wrapping_add(((y - min_y) * stride) as u32)
+            sof1.wrapping_add((y * stride) as u32)
         };
         let src_start = (y * fb_w + min_x) * 4;
         let src_end = src_start + clip_w * 4;
-        let dst_off = (row_addr as usize) & vram_mask;
+        let dst_off = (row_addr.wrapping_add((min_x * bpp) as u32) as usize) & vram_mask;
         if !is_64bit && src_end <= rgba_1x.len() && dst_off + row_bytes <= vram.len() {
             let src_row = &rgba_1x[src_start..src_end];
             let dst_row = &mut vram[dst_off..dst_off + row_bytes];
@@ -2640,7 +2690,7 @@ fn pack_rgba_to_vram(
             let g = rgba_1x[src + 1];
             let b = rgba_1x[src + 2];
             let a = rgba_1x[src + 3];
-            let dst_addr = row_addr.wrapping_add(((x - min_x) * bpp) as u32);
+            let dst_addr = row_addr.wrapping_add((x * bpp) as u32);
             match ctrl.pack_mode {
                 FbWriteFormat::Krgb0555 => {
                     let k = u16::from(ctrl.k_val & 0x80) << 8;
@@ -2724,16 +2774,19 @@ fn pack_rgba_to_vram(
     }
 
     if interlace {
-        let field_rows = clip_h.div_ceil(2);
-        let span = field_rows.saturating_sub(1) * stride + row_bytes;
-        dirty.mark_dirty_32(sof1, span as u32);
-        dirty.mark_dirty_32(sof2, span as u32);
+        let y0 = min_y >> 1;
+        let y1 = max_y >> 1;
+        let start_off = (y0 * stride + min_x * bpp) as u32;
+        let span = y1.saturating_sub(y0) * stride + row_bytes;
+        dirty.mark_dirty_32(sof1.wrapping_add(start_off), span as u32);
+        dirty.mark_dirty_32(sof2.wrapping_add(start_off), span as u32);
     } else {
+        let start_off = (min_y * stride + min_x * bpp) as u32;
         let span = clip_h.saturating_sub(1) * stride + row_bytes;
         if is_64bit {
-            dirty.mark_dirty_64(sof1, span as u32);
+            dirty.mark_dirty_64(sof1.wrapping_add(start_off), span as u32);
         } else {
-            dirty.mark_dirty_32(sof1, span as u32);
+            dirty.mark_dirty_32(sof1.wrapping_add(start_off), span as u32);
         }
     }
 }

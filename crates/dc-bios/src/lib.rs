@@ -1979,4 +1979,57 @@ mod tests {
             read_iso9660_root_file(&mut disc, GD_HD_START_FAD, "WWWXXXXX.TXT").expect("read BE");
         assert_eq!(loaded, real_bin);
     }
+
+    #[test]
+    fn custom_ip_bootstrap_detected_while_standard_trampolines_use_direct_boot() {
+        let payload = [0x09u8, 0x00, 0x0B, 0x00, 0x12, 0x34, 0x56, 0x78];
+
+        // 1. Standard Katana trampoline at IP.BIN +0x3800 (sector 7): sets SP and jumps to 0x8C00_D820.
+        let mut katana = build_synthetic_disc("1ST_READ.BIN", "0799A10", &payload);
+        let bs1_sec = katana.sectors.get_mut(&(GD_HD_START_FAD + 7)).expect("ip sector 7");
+        let katana_stub: [u16; 6] = [0xD005, 0x6F03, 0x0009, 0x0009, 0xD004, 0x402B];
+        for (i, w) in katana_stub.iter().enumerate() {
+            bs1_sec[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        bs1_sec[0x18..0x1C].copy_from_slice(&0x8D00_0000u32.to_le_bytes());
+        bs1_sec[0x1C..0x20].copy_from_slice(&0x8C00_D820u32.to_le_bytes());
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let res_katana = boot_disc(&mut katana, &mut ram).expect("boot katana");
+        assert_eq!(res_katana.pc, BOOT_BIN_ENTRY_PC);
+        assert_eq!(res_katana.sp, BOOT_INITIAL_SP);
+        assert_eq!(res_katana.vbr, boot::BOOT_INITIAL_VBR);
+
+        // 2. Standard MIL-CD / KOS trampoline: immediate jump to 0x8C00_D820.
+        let mut kos = build_synthetic_disc("1ST_READ.BIN", "0799A10", &payload);
+        let kos_sec = kos.sectors.get_mut(&(GD_HD_START_FAD + 7)).expect("ip sector 7");
+        kos_sec[0..2].copy_from_slice(&0xD006u16.to_le_bytes());
+        kos_sec[2..4].copy_from_slice(&0x402Bu16.to_le_bytes());
+        kos_sec[0x1C..0x20].copy_from_slice(&0x8C00_D820u32.to_le_bytes());
+        let res_kos = boot_disc(&mut kos, &mut ram).expect("boot kos");
+        assert_eq!(res_kos.pc, BOOT_BIN_ENTRY_PC);
+
+        // 3. Custom Bootstrap 1 (writes key byte and calls custom Bootstrap 2 at 0x8C00_E000):
+        // must enter at 0x8C00_B800 with SP=0x8C00_8000, VBR=0x8C00_0000, preserving 0xF400..0x10000.
+        let mut custom = build_synthetic_disc("09.DAT", "0799A10", &payload);
+        let custom_bs1 = custom.sectors.get_mut(&(GD_HD_START_FAD + 7)).expect("ip sector 7");
+        let custom_stub: [u16; 6] = [0xD004, 0xE14E, 0x2010, 0xD002, 0x0009, 0x400B];
+        for (i, w) in custom_stub.iter().enumerate() {
+            custom_bs1[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        custom_bs1[0x10..0x14].copy_from_slice(&0x8C00_E000u32.to_le_bytes());
+        custom_bs1[0x14..0x18].copy_from_slice(&0xAC99_9999u32.to_le_bytes());
+        let tail_sec = custom.sectors.get_mut(&(GD_HD_START_FAD + 15)).expect("ip sector 15");
+        tail_sec[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+
+        let res_custom = boot_disc(&mut custom, &mut ram).expect("boot custom bs1");
+        assert!(!res_custom.is_wince);
+        assert_eq!(res_custom.pc, boot::IP_BIN_BOOTSTRAP1_PC);
+        assert_eq!(res_custom.sp, boot::WINCE_BOOTSTRAP_SP);
+        assert_eq!(res_custom.vbr, boot::WINCE_BOOTSTRAP_VBR);
+        assert_eq!(
+            u32::from_le_bytes([ram[0xF800], ram[0xF801], ram[0xF802], ram[0xF803]]),
+            0xCAFE_BABE,
+            "custom IP.BIN Bootstrap 1/2 tail at 0x8C00_F400..0x8C01_0000 must stay intact"
+        );
+    }
 }

@@ -296,6 +296,53 @@ pub fn read_iso9660_root_file(
     Err(format!("boot file '{filename}' not found in ISO 9660 root directory"))
 }
 
+/// Detects whether `IP.BIN` Bootstrap 1 (`0x8C00_B800..0x8C00_E000`) contains
+/// custom executable code (such as an on-disc payload decryptor) rather than
+/// empty/synthetic padding or the standard Sega/KOS trampoline to `0x8C00_D820`.
+///
+/// Standard `IP.BIN` Bootstrap 1 entries consist purely of `mov.l @(disp, pc), r0`,
+/// optional `mov r0, r15`, and `nop` instructions ending in `jmp @r0` whose
+/// PC-relative literal pool target is `0x8C00_D820`. Any non-empty Bootstrap 1
+/// that deviates from this trampoline must be executed from `0x8C00_B800`.
+#[must_use]
+pub fn has_custom_ip_bootstrap(bootstrap_slice: &[u8]) -> bool {
+    const STANDARD_LICENSE_TRAMPOLINE: u32 = 0x8C00_D820;
+
+    if bootstrap_slice.len() < 32 {
+        return false;
+    }
+    let head = &bootstrap_slice[..16];
+    if head.iter().all(|&b| b == 0x00) || head.iter().all(|&b| b == b' ') {
+        return false;
+    }
+
+    let mut r0_literal: Option<u32> = None;
+    for idx in 0..8usize {
+        let pc_off = idx * 2;
+        let op = u16::from_le_bytes([bootstrap_slice[pc_off], bootstrap_slice[pc_off + 1]]);
+        if (op & 0xFF00) == 0xD000 {
+            let disp = usize::from(op & 0x00FF) * 4;
+            let lit_off = (pc_off & !3) + 4 + disp;
+            if lit_off + 4 > bootstrap_slice.len() {
+                return true;
+            }
+            r0_literal = Some(u32::from_le_bytes([
+                bootstrap_slice[lit_off],
+                bootstrap_slice[lit_off + 1],
+                bootstrap_slice[lit_off + 2],
+                bootstrap_slice[lit_off + 3],
+            ]));
+        } else if op == 0x6F03 || op == 0x0009 {
+            // `mov r0, r15` or `nop`
+        } else if op == 0x402B {
+            return r0_literal != Some(STANDARD_LICENSE_TRAMPOLINE);
+        } else {
+            return true;
+        }
+    }
+    true
+}
+
 /// Performs direct HLE disc boot:
 /// 1. Reads 32 KiB `IP.BIN` into `ram[0x8000..0x10000]` (`0x8C00_8000`).
 /// 2. Locates `IP.BIN`'s boot filename (`1ST_READ.BIN`, `0.BIN`, `0WINCEOS.BIN`, etc.)
@@ -357,22 +404,24 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
     }
     ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()].copy_from_slice(payload);
 
+    let run_ip_bootstrap = is_wince || has_custom_ip_bootstrap(&ram[0xB800..BOOT_BIN_RAM_OFFSET]);
+
     // Direct non-WinCE boot skips IP.BIN Bootstrap 1/2 and enters 1ST_READ.BIN
     // at 0x8C01_0000 with VBR = SP = 0x8C00_F400. Clear the VBR/system work
     // tail (0x8C00_F400..0x8C00_FFFF) that Bootstrap 2 zeroes before handoff;
     // otherwise trailing IP.BIN sector-15 title/space padding at 0x8C00_FFF0
     // (e.g. 0x2020_2020) fools Shinobi's sg library handle table into treating
     // it as an already-initialized pointer and failing gdFsInit.
-    if !is_wince {
+    if !run_ip_bootstrap {
         ram[0xF400..BOOT_BIN_RAM_OFFSET].fill(0);
     }
 
     Ok(BootResult {
-        pc: if is_wince { IP_BIN_BOOTSTRAP1_PC } else { BOOT_BIN_ENTRY_PC },
-        sp: if is_wince { WINCE_BOOTSTRAP_SP } else { BOOT_INITIAL_SP },
+        pc: if run_ip_bootstrap { IP_BIN_BOOTSTRAP1_PC } else { BOOT_BIN_ENTRY_PC },
+        sp: if run_ip_bootstrap { WINCE_BOOTSTRAP_SP } else { BOOT_INITIAL_SP },
         sr: BOOT_INITIAL_SR,
         fpscr: BOOT_INITIAL_FPSCR,
-        vbr: if is_wince { WINCE_BOOTSTRAP_VBR } else { BOOT_INITIAL_VBR },
+        vbr: if run_ip_bootstrap { WINCE_BOOTSTRAP_VBR } else { BOOT_INITIAL_VBR },
         binary_len: payload.len(),
         is_wince,
         descrambled,

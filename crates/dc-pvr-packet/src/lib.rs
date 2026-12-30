@@ -17,7 +17,7 @@ use dc_pvr::{
     CullingMode, FilterMode, ModifierVolumeMode, PolygonParams, PvrRegs, PvrScene, PvrTaSnapshot,
     RenderExtras, SceneDrawGroup, SoftwareRasterizer, TaParser, TcwWord, TextureCache,
     TextureCacheKey, TspWord, VramDirtyTracker, apply_widescreen_x, fnv1a_hash64, reg_offset,
-    resolve_render_bounds, scanout_display_rgba,
+    resolve_render_bounds, scanout_display_rgba, split_coplanar_oit_ranges,
 };
 
 /// FourCC identifying binary Dreamcast PowerVR2 GPU command packets.
@@ -681,6 +681,7 @@ impl PacketPvrBackend {
         }
 
         // Translucent list (List 2).
+        let mut sub_ranges: Vec<(u32, u32)> = Vec::new();
         for g in &scene.translucent {
             let (first, count) = append_group_indices(scene, g, &mut self.gpu_indices);
             if count == 0 {
@@ -698,20 +699,28 @@ impl PacketPvrBackend {
             } else {
                 u32::MAX
             };
-            let (flags, clip_packed, oit_meta, state_bits) =
-                pack_draw_params(g.params, self.config, false, false, draw_seq);
-            draw_seq = draw_seq.wrapping_add(1);
-            self.draw_ops.push(PacketDrawOp {
-                pass: PASS_TRANSLUCENT,
-                first_index: first,
-                index_count: count,
-                tex_slot,
-                flags,
-                user_clip: clip_packed,
-                oit_meta,
-                state_bits,
-                reserved: 0,
-            });
+            if scene.autosort && self.config.per_pixel_oit {
+                split_coplanar_oit_ranges(scene, first, g, &mut sub_ranges);
+            } else {
+                sub_ranges.clear();
+                sub_ranges.push((first, count));
+            }
+            for &(sub_first, sub_count) in &sub_ranges {
+                let (flags, clip_packed, oit_meta, state_bits) =
+                    pack_draw_params(g.params, self.config, false, false, draw_seq);
+                draw_seq = draw_seq.wrapping_add(1);
+                self.draw_ops.push(PacketDrawOp {
+                    pass: PASS_TRANSLUCENT,
+                    first_index: sub_first,
+                    index_count: sub_count,
+                    tex_slot,
+                    flags,
+                    user_clip: clip_packed,
+                    oit_meta,
+                    state_bits,
+                    reserved: 0,
+                });
+            }
         }
 
         // Serialize 3D header, fog table, and geometry/ops body separately from

@@ -47,7 +47,7 @@ pub use scene::{
     BackgroundPlane, BlendFactor, CullingMode, DepthMode, FilterMode, FogMode, IspWord, ListType,
     ModifierTriangle, ModifierVolumeDraw, ModifierVolumeMode, PixelFormat, PolygonParams, PvrScene,
     SceneDrawGroup, SceneVertex, ShadingMode, TcwWord, TileClipRect, TspWord, UserClipMode,
-    resolve_render_bounds,
+    resolve_render_bounds, split_coplanar_oit_ranges,
 };
 pub use ta::{TaPacketEvent, TaParser, decode_uv16, encode_uv16};
 pub use texture::{

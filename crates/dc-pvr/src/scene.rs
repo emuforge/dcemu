@@ -1196,3 +1196,102 @@ impl Stateful for PvrScene {
         self.list_completed.state(io);
     }
 }
+
+/// Splits a translucent [`SceneDrawGroup`] into sub-ranges `(first_index, count)`
+/// whenever disconnected coplanar (constant `1/W`) triangles overlap in screen XY.
+///
+/// Per-pixel linked-list OIT breaks depth ties by ascending draw-sequence number.
+/// Without splitting kerning-overlapping 2D glyph quads (such as HUD/menu text
+/// batched under a single global polygon header at identical `1/W`), triangles
+/// inside the same draw call share one sequence number and race in `atomicExchange`.
+/// 3D meshes with varying `1/W` and non-overlapping 2D grids emit a single range.
+pub fn split_coplanar_oit_ranges(
+    scene: &PvrScene,
+    base_first: u32,
+    group: &SceneDrawGroup,
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    let s = group.index_start as usize;
+    let e = (s + group.index_count as usize).min(scene.indices.len());
+    let total = ((e.saturating_sub(s)) / 3) * 3;
+    if total == 0 {
+        return;
+    }
+    if total <= 6 {
+        out.push((base_first, total as u32));
+        return;
+    }
+
+    let verts = &scene.vertices;
+    let idxs = &scene.indices[s..s + total];
+    let mut batch_start = 0usize;
+    let mut batch_has_flat = false;
+    let mut batch_z = 0.0f32;
+    let mut batch_min_x = f32::INFINITY;
+    let mut batch_max_x = f32::NEG_INFINITY;
+    let mut batch_min_y = f32::INFINITY;
+    let mut batch_max_y = f32::NEG_INFINITY;
+    let mut prev_tri = [u32::MAX; 3];
+
+    for (ti, tri) in idxs.as_chunks::<3>().0.iter().enumerate() {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            prev_tri = *tri;
+            continue;
+        }
+        let v0 = &verts[i0];
+        let v1 = &verts[i1];
+        let v2 = &verts[i2];
+        let is_flat = v0.inv_w == v1.inv_w && v1.inv_w == v2.inv_w;
+        if is_flat {
+            let min_x = v0.x.min(v1.x).min(v2.x);
+            let max_x = v0.x.max(v1.x).max(v2.x);
+            let min_y = v0.y.min(v1.y).min(v2.y);
+            let max_y = v0.y.max(v1.y).max(v2.y);
+            let shares_vert = prev_tri.contains(&tri[0])
+                || prev_tri.contains(&tri[1])
+                || prev_tri.contains(&tri[2]);
+            let overlaps = batch_has_flat
+                && !shares_vert
+                && v0.inv_w == batch_z
+                && min_x < batch_max_x
+                && max_x > batch_min_x
+                && min_y < batch_max_y
+                && max_y > batch_min_y;
+            if overlaps {
+                let split_off = ti * 3;
+                if split_off > batch_start {
+                    out.push((base_first + batch_start as u32, (split_off - batch_start) as u32));
+                }
+                batch_start = split_off;
+                batch_z = v0.inv_w;
+                batch_min_x = min_x;
+                batch_max_x = max_x;
+                batch_min_y = min_y;
+                batch_max_y = max_y;
+            } else if !batch_has_flat || v0.inv_w != batch_z {
+                batch_has_flat = true;
+                batch_z = v0.inv_w;
+                batch_min_x = min_x;
+                batch_max_x = max_x;
+                batch_min_y = min_y;
+                batch_max_y = max_y;
+            } else {
+                batch_min_x = batch_min_x.min(min_x);
+                batch_max_x = batch_max_x.max(max_x);
+                batch_min_y = batch_min_y.min(min_y);
+                batch_max_y = batch_max_y.max(max_y);
+            }
+        } else {
+            batch_has_flat = false;
+        }
+        prev_tri = *tri;
+    }
+
+    if total > batch_start {
+        out.push((base_first + batch_start as u32, (total - batch_start) as u32));
+    }
+}

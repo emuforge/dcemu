@@ -556,10 +556,10 @@ impl VkContext {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(2048),
+                .descriptor_count(4096),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(2048),
+                .descriptor_count(4096),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(256),
@@ -569,7 +569,7 @@ impl VkContext {
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-            .max_sets(2560)
+            .max_sets(4608)
             .pool_sizes(&pool_sizes);
         // SAFETY: `device` is valid and `pool_sizes` outlives this call.
         let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }

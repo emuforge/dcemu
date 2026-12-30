@@ -15,8 +15,8 @@ use dc_pvr::{
     CullingMode, DepthMode, FbWriteCtrl, FbWriteFormat, FilterMode, ModifierVolumeMode,
     PolygonParams, PvrScene, RenderExtras, SceneDrawGroup, TcwWord, TextureCache, TextureCacheKey,
     TspWord, VRAM_MASK, VramDirtyTracker, apply_widescreen_x, resolve_render_bounds,
-    texture_byte_size, vram_write_u8_32, vram_write_u8_64, vram_write_u16_32, vram_write_u16_64,
-    vram_write_u32_32, vram_write_u32_64,
+    split_coplanar_oit_ranges, texture_byte_size, vram_write_u8_32, vram_write_u8_64,
+    vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
 };
 
 use crate::shaders;
@@ -244,8 +244,12 @@ fn vram_ranges_overlap(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bo
 struct CachedGpuTex {
     image: Image2D,
     content_hash: u64,
-    desc_set: vk::DescriptorSet,
-    sampler_key: (bool, u8),
+    /// Separate descriptor sets for Nearest and Bilinear sampling so a single
+    /// texture bound with both filter modes in the same frame never clobbers
+    /// its own sampler before command-buffer execution.
+    desc_set_near: Option<vk::DescriptorSet>,
+    desc_set_lin: Option<vk::DescriptorSet>,
+    lin_anisotropy: u8,
     last_used: u64,
 }
 
@@ -255,7 +259,7 @@ struct RenderSlot {
     vtx_buf: Buffer,
     idx_buf: Buffer,
     mod_vtx_buf: Buffer,
-    retired_textures: Vec<(vk::DescriptorSet, Image2D)>,
+    retired_textures: Vec<([Option<vk::DescriptorSet>; 2], Image2D)>,
 }
 
 /// Reusable per-frame CPU scratch vectors preventing heap allocations during steady 60 Hz rendering.
@@ -674,8 +678,10 @@ impl VkPvrRenderer {
     }
 
     fn drain_retired_for_slot(&mut self, slot_idx: usize) {
-        for (desc_set, img) in self.render_slots[slot_idx].retired_textures.drain(..) {
-            self.vk.free_descriptor_set(desc_set);
+        for (desc_sets, img) in self.render_slots[slot_idx].retired_textures.drain(..) {
+            for ds in desc_sets.into_iter().flatten() {
+                self.vk.free_descriptor_set(ds);
+            }
             self.vk.destroy_image(img);
         }
     }
@@ -885,8 +891,8 @@ impl VkPvrRenderer {
             TextureFilter::Bilinear => true,
             TextureFilter::Nearest => false,
         };
-        let sampler_key = (bilinear, config.anisotropy.max(1));
-        let sampler = self.get_sampler(sampler_key.0, sampler_key.1)?;
+        let aniso = config.anisotropy.max(1);
+        let sampler = self.get_sampler(bilinear, aniso)?;
 
         let decoded = tex_cache.get_or_decode_with_extras(
             tcw,
@@ -905,51 +911,56 @@ impl VkPvrRenderer {
         let now = self.tex_clock;
 
         if let Some(entry) = self.gpu_textures.get(&key) {
-            let need_wait_for_sampler = entry.image.width == w
+            let need_wait_for_aniso = bilinear
+                && entry.image.width == w
                 && entry.image.height == h
-                && entry.sampler_key != sampler_key
+                && entry.desc_set_lin.is_some()
+                && entry.lin_anisotropy != aniso
                 && entry.last_used > self.prev_frame_start_clock
                 && self.vk.in_flight[prev_slot];
-            if need_wait_for_sampler {
+            if need_wait_for_aniso {
                 self.vk.wait_slot(prev_slot, 10_000_000_000)?;
                 self.drain_retired_for_slot(prev_slot);
             }
         }
 
-        if let Some(entry) = self.gpu_textures.get_mut(&key) {
-            if entry.content_hash == hash && entry.image.width == w && entry.image.height == h {
-                entry.last_used = now;
-                if entry.sampler_key != sampler_key {
-                    self.vk.update_tex_fog_set(
-                        entry.desc_set,
-                        &entry.image,
-                        sampler,
-                        &self.fog_ubo,
-                    );
-                    entry.sampler_key = sampler_key;
-                }
-                return Ok(entry.desc_set);
-            }
-            if entry.image.width == w && entry.image.height == h {
-                // In-place update: reuse existing VkImage & DescriptorSet without vkDeviceWaitIdle!
+        if let Some(entry) = self.gpu_textures.get_mut(&key)
+            && entry.image.width == w
+            && entry.image.height == h
+        {
+            let content_changed = entry.content_hash != hash;
+            if content_changed {
                 let align_pad = (4 - (self.tex_staging_scratch.len() & 3)) & 3;
                 self.tex_staging_scratch.resize(self.tex_staging_scratch.len() + align_pad, 0);
                 let offset = self.tex_staging_scratch.len() as u64;
                 self.tex_staging_scratch.extend_from_slice(&decoded.rgba);
                 entry.content_hash = hash;
-                entry.last_used = now;
-                if entry.sampler_key != sampler_key {
-                    self.vk.update_tex_fog_set(
-                        entry.desc_set,
-                        &entry.image,
-                        sampler,
-                        &self.fog_ubo,
-                    );
-                    entry.sampler_key = sampler_key;
-                }
                 pending_uploads.push((key, offset));
-                return Ok(entry.desc_set);
             }
+            entry.last_used = now;
+            let ds = if bilinear {
+                if let Some(ds) = entry.desc_set_lin {
+                    if entry.lin_anisotropy != aniso {
+                        self.vk.update_tex_fog_set(ds, &entry.image, sampler, &self.fog_ubo);
+                        entry.lin_anisotropy = aniso;
+                    }
+                    ds
+                } else {
+                    let ds = self.vk.alloc_descriptor_set(self.tex_fog_set_layout)?;
+                    self.vk.update_tex_fog_set(ds, &entry.image, sampler, &self.fog_ubo);
+                    entry.desc_set_lin = Some(ds);
+                    entry.lin_anisotropy = aniso;
+                    ds
+                }
+            } else if let Some(ds) = entry.desc_set_near {
+                ds
+            } else {
+                let ds = self.vk.alloc_descriptor_set(self.tex_fog_set_layout)?;
+                self.vk.update_tex_fog_set(ds, &entry.image, sampler, &self.fog_ubo);
+                entry.desc_set_near = Some(ds);
+                ds
+            };
+            return Ok(ds);
         }
 
         // Evict LRU GPU texture from an earlier frame if cache is full, deferring
@@ -964,26 +975,32 @@ impl VkPvrRenderer {
                 .map(|(k, _)| k)
             && let Some(evicted) = self.gpu_textures.remove(&evict_key)
         {
+            let sets = [evicted.desc_set_near, evicted.desc_set_lin];
             if self.vk.in_flight[prev_slot] && evicted.last_used > self.prev_frame_start_clock {
-                self.render_slots[prev_slot]
-                    .retired_textures
-                    .push((evicted.desc_set, evicted.image));
+                self.render_slots[prev_slot].retired_textures.push((sets, evicted.image));
             } else {
-                self.vk.free_descriptor_set(evicted.desc_set);
+                for ds in sets.into_iter().flatten() {
+                    self.vk.free_descriptor_set(ds);
+                }
                 self.vk.destroy_image(evicted.image);
             }
         }
 
         // Replace stale entry if dimensions changed.
         if let Some(old) = self.gpu_textures.remove(&key) {
+            let sets = [old.desc_set_near, old.desc_set_lin];
             if old.last_used > frame_start_clock {
                 self.wait_all_idle();
-                self.vk.free_descriptor_set(old.desc_set);
+                for ds in sets.into_iter().flatten() {
+                    self.vk.free_descriptor_set(ds);
+                }
                 self.vk.destroy_image(old.image);
             } else if self.vk.in_flight[prev_slot] && old.last_used > self.prev_frame_start_clock {
-                self.render_slots[prev_slot].retired_textures.push((old.desc_set, old.image));
+                self.render_slots[prev_slot].retired_textures.push((sets, old.image));
             } else {
-                self.vk.free_descriptor_set(old.desc_set);
+                for ds in sets.into_iter().flatten() {
+                    self.vk.free_descriptor_set(ds);
+                }
                 self.vk.destroy_image(old.image);
             }
         }
@@ -1002,9 +1019,18 @@ impl VkPvrRenderer {
         )?;
         let desc_set = self.vk.alloc_descriptor_set(self.tex_fog_set_layout)?;
         self.vk.update_tex_fog_set(desc_set, &image, sampler, &self.fog_ubo);
+        let (desc_set_near, desc_set_lin) =
+            if bilinear { (None, Some(desc_set)) } else { (Some(desc_set), None) };
         self.gpu_textures.insert(
             key,
-            CachedGpuTex { image, content_hash: hash, desc_set, sampler_key, last_used: now },
+            CachedGpuTex {
+                image,
+                content_hash: hash,
+                desc_set_near,
+                desc_set_lin,
+                lin_anisotropy: aniso,
+                last_used: now,
+            },
         );
         pending_uploads.push((key, offset));
         Ok(desc_set)
@@ -1827,22 +1853,13 @@ impl VkPvrRenderer {
         // 5. Translucent pass (per-pixel OIT capture OR hardware blended fallback).
         if has_translucent_tris && has_geom {
             let mut oit_set_bound = false;
+            let mut draw_seq = 0u32;
+            let mut sub_ranges: Vec<(u32, u32)> = Vec::new();
             for (i, g) in scene.translucent.iter().enumerate() {
                 let (first, count) = scratch.trans_ranges[i];
                 if count == 0 {
                     continue;
                 }
-                let pc = build_push_constants(
-                    scene,
-                    g.params,
-                    base_w,
-                    base_h,
-                    eff_scale_x,
-                    false,
-                    false,
-                    i as u32,
-                    self.oit_max_nodes,
-                );
                 let pipe = scratch.trans_pipes[i];
                 let set0 = scratch.trans_tex_sets[i];
                 if pipe != last_pipe {
@@ -1859,16 +1876,44 @@ impl VkPvrRenderer {
                         last_layout = self.oit_gfx_layout;
                         oit_set_bound = true;
                     }
-                    self.vk.cmd_push_pvr_constants(self.oit_gfx_layout, &pc);
+                    split_coplanar_oit_ranges(scene, first, g, &mut sub_ranges);
+                    for &(sub_first, sub_count) in &sub_ranges {
+                        let pc = build_push_constants(
+                            scene,
+                            g.params,
+                            base_w,
+                            base_h,
+                            eff_scale_x,
+                            false,
+                            false,
+                            draw_seq,
+                            self.oit_max_nodes,
+                        );
+                        draw_seq = draw_seq.wrapping_add(1);
+                        self.vk.cmd_push_pvr_constants(self.oit_gfx_layout, &pc);
+                        self.vk.cmd_draw_indexed(sub_count, sub_first);
+                    }
                 } else {
                     if set0 != last_set0 || last_layout != self.gfx_layout {
                         self.vk.cmd_bind_graphics_sets(self.gfx_layout, &[set0]);
                         last_set0 = set0;
                         last_layout = self.gfx_layout;
                     }
+                    let pc = build_push_constants(
+                        scene,
+                        g.params,
+                        base_w,
+                        base_h,
+                        eff_scale_x,
+                        false,
+                        false,
+                        draw_seq,
+                        self.oit_max_nodes,
+                    );
+                    draw_seq = draw_seq.wrapping_add(1);
                     self.vk.cmd_push_pvr_constants(self.gfx_layout, &pc);
+                    self.vk.cmd_draw_indexed(count, first);
                 }
-                self.vk.cmd_draw_indexed(count, first);
             }
         }
 
@@ -2328,7 +2373,9 @@ impl Drop for VkPvrRenderer {
             ring.destroy();
         }
         for (_, tex) in self.gpu_textures.drain() {
-            self.vk.free_descriptor_set(tex.desc_set);
+            for ds in [tex.desc_set_near, tex.desc_set_lin].into_iter().flatten() {
+                self.vk.free_descriptor_set(ds);
+            }
             self.vk.destroy_image(tex.image);
         }
         for (_, pipe) in self.pipelines.drain() {

@@ -21,3 +21,8 @@ dc-pvr-vk.workspace = true
 forge-wasm-compare.workspace = true
 pollster = "0.4"
 wgpu = "25.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glow = "0.16"
+khronos-egl = { version = "6.0", features = ["dynamic"] }
+libloading = "0.8"

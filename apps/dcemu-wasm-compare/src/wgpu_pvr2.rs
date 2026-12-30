@@ -1476,7 +1476,17 @@ impl WgpuPvr2Runner {
     }
 
     pub fn render(&mut self, packet_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        self.render_prefix(packet_bytes, None)
+    }
+
+    pub fn render_prefix(
+        &mut self,
+        packet_bytes: &[u8],
+        max_draw_ops: Option<usize>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         let p = parse_pvr2(packet_bytes)?;
+        let op_limit =
+            max_draw_ops.unwrap_or(p.draw_op_count as usize).min(p.draw_op_count as usize);
         if p.reset_tex_cache {
             for slot in &mut self.tex_slots {
                 *slot = None;
@@ -1740,7 +1750,7 @@ impl WgpuPvr2Runner {
                 if !has_geom {
                     return;
                 }
-                for i in 0..p.draw_op_count as usize {
+                for i in 0..op_limit {
                     let b = i * 9;
                     if p.draw_ops[b] != target_pass {
                         continue;
@@ -1883,7 +1893,7 @@ impl WgpuPvr2Runner {
             oit_pass.set_scissor_rect(sx, sy, sw, sh);
             oit_pass.set_vertex_buffer(0, self.vtx_buf.slice(..));
             oit_pass.set_index_buffer(self.idx_buf.slice(..), wgpu::IndexFormat::Uint32);
-            for i in 0..p.draw_op_count as usize {
+            for i in 0..op_limit {
                 let b = i * 9;
                 if p.draw_ops[b] != PASS_TRANSLUCENT {
                     continue;

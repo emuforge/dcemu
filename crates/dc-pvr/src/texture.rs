@@ -286,6 +286,7 @@ impl TextureCacheKey {
 }
 
 /// Decodes a PowerVR2 texture into a caller-supplied RGBA8888 buffer (resized as needed).
+#[allow(clippy::too_many_arguments)]
 fn decode_texture_into(
     tcw: TcwWord,
     w: u32,

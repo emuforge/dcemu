@@ -9,7 +9,6 @@
 
 pub mod identify;
 
-use std::cell::Cell;
 use std::path::Path;
 
 use dc_aica::Aica;
@@ -149,13 +148,14 @@ pub struct Machine {
     dmac2_sar: u32,
     /// Whether one or more CH2 DMAs completed during the active CPU slice.
     dmac2_completed: bool,
-    /// Pending CH2 DMA completion IRQs held for 2 block exits so Kamui2 finishes
-    /// post-`SB_C2DST` queue bookkeeping (`entry->state = 3`) before IRL6 preempts.
+    /// Pending CH2 DMA completion IRQs held until `ch2_irq_deliver_at` SH-4 cycles
+    /// so Kamui2 finishes post-`SB_C2DST` queue bookkeeping before IRL6 preempts
+    /// while queued CH2 chains finish well before subsequent Store Queue TA bursts.
     ch2_irq_nrm: u32,
     /// Pending CH2 DMA error IRQs.
     ch2_irq_err: u32,
-    /// Block-exit countdown before `ch2_irq_nrm`/`ch2_irq_err` drive `irl_level()`.
-    ch2_irq_delay: Cell<u8>,
+    /// Target SH-4 cycle at which `ch2_irq_nrm`/`ch2_irq_err` become visible.
+    ch2_irq_deliver_at: u64,
 }
 
 impl Machine {
@@ -209,7 +209,7 @@ impl Machine {
             dmac2_completed: false,
             ch2_irq_nrm: 0,
             ch2_irq_err: 0,
-            ch2_irq_delay: Cell::new(0),
+            ch2_irq_deliver_at: 0,
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -320,7 +320,7 @@ impl Machine {
             dmac2_completed: self.dmac2_completed,
             ch2_irq_nrm: self.ch2_irq_nrm,
             ch2_irq_err: self.ch2_irq_err,
-            ch2_irq_delay: Cell::new(self.ch2_irq_delay.get()),
+            ch2_irq_deliver_at: self.ch2_irq_deliver_at,
         }
     }
 
@@ -385,6 +385,11 @@ impl Machine {
         self.cdda_scratch.clear();
         self.holly_events.clear();
         self.dirty_ram_ranges.clear();
+        self.dmac2_sar = 0;
+        self.dmac2_completed = false;
+        self.ch2_irq_nrm = 0;
+        self.ch2_irq_err = 0;
+        self.ch2_irq_deliver_at = 0;
 
         if self.external_bios.is_none() {
             install_hle_ram_vectors(&mut self.ram, &self.holly.flash);
@@ -654,15 +659,19 @@ impl Machine {
             self.cpu.onchip.dmac[2].chcr |= 2; // TE (Transfer End)
             self.dmac2_completed = false;
         }
-        if self.ch2_irq_nrm != 0 {
-            self.holly.irq.raise_normal(self.ch2_irq_nrm);
-            self.ch2_irq_nrm = 0;
+        if (self.ch2_irq_nrm | self.ch2_irq_err) != 0
+            && self.cpu.cycles >= self.ch2_irq_deliver_at
+        {
+            if self.ch2_irq_nrm != 0 {
+                self.holly.irq.raise_normal(self.ch2_irq_nrm);
+                self.ch2_irq_nrm = 0;
+            }
+            if self.ch2_irq_err != 0 {
+                self.holly.irq.raise_error(self.ch2_irq_err);
+                self.ch2_irq_err = 0;
+            }
+            self.ch2_irq_deliver_at = 0;
         }
-        if self.ch2_irq_err != 0 {
-            self.holly.irq.raise_error(self.ch2_irq_err);
-            self.ch2_irq_err = 0;
-        }
-        self.ch2_irq_delay.set(0);
 
         self.holly_events.clear();
         self.holly.drain_events(&mut self.holly_events);
@@ -971,7 +980,7 @@ impl Machine {
                 dmac2_completed: &mut self.dmac2_completed,
                 ch2_irq_nrm: &mut self.ch2_irq_nrm,
                 ch2_irq_err: &mut self.ch2_irq_err,
-                ch2_irq_delay: &self.ch2_irq_delay,
+                ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -1018,7 +1027,7 @@ impl Machine {
                     dmac2_completed: &mut self.dmac2_completed,
                     ch2_irq_nrm: &mut self.ch2_irq_nrm,
                     ch2_irq_err: &mut self.ch2_irq_err,
-                    ch2_irq_delay: &self.ch2_irq_delay,
+                    ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
                     watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
@@ -1090,7 +1099,7 @@ impl Stateful for Machine {
         if !io.loading() {
             self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
         }
-        io.section(*b"DCEM", 1, |io, _v| {
+        io.section(*b"DCEM", 2, |io, v| {
             self.cpu.state(io);
             self.ram.state(io);
             self.holly.state(io);
@@ -1100,6 +1109,15 @@ impl Stateful for Machine {
             self.gdrom.state(io);
             self.bios.state(io);
             self.frame_count.state(io);
+            if v >= 2 {
+                self.ch2_irq_nrm.state(io);
+                self.ch2_irq_err.state(io);
+                self.ch2_irq_deliver_at.state(io);
+            } else if io.loading() {
+                self.ch2_irq_nrm = 0;
+                self.ch2_irq_err = 0;
+                self.ch2_irq_deliver_at = 0;
+            }
         });
     }
 }
@@ -1190,14 +1208,14 @@ struct SystemBus<'a> {
     dmac2_completed: &'a mut bool,
     ch2_irq_nrm: &'a mut u32,
     ch2_irq_err: &'a mut u32,
-    ch2_irq_delay: &'a Cell<u8>,
+    ch2_irq_deliver_at: &'a mut u64,
     watch: Option<&'a mut BusWatch>,
 }
 
 impl SystemBus<'_> {
     #[inline]
-    fn flush_ch2_irqs_if_ready(&mut self) {
-        if self.ch2_irq_delay.get() == 0 && (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 {
+    fn flush_ch2_irqs_if_due(&mut self, at: u64) {
+        if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 && at >= *self.ch2_irq_deliver_at {
             if *self.ch2_irq_nrm != 0 {
                 self.holly.irq.raise_normal(*self.ch2_irq_nrm);
                 *self.ch2_irq_nrm = 0;
@@ -1206,11 +1224,12 @@ impl SystemBus<'_> {
                 self.holly.irq.raise_error(*self.ch2_irq_err);
                 *self.ch2_irq_err = 0;
             }
+            *self.ch2_irq_deliver_at = 0;
         }
     }
 
     fn read_le(&mut self, addr: u32, size: u32, at: u64) -> u32 {
-        self.flush_ch2_irqs_if_ready();
+        self.flush_ch2_irqs_if_due(at);
         let p = addr & PHYS_MASK;
         if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
@@ -1300,7 +1319,7 @@ impl SystemBus<'_> {
     }
 
     fn write_le(&mut self, addr: u32, size: u32, val: u32, at: u64) {
-        self.flush_ch2_irqs_if_ready();
+        self.flush_ch2_irqs_if_due(at);
         let p = addr & PHYS_MASK;
         if (MAIN_RAM_BASE..=MAIN_RAM_AREA_END).contains(&p) {
             let off = (p as usize) & (MAIN_RAM_SIZE - 1);
@@ -1390,7 +1409,12 @@ impl SystemBus<'_> {
                 self.holly.sb_c2dst = 0;
                 *self.ch2_irq_nrm |= sink.normal | istnrm::PVR_CH2_DMA_DONE;
                 *self.ch2_irq_err |= sink.error;
-                self.ch2_irq_delay.set(2);
+                // Realistic HOLLY CH2 DMA latency (~48 SH-4 cycles setup + 2 cycles per 32B):
+                // gives Kamui2 enough cycles to finish post-SB_C2DST queue bookkeeping
+                // regardless of JIT/Interpreter/MMU mode while completing well before
+                // subsequent main-thread Store Queue TA writes.
+                let latency = 48u64.saturating_add((byte_len as u64) >> 4);
+                *self.ch2_irq_deliver_at = at.saturating_add(latency);
                 self.telemetry.ch2_dmas += 1;
                 return;
             }
@@ -1535,17 +1559,26 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     #[inline]
     fn irl_level(&self) -> u8 {
+        self.holly.irq.sh4_irl()
+    }
+
+    #[inline]
+    fn irl_level_at(&self, at: u64) -> u8 {
         let nrm = *self.ch2_irq_nrm;
         let err = *self.ch2_irq_err;
-        if (nrm | err) != 0 {
-            let d = self.ch2_irq_delay.get();
-            if d > 0 {
-                self.ch2_irq_delay.set(d - 1);
-                return self.holly.irq.sh4_irl();
-            }
+        if (nrm | err) != 0 && at >= *self.ch2_irq_deliver_at {
             return self.holly.irq.sh4_irl_with(nrm, err);
         }
         self.holly.irq.sh4_irl()
+    }
+
+    #[inline]
+    fn next_event_cycle(&self) -> u64 {
+        if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 {
+            *self.ch2_irq_deliver_at
+        } else {
+            u64::MAX
+        }
     }
 
     #[inline]
@@ -1921,20 +1954,21 @@ mod tests {
             dmac2_completed: &mut machine.dmac2_completed,
             ch2_irq_nrm: &mut machine.ch2_irq_nrm,
             ch2_irq_err: &mut machine.ch2_irq_err,
-            ch2_irq_delay: &machine.ch2_irq_delay,
+            ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
             watch: None,
         };
         bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
         bus.write_u32(0x005F_6804, 0x40, 1); // SB_C2DLEN = 64 bytes
-        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1
+        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1 (deliver_at = 2 + 48 + 4 = 54)
 
         let mut opaque_sq = [0u8; 32];
         opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
         bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
-        // CH2 completion IRQs wait 2 block exits before raising IRL, then flush at slice end.
-        assert_eq!(bus.irl_level(), 15);
-        assert_eq!(bus.irl_level(), 15);
+        // CH2 completion IRQs stay masked until target cycle 54, then assert IRL6.
+        assert_eq!(bus.next_event_cycle(), 54);
+        assert_eq!(bus.irl_level_at(10), 15);
         drop(bus);
+        machine.cpu.cycles = 54;
         machine.service_holly_events();
 
         // CH2 DMA must have completed before the SQ burst, raising TA_TRANS_DONE (not TA_OPAQUE_DONE).

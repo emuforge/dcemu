@@ -198,9 +198,10 @@ impl Vmu {
                     reply.push(0x001F_0000);
                     cmd::DATA_TRANSFER
                 } else if req_func == func::LCD {
-                    // 48x32 (width-1=47, height-1=31), 1bpp monochrome.
+                    // 48x32 (width-1=47, height-1=31), 1bpp monochrome, HV/contrast byte 0x02
+                    // (standard 0x0210_1F2F descriptor expected by WinCE MAPLEDEV.dll).
                     reply.push(func::LCD);
-                    reply.push(u32::from_le_bytes([47, 31, 0x10, 0x00]));
+                    reply.push(u32::from_le_bytes([47, 31, 0x10, 0x02]));
                     cmd::DATA_TRANSFER
                 } else {
                     cmd::BAD_FUNC

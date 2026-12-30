@@ -558,6 +558,26 @@ mod tests {
     }
 
     #[test]
+    fn vmu_lcd_getminfo_returns_standard_descriptor() {
+        let mut bus = MapleBus::new(true, false, false);
+        let mut ram = vec![0u8; 4096];
+        let mut irq = MockIrq::default();
+
+        // Query GETMINFO(func::LCD) on Port A sub-slot 1 (recipient 0x01).
+        write_u32(&mut ram, 0x000, 0x8000_0001); // end_of_list, port 0, 1 extra word
+        write_u32(&mut ram, 0x004, 0x0400);
+        write_u32(&mut ram, 0x008, (1 << 24) | (0x01 << 8) | u32::from(cmd::GETMINFO));
+        write_u32(&mut ram, 0x00C, func::LCD);
+        bus.process_dma(0x000, &mut ram, &mut irq);
+
+        let hdr = read_u32(&ram, 0x0400);
+        assert_eq!(hdr & 0xFF, u32::from(cmd::DATA_TRANSFER));
+        assert_eq!(hdr >> 24, 2);
+        assert_eq!(read_u32(&ram, 0x0404), func::LCD);
+        assert_eq!(read_u32(&ram, 0x0408), 0x0210_1F2F);
+    }
+
+    #[test]
     fn disconnected_port_returns_timeout_and_keyboard_mouse_work() {
         let mut bus = MapleBus::new(false, false, false);
         let mut ram = vec![0u8; 4096];

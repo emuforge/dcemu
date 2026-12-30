@@ -2191,7 +2191,7 @@ mod tests {
         assert_eq!(&ram[0x04_0000..0x04_000F], b"SEGA SEGAKATANA");
         assert_eq!(
             &ram[0x04_07FC..0x04_0800],
-            &[b' ', b' ', b' ', b' '],
+            b"    ",
             "EXEC_SERVER must overwrite post-REQ_CMD sentinel with actual sector tail bytes"
         );
         assert_eq!(restored.gdc.last_cmd_status, 2);

@@ -525,9 +525,13 @@ impl PvrBackend for VulkanPvrBackend {
     fn on_vram_write(&mut self, offset: u32, len: u32) {
         self.dirty.mark_dirty_32(offset, len);
         // If CPU/DMA overwrites the pending GPU render target, cancel the deferred
-        // writeback so stale GPU pixels can never clobber fresh CPU/DMA VRAM writes.
+        // writeback so stale GPU pixels can never clobber fresh CPU/DMA VRAM writes,
+        // and switch display scanout back to 2D VRAM (for double-buffered 2D-over-3D
+        // titles like Marionette Company that submit a 3D clear to the back buffer
+        // FB_W_SOF1, CPU-blit 2D DirectDraw graphics over it, then flip FB_R_SOF1).
         if self.overlaps_pending_writeback(offset, len) {
             self.pending_writeback = None;
+            self.has_3d_frame = false;
         }
         // If CPU writes directly into the active display framebuffer after STARTRENDER,
         // switch display scanout back to direct 2D VRAM readout.
@@ -972,6 +976,50 @@ mod tests {
                 assert_eq!(dmabuf.stride, 256);
             }
         }
+
+        // Double-buffered 2D-over-3D presentation (e.g. Marionette Company):
+        // render a black 3D clear to back buffer FB_W_SOF1 while FB_R_SOF1 shows front
+        // buffer, CPU-blit 2D green pixels into the back buffer, then flip FB_R_SOF1.
+        let palette = [0u32; 1024];
+        let front_fb = 0x0010_8000u32;
+        let back_fb = 0x0050_8000u32;
+        let mut db_regs = PvrRegs::default();
+        db_regs.set(reg_offset::FB_W_CTRL, 0x0000_0001); // RGB565
+        db_regs.set(reg_offset::FB_W_LINESTRIDE, 16); // 64px * 2B / 8
+        db_regs.set(reg_offset::FB_W_SOF1, back_fb);
+        db_regs.set(reg_offset::FB_X_CLIP, 63 << 16);
+        db_regs.set(reg_offset::FB_Y_CLIP, 63 << 16);
+        db_regs.set(reg_offset::FB_R_CTRL, 1 | (1 << 2));
+        db_regs.set(reg_offset::FB_R_SOF1, front_fb);
+        db_regs.set(reg_offset::FB_R_SIZE, (1 << 20) | (63 << 10) | 31);
+        db_regs.set(reg_offset::VO_BORDER_COL, 0);
+
+        let mut scene = PvrScene::new();
+        scene.populate_render_state(&db_regs, &vram);
+        backend.sync_regs(&db_regs);
+        backend.render_scene(&scene, &mut vram, &palette).expect("render black back buffer");
+        assert!(backend.has_3d_frame());
+
+        for i in 0..(64 * 64) {
+            let off = (back_fb as usize) + i * 2;
+            vram[off..off + 2].copy_from_slice(&0x07E0u16.to_le_bytes());
+        }
+        backend.on_vram_write(back_fb, 64 * 64 * 2);
+        assert!(
+            !backend.has_3d_frame(),
+            "CPU write overlapping pending back-buffer writeback must switch display to 2D scanout"
+        );
+
+        db_regs.set(reg_offset::FB_R_SOF1, back_fb);
+        backend.sync_regs(&db_regs);
+        let mut out = PvrFrame::default();
+        backend.read_display_rgba(&vram, &mut out);
+        let mid = (32 * 64 + 32) * 4;
+        assert!(
+            out.rgba[mid + 1] > 230 && out.rgba[mid] < 20 && out.rgba[mid + 2] < 20,
+            "flipped back buffer must display 2D CPU green pixels, got {:?}",
+            &out.rgba[mid..mid + 4]
+        );
     }
 
     #[test]

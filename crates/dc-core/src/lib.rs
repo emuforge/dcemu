@@ -1409,11 +1409,13 @@ impl SystemBus<'_> {
                 self.holly.sb_c2dst = 0;
                 *self.ch2_irq_nrm |= sink.normal | istnrm::PVR_CH2_DMA_DONE;
                 *self.ch2_irq_err |= sink.error;
-                // Realistic HOLLY CH2 DMA latency (~48 SH-4 cycles setup + 2 cycles per 32B):
-                // gives Kamui2 enough cycles to finish post-SB_C2DST queue bookkeeping
-                // regardless of JIT/Interpreter/MMU mode while completing well before
-                // subsequent main-thread Store Queue TA writes.
-                let latency = 48u64.saturating_add((byte_len as u64) >> 4);
+                // Realistic HOLLY CH2 DMA latency (~256 SH-4 cycles bus setup +
+                // 0.5 cycles/byte = 400 MB/s peak 100 MHz 32-bit root bus, capped at
+                // 8,192 cycles): gives Kamui2 ample time for post-SB_C2DST queue
+                // bookkeeping across all games (Power Stone 2, Prism Heart, Evangelion,
+                // Sakura Wars 3, Alone in the Dark) while finishing 64B TA chains
+                // (~288 cycles) well before main-thread Store Queue writes (Vanishing Point).
+                let latency = 256u64.saturating_add(((byte_len as u64) >> 1).min(8192));
                 *self.ch2_irq_deliver_at = at.saturating_add(latency);
                 self.telemetry.ch2_dmas += 1;
                 return;
@@ -1959,16 +1961,16 @@ mod tests {
         };
         bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
         bus.write_u32(0x005F_6804, 0x40, 1); // SB_C2DLEN = 64 bytes
-        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1 (deliver_at = 2 + 48 + 4 = 54)
+        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1 (deliver_at = 2 + 256 + 32 = 290)
 
         let mut opaque_sq = [0u8; 32];
         opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
         bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
-        // CH2 completion IRQs stay masked until target cycle 54, then assert IRL6.
-        assert_eq!(bus.next_event_cycle(), 54);
+        // CH2 completion IRQs stay masked until target cycle 290, then assert IRL6.
+        assert_eq!(bus.next_event_cycle(), 290);
         assert_eq!(bus.irl_level_at(10), 15);
         drop(bus);
-        machine.cpu.cycles = 54;
+        machine.cpu.cycles = 290;
         machine.service_holly_events();
 
         // CH2 DMA must have completed before the SQ burst, raising TA_TRANS_DONE (not TA_OPAQUE_DONE).

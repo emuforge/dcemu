@@ -35,9 +35,12 @@ FlashROM bootstrap layer. It contains zero bytes from any Sega Boot ROM or Flash
    - For Single-Density / MIL-CD sessions, applies Marcus Comstedt's documented slice-shuffle
      descrambling algorithm (shuffling `2 MiB`, `256 KiB`, `32 KiB`, and `2 KiB` slices via the
      `seed = (seed * 2109 + 9273) & 0xFFFF` LCG) before writing to `0x8C01_0000`.
-   - For Windows CE (`0WINCEOS.BIN`), strips the prepended 2,048-byte loader header and boots via
-     `IP.BIN` Bootstrap 1 (`0x8C00_B800`) with `SP = 0x8C00_8000` and `VBR = 0x8C00_0000` placed
-     below `IP.BIN` so Bootstrap 1 stack frames never overwrite Bootstrap 2.
+   - For Windows CE (`0WINCEOS.BIN`), strips the prepended 2,048-byte loader header into
+     `0x8C01_0000`, stages that 2,048-byte header at `0x8CE0_1000` (`*(0x8CE0_1010) = sec_count`),
+     initializes HOLLY `SB_GDSTARD` (`0x005F_74F4`) to the post-DMA end address verified by `IP.BIN`
+     Bootstrap 2 (`0x8C00_DAD4`), and boots via `IP.BIN` Bootstrap 1 (`0x8C00_B800`) with
+     `SP = 0x8C00_8000` and `VBR = 0x8C00_0000` placed below `IP.BIN` so Bootstrap 1 stack frames
+     never overwrite Bootstrap 2.
    - Non-WinCE discs with a custom `IP.BIN` Bootstrap 1 (deviating from the standard Sega/KOS
      trampoline to `0x8C00_D820`, detected by `has_custom_ip_bootstrap`) also enter at
      `0x8C00_B800` with `SP = 0x8C00_8000` / `VBR = 0x8C00_0000` without clearing
@@ -80,7 +83,7 @@ the syscall transparently.
 | `0x8C00_00B4` | `0x8C00_1010` | **`R1`** | `ROMFONT`: `0` `Address` (returns `0xA010_0020`), `1` `Lock` (returns `0`), `2` `Unlock` |
 | `0x8C00_00B8` | `0x8C00_1020` | `R7` | `FLASHROM`: `0` `Info` (writes `[start, size]` for partition `R4`), `1` `Read` (returns `0` on success), `2` `Write` (refuses RO P0), `3` `Delete` |
 | `0x8C00_00BC` | `0x8C00_10F0` | `R6` + `R7` | `GDC` (`R6 = 0`): `0` `SEND_CMD`, `1` `CHECK_CMD`, `2` `MAINLOOP` (executes queued `PIOREAD`/`DMAREAD` transfers and dispatches pending PIO callbacks), `3` `INIT`, `4` `CHECK_DRIVE` (`drive_state = 1` Pause, `disc_type = 0x80` GD-ROM / `0x20` CD-ROM XA / `0x00` CD-DA), `5` `G1_DMA_END` (acknowledges `ISTNRM.GDROM_DMA_DONE` and invokes `r4(r5)` when non-null), `6` `REQ_DMA_TRANS` (raises `GDROM_DMA_DONE`), `7` `CHECK_DMA_TRANS` (writes ready stream bytes to `*r5`), `8` `ABORT_CMD`, `9` `RESET`, `10` `SECTOR_MODE`, `11` `SET_PIO_CALLBACK`, `12` `REQ_PIO_TRANS`, `13` `CHECK_PIO_TRANS`; `MISC` (`R6 = -1`): `0` `MISC_INIT`, `1` `MISC_ROUTESET` |
-| `0x8C00_00C0` / `0x8C00_00E0` | `0x8C00_1040` / `0x1050` | `R4` / `R7` | `MENU` / `SYSTEM_RESET`: `r4 = 0` requests reboot, `r4 = 1` (`IP.BIN` Bootstrap 2 license/boot check) returns `0` without exiting, `r4 = 2` (`syBtCheckBoot`) copies the mounted disc's 256-byte `IP.BIN` header to `0x8C00_8100` for multi-disc verification, and `r4 = -1` (`0xFFFF_FFFF`) requests menu exit |
+| `0x8C00_00C0` / `0x8C00_00E0` | `0x8C00_1040` / `0x1050` | `R4` / `R7` | `MENU` / `SYSTEM_RESET`: `r4 = 0` requests reboot, `r4 = 1` or `-1` (`0xFFFF_FFFF`) requests menu exit (including in-game A+B+X+Y+Start soft reset), and `r4 = 2` (`syBtCheckBoot`) copies the mounted disc's 256-byte `IP.BIN` header to `0x8C00_8100` for multi-disc verification |
 
 ### Supported `GDC` commands (`R6 = 0`, `R7 = 0` `SEND_CMD`)
 

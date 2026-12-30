@@ -195,6 +195,10 @@ pub struct BootResult {
     pub is_wince: bool,
     /// True when MIL-CD descrambling was applied.
     pub descrambled: bool,
+    /// Post-IPL HOLLY `SB_GDSTARD` (`0x005F_74F4`) physical end address left by
+    /// the Boot ROM's G1 GD-DMA transfer of the boot image (verified by WinCE
+    /// `IP.BIN` Bootstrap 2 at `0x8C00_DB06`).
+    pub g1_dma_end_addr: Option<u32>,
     /// Parsed `IP.BIN` identity (if booted from disc).
     pub identity: Option<DiscIdentity>,
 }
@@ -378,19 +382,46 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
     // Windows CE GD-ROM images (`0WINCEOS.BIN`) prepend a 2048-byte loader
     // header: +0x10 section count, +0x14 physical load address (0x0C01_0000),
     // +0x18 payload offset (0x800), +0x1C payload length, +0x20 entry address.
-    // Strip the header so the SH-4 entry stub and `ECEC` ROMHDR land at
-    // `0x8C01_0000`, where `IP.BIN` Bootstrap 2 (`0x8C00_E000`) jumps.
+    // On real hardware the Boot ROM loads `0WINCEOS.BIN` (including its 2048-byte
+    // header) at `0x8CE0_1000`, where `IP.BIN` Bootstrap 2 (`0x8C00_DAD4`) checks
+    // `*(0x8CE0_1010)` (section count) and unpacks sections into `0x8C01_0000`
+    // (aborting to `Menu(r4=1)` if `*(0x8CE0_1010) == 0`). Also pre-populate
+    // `0x8C01_0000` with the stripped payload for discs whose IP.BIN jumps
+    // directly to `0x8C01_0000` or synthetic headered test images.
+    const WINCE_STAGING_RAM_OFFSET: usize = 0x00E0_1000;
+    let mut wince_has_header = false;
+    let mut g1_dma_end_addr: Option<u32> = None;
     let payload: &[u8] = if is_wince && bin.len() > 0x800 {
         let sec_count = u32::from_le_bytes([bin[0x10], bin[0x11], bin[0x12], bin[0x13]]);
         let load_addr = u32::from_le_bytes([bin[0x14], bin[0x15], bin[0x16], bin[0x17]]);
         let src_off = u32::from_le_bytes([bin[0x18], bin[0x19], bin[0x1A], bin[0x1B]]) as usize;
         let seg_len = u32::from_le_bytes([bin[0x1C], bin[0x1D], bin[0x1E], bin[0x1F]]) as usize;
-        if sec_count >= 1
+        if (1..=0xA8).contains(&sec_count)
             && (load_addr & 0x1FFF_FFFF) == BOOT_BIN_RAM_OFFSET as u32 + 0x0C00_0000
             && src_off == 0x800
             && seg_len > 0
             && src_off.saturating_add(seg_len) <= bin.len()
         {
+            wince_has_header = true;
+            // Compute the final physical DMA end address matching IP.BIN
+            // Bootstrap 2's check against HOLLY `SB_GDSTARD` (`0xA05F_74F4`):
+            // `*(header + 0x10 + (sec_count - 1) * 12 + 0x0C) + *(... + 0x10)`.
+            let last_off = 0x10usize + ((sec_count as usize) - 1) * 12;
+            if last_off + 0x14 <= 0x800 {
+                let last_len = u32::from_le_bytes([
+                    bin[last_off + 0x0C],
+                    bin[last_off + 0x0D],
+                    bin[last_off + 0x0E],
+                    bin[last_off + 0x0F],
+                ]);
+                let last_addr = u32::from_le_bytes([
+                    bin[last_off + 0x10],
+                    bin[last_off + 0x11],
+                    bin[last_off + 0x12],
+                    bin[last_off + 0x13],
+                ]);
+                g1_dma_end_addr = Some(last_addr.wrapping_add(last_len));
+            }
             &bin[src_off..src_off + seg_len]
         } else {
             &bin
@@ -403,6 +434,13 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
         return Err("boot binary exceeds 16 MiB Dreamcast Main RAM".into());
     }
     ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()].copy_from_slice(payload);
+    if wince_has_header && WINCE_STAGING_RAM_OFFSET + 0x800 <= ram.len() {
+        ram[WINCE_STAGING_RAM_OFFSET..WINCE_STAGING_RAM_OFFSET + 0x800]
+            .copy_from_slice(&bin[..0x800]);
+    }
+    if g1_dma_end_addr.is_none() {
+        g1_dma_end_addr = Some((0x0C01_0000u32).wrapping_add(payload.len() as u32));
+    }
 
     let run_ip_bootstrap = is_wince || has_custom_ip_bootstrap(&ram[0xB800..BOOT_BIN_RAM_OFFSET]);
 
@@ -425,6 +463,7 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
         binary_len: payload.len(),
         is_wince,
         descrambled,
+        g1_dma_end_addr,
         identity: Some(ip.to_identity()),
     })
 }
@@ -515,6 +554,7 @@ pub fn load_elf(bytes: &[u8], ram: &mut [u8]) -> Result<BootResult, String> {
         binary_len: total_loaded,
         is_wince: false,
         descrambled: false,
+        g1_dma_end_addr: None,
         identity: None,
     })
 }

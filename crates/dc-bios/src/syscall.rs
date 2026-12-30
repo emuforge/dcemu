@@ -518,15 +518,13 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
         }
         BiosSyscall::Menu => {
             // System / Boot vector (`0x8C00_00E0`, selector in `r4`):
-            // - `r4 == 0`: Reboot requested (`SYS_REBOOT`).
-            // - `r4 == 1`: `IP.BIN` Bootstrap 2 license/boot check (`0x8C00_D820`
-            //   calls `0x8C00_00E0(r4=1)` before jumping to `0WINCEOS.BIN` /
-            //   `1ST_READ.BIN`); returns 0 without rebooting or exiting.
             // - `r4 == 2`: Multi-disc `GD_CHECK_DISC` / `syBtCheckBoot` (used by
             //   Shinobi/Katana multi-disc games such as Deep Fighter). Re-reads the
             //   currently mounted disc's 256-byte `IP.BIN` header into `0x8C00_8100`
             //   (leaving the boot disc's header at `0x8C00_8000` intact) and returns 0.
-            // - `r4 == 0xFFFF_FFFF` (`-1`): Exit to BIOS menu requested.
+            // - `r4 == 0`: Reboot requested (`SYS_REBOOT`).
+            // - `r4 == 1` or `0xFFFF_FFFF`: Exit to BIOS menu requested (used by
+            //   in-game A+B+X+Y+Start soft reset / `syBtExit`).
             if ctx.r[4] == 2 {
                 if let Some(disc) = ctx.disc.as_deref_mut()
                     && let Some((fad, _)) = crate::boot::boot_session_start(disc)
@@ -543,8 +541,6 @@ pub fn dispatch_syscall(bios: &mut Bios, syscall: BiosSyscall, ctx: &mut Syscall
                 }
             } else if ctx.r[4] == 0 {
                 bios.reboot_requested = true;
-                0
-            } else if ctx.r[4] == 1 {
                 0
             } else {
                 bios.menu_exit_requested = true;

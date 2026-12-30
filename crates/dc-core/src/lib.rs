@@ -552,6 +552,10 @@ impl Machine {
         self.cpu.set_fpscr(boot.fpscr);
         self.cpu.vbr = boot.vbr;
         if self.external_bios.is_none() {
+            if let Some(end_addr) = boot.g1_dma_end_addr {
+                self.holly.sb_gdstard = end_addr;
+                self.holly.sb_gdlend = boot.binary_len as u32;
+            }
             if !boot.is_wince {
                 self.init_hle_tmu0_defaults();
             }
@@ -2601,14 +2605,17 @@ mod tests {
             sr: BOOT_INITIAL_SR,
             fpscr: BOOT_INITIAL_FPSCR,
             vbr: BOOT_INITIAL_VBR,
-            binary_len: 0,
+            binary_len: 0x001A_0000,
             is_wince: true,
             descrambled: false,
+            g1_dma_end_addr: Some(0x0C1B_0000),
             identity: None,
         };
         machine.apply_boot_result(&wince_boot);
         assert_eq!(machine.cpu.onchip.tmu_tstr, 0);
         assert_eq!(machine.cpu.onchip.tmu[0].tcr, 0);
+        assert_eq!(machine.holly.sb_gdstard, 0x0C1B_0000);
+        assert_eq!(machine.holly.sb_gdlend, 0x001A_0000);
     }
 
     #[test]

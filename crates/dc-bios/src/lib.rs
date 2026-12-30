@@ -640,6 +640,17 @@ mod tests {
         assert_eq!(booted.sp, 0x8C00_8000);
         assert_eq!(booted.vbr, 0x8C00_0000);
         assert_eq!(booted.binary_len, 0x100);
+        assert_eq!(booted.g1_dma_end_addr, Some(0x0C01_0100));
+        assert_eq!(
+            u32::from_le_bytes([
+                ram[0x00E0_1010],
+                ram[0x00E0_1011],
+                ram[0x00E0_1012],
+                ram[0x00E0_1013]
+            ]),
+            1,
+            "WinCE 2048-byte header must be staged at 0x8CE0_1000 for IP.BIN Bootstrap 2"
+        );
         assert_eq!(&ram[BOOT_BIN_RAM_OFFSET + 0x40..BOOT_BIN_RAM_OFFSET + 0x44], b"ECEC");
 
         // Verify HLE RAM vectors: RTE;NOP trampolines, boot-mode word, and 0x8C00_10F0 GDC stub.
@@ -1928,19 +1939,19 @@ mod tests {
     }
 
     #[test]
-    fn menu_r4_1_bootstrap_check_returns_zero_without_menu_exit() {
+    fn menu_r4_1_and_neg1_request_menu_exit_and_r4_0_requests_reboot() {
         let mut bios = Bios::new();
         let mut ram = vec![0u8; MAIN_RAM_SIZE];
         let mut flash = vec![0xFFu8; FLASH_SIZE];
 
-        // r4 = 1: IP.BIN Bootstrap 2 license/boot check must return 0 without reboot/exit.
+        // r4 = 1: in-game A+B+X+Y+Start soft reset (`syBtExit`) requests menu exit.
         let mut r = [0u32; 16];
         r[4] = 1;
         {
             let mut ctx = SyscallContext {
                 r: &mut r,
                 pc: stubs::MENU,
-                pr: 0x8C00_D83A,
+                pr: 0x0C02_A1D8,
                 ram: &mut ram,
                 flash: &mut flash,
                 disc: None,
@@ -1952,10 +1963,11 @@ mod tests {
             bios.handle_syscall(BiosSyscall::Menu, &mut ctx);
         }
         assert_eq!(r[0], 0);
-        assert!(!bios.menu_exit_requested);
+        assert!(bios.menu_exit_requested);
         assert!(!bios.reboot_requested);
 
         // r4 = 0: reboot requested.
+        bios.menu_exit_requested = false;
         r[4] = 0;
         {
             let mut ctx = SyscallContext {

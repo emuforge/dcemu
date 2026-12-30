@@ -164,6 +164,15 @@ pub struct Machine {
     maple_irq_pending: bool,
     /// Target SH-4 cycle at which the pending Maple DMA completes.
     maple_irq_deliver_at: u64,
+    /// Pending HOLLY G2 DMA completions (`0=AICA, 1=Ext1, 2=Ext2, 3=Dev`)
+    /// deferred by realistic G2 bus transfer latency (~8 SH-4 cycles/byte,
+    /// 4,096-cycle floor) so sound drivers finish post-`SB_ADST` state updates
+    /// before `AICA_DMA_DONE` fires.
+    g2_irq_pending: [bool; 4],
+    /// Target SH-4 cycle at which each pending G2 DMA channel completes.
+    g2_irq_deliver_at: [u64; 4],
+    /// Byte length to commit via `holly.g2_dma[ch].finish(len)` on completion.
+    g2_pending_len: [u32; 4],
 }
 
 impl Machine {
@@ -231,6 +240,9 @@ impl Machine {
             ch2_irq_deliver_at: 0,
             maple_irq_pending: false,
             maple_irq_deliver_at: 0,
+            g2_irq_pending: [false; 4],
+            g2_irq_deliver_at: [0; 4],
+            g2_pending_len: [0; 4],
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -345,6 +357,9 @@ impl Machine {
             ch2_irq_deliver_at: self.ch2_irq_deliver_at,
             maple_irq_pending: self.maple_irq_pending,
             maple_irq_deliver_at: self.maple_irq_deliver_at,
+            g2_irq_pending: self.g2_irq_pending,
+            g2_irq_deliver_at: self.g2_irq_deliver_at,
+            g2_pending_len: self.g2_pending_len,
         }
     }
 
@@ -441,6 +456,9 @@ impl Machine {
         self.ch2_irq_deliver_at = 0;
         self.maple_irq_pending = false;
         self.maple_irq_deliver_at = 0;
+        self.g2_irq_pending = [false; 4];
+        self.g2_irq_deliver_at = [0; 4];
+        self.g2_pending_len = [0; 4];
 
         if self.external_bios.is_none() {
             // Dreamcast Boot ROM initializes DMAOR = 0x8201 (DDT=1, PR=10, DME=1)
@@ -728,6 +746,15 @@ impl Machine {
             self.holly.irq.raise_normal(istnrm::MAPLE_DMA_DONE);
             self.maple_irq_pending = false;
             self.maple_irq_deliver_at = 0;
+        }
+        for ch in 0..4 {
+            if self.g2_irq_pending[ch] && self.cpu.cycles >= self.g2_irq_deliver_at[ch] {
+                self.holly.g2_dma[ch].finish(self.g2_pending_len[ch]);
+                self.holly.irq.raise_normal(g2_irq_bit(ch));
+                self.g2_irq_pending[ch] = false;
+                self.g2_irq_deliver_at[ch] = 0;
+                self.g2_pending_len[ch] = 0;
+            }
         }
 
         self.holly_events.clear();
@@ -1041,6 +1068,9 @@ impl Machine {
                 ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
                 maple_irq_pending: &mut self.maple_irq_pending,
                 maple_irq_deliver_at: &mut self.maple_irq_deliver_at,
+                g2_irq_pending: &mut self.g2_irq_pending,
+                g2_irq_deliver_at: &mut self.g2_irq_deliver_at,
+                g2_pending_len: &mut self.g2_pending_len,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -1093,6 +1123,9 @@ impl Machine {
                     ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
                     maple_irq_pending: &mut self.maple_irq_pending,
                     maple_irq_deliver_at: &mut self.maple_irq_deliver_at,
+                    g2_irq_pending: &mut self.g2_irq_pending,
+                    g2_irq_deliver_at: &mut self.g2_irq_deliver_at,
+                    g2_pending_len: &mut self.g2_pending_len,
                     watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
@@ -1164,7 +1197,7 @@ impl Stateful for Machine {
         if !io.loading() {
             self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
         }
-        io.section(*b"DCEM", 5, |io, v| {
+        io.section(*b"DCEM", 6, |io, v| {
             self.cpu.state(io);
             self.ram.state(io);
             self.holly.state(io);
@@ -1238,6 +1271,17 @@ impl Stateful for Machine {
             } else if io.loading() {
                 self.maple_irq_pending = false;
                 self.maple_irq_deliver_at = 0;
+            }
+            if v >= 6 {
+                for ch in 0..4 {
+                    self.g2_irq_pending[ch].state(io);
+                    self.g2_irq_deliver_at[ch].state(io);
+                    self.g2_pending_len[ch].state(io);
+                }
+            } else if io.loading() {
+                self.g2_irq_pending = [false; 4];
+                self.g2_irq_deliver_at = [0; 4];
+                self.g2_pending_len = [0; 4];
             }
         });
     }
@@ -1342,7 +1386,20 @@ struct SystemBus<'a> {
     ch2_irq_deliver_at: &'a mut u64,
     maple_irq_pending: &'a mut bool,
     maple_irq_deliver_at: &'a mut u64,
+    g2_irq_pending: &'a mut [bool; 4],
+    g2_irq_deliver_at: &'a mut [u64; 4],
+    g2_pending_len: &'a mut [u32; 4],
     watch: Option<&'a mut BusWatch>,
+}
+
+#[inline]
+const fn g2_irq_bit(ch: usize) -> u32 {
+    match ch {
+        0 => istnrm::AICA_DMA_DONE,
+        1 => istnrm::EXT1_DMA_DONE,
+        2 => istnrm::EXT2_DMA_DONE,
+        _ => istnrm::DEV_DMA_DONE,
+    }
 }
 
 impl SystemBus<'_> {
@@ -1364,6 +1421,15 @@ impl SystemBus<'_> {
             self.holly.irq.raise_normal(istnrm::MAPLE_DMA_DONE);
             *self.maple_irq_pending = false;
             *self.maple_irq_deliver_at = 0;
+        }
+        for ch in 0..4 {
+            if self.g2_irq_pending[ch] && at >= self.g2_irq_deliver_at[ch] {
+                self.holly.g2_dma[ch].finish(self.g2_pending_len[ch]);
+                self.holly.irq.raise_normal(g2_irq_bit(ch));
+                self.g2_irq_pending[ch] = false;
+                self.g2_irq_deliver_at[ch] = 0;
+                self.g2_pending_len[ch] = 0;
+            }
         }
     }
 
@@ -1591,6 +1657,67 @@ impl SystemBus<'_> {
                 *self.maple_irq_pending = false;
                 *self.maple_irq_deliver_at = 0;
             }
+            if (0x005F_7800..=0x005F_787C).contains(&reg) {
+                let ch = ((reg - 0x005F_7800) >> 5) as usize;
+                let sub = (reg - 0x005F_7800) & 0x1F;
+                if sub == 0x18 {
+                    let start = (val & 1) != 0;
+                    if start && self.holly.g2_dma[ch].en != 0 {
+                        self.holly.g2_dma[ch].st = 1;
+                        let chan = match ch {
+                            0 => HollyDmaChannel::G2Aica,
+                            1 => HollyDmaChannel::G2Ext1,
+                            2 => HollyDmaChannel::G2Ext2,
+                            _ => HollyDmaChannel::G2Dev,
+                        };
+                        let req = self.holly.g2_dma[ch].request(chan);
+                        let len = req.len as usize;
+                        let ram_mask = MAIN_RAM_SIZE - 1;
+                        let aica_mask = AICA_RAM_SIZE - 1;
+                        match req.dir {
+                            DmaDirection::RamToDevice => {
+                                let dst_p = req.dst & PHYS_MASK;
+                                if (AICA_RAM_BASE..AICA_RAM_BASE + 0x0080_0000).contains(&dst_p) {
+                                    let aica_ram = self.aica.wave_ram_mut();
+                                    for i in 0..len {
+                                        let s = (req.src as usize + i) & ram_mask;
+                                        let d = ((dst_p - AICA_RAM_BASE) as usize + i) & aica_mask;
+                                        aica_ram[d] = self.ram[s];
+                                    }
+                                }
+                            }
+                            DmaDirection::DeviceToRam => {
+                                let src_p = req.src & PHYS_MASK;
+                                if (AICA_RAM_BASE..AICA_RAM_BASE + 0x0080_0000).contains(&src_p) {
+                                    let aica_ram = self.aica.wave_ram();
+                                    for i in 0..len {
+                                        let s = ((src_p - AICA_RAM_BASE) as usize + i) & aica_mask;
+                                        let d = (req.dst as usize + i) & ram_mask;
+                                        self.ram[d] = aica_ram[s];
+                                    }
+                                    self.dirty_ram_ranges.push((req.dst & PHYS_MASK, req.len));
+                                }
+                            }
+                        }
+                        // Realistic G2 bus bandwidth (~25 MB/s = 8 SH-4 cycles/byte at 200 MHz,
+                        // with a 4,096-cycle floor) keeps SB_ADST busy and defers completion IRQ
+                        // so sound drivers finish post-SB_ADST state updates before ISR preemption.
+                        let latency = u64::from(req.len).saturating_mul(8).max(4_096);
+                        self.g2_irq_pending[ch] = true;
+                        self.g2_irq_deliver_at[ch] = at.saturating_add(latency);
+                        self.g2_pending_len[ch] = req.len;
+                        self.telemetry.g2_dmas += 1;
+                    } else {
+                        self.holly.g2_dma[ch].st = u32::from(start);
+                    }
+                    return;
+                }
+                if sub == 0x14 && (val & 1) == 0 {
+                    self.g2_irq_pending[ch] = false;
+                    self.g2_irq_deliver_at[ch] = 0;
+                    self.g2_pending_len[ch] = 0;
+                }
+            }
             self.holly.write_u32(reg, val);
             return;
         }
@@ -1746,6 +1873,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
         if *self.maple_irq_pending && at >= *self.maple_irq_deliver_at {
             nrm |= istnrm::MAPLE_DMA_DONE;
         }
+        for ch in 0..4 {
+            if self.g2_irq_pending[ch] && at >= self.g2_irq_deliver_at[ch] {
+                nrm |= g2_irq_bit(ch);
+            }
+        }
         if (nrm | err) != 0 {
             return self.holly.irq.sh4_irl_with(nrm, err);
         }
@@ -1760,6 +1892,11 @@ impl forge_sh4::Bus for SystemBus<'_> {
         }
         if *self.maple_irq_pending {
             next = next.min(*self.maple_irq_deliver_at);
+        }
+        for ch in 0..4 {
+            if self.g2_irq_pending[ch] {
+                next = next.min(self.g2_irq_deliver_at[ch]);
+            }
         }
         next
     }
@@ -2222,6 +2359,9 @@ mod tests {
                 ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
                 maple_irq_pending: &mut machine.maple_irq_pending,
                 maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                g2_irq_pending: &mut machine.g2_irq_pending,
+                g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+                g2_pending_len: &mut machine.g2_pending_len,
                 watch: None,
             };
             bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
@@ -2427,6 +2567,9 @@ mod tests {
                 ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
                 maple_irq_pending: &mut machine.maple_irq_pending,
                 maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                g2_irq_pending: &mut machine.g2_irq_pending,
+                g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+                g2_pending_len: &mut machine.g2_pending_len,
                 watch: None,
             };
             machine.cpu.run(&mut bus, 32);
@@ -2479,6 +2622,9 @@ mod tests {
                 ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
                 maple_irq_pending: &mut machine.maple_irq_pending,
                 maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                g2_irq_pending: &mut machine.g2_irq_pending,
+                g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+                g2_pending_len: &mut machine.g2_pending_len,
                 watch: None,
             };
             bus.write_u32(0x005F_6C18, 1, 100); // SB_MDST = 1 at cycle 100
@@ -2539,5 +2685,76 @@ mod tests {
             approx_cycles <= 6450,
             "VBLANK_OUT fired too late: {iters} iters (~{approx_cycles} cycles, expected <= 6450)"
         );
+    }
+
+    #[test]
+    fn g2_dma_defers_completion_and_roundtrips_savestate() {
+        use forge_sh4::Bus;
+
+        let mut machine = Machine::new_software(PowerOn::default());
+        for i in 0..1024usize {
+            machine.ram[0x3_0000 + i] = (i & 0xFF) as u8;
+        }
+        machine.holly.irq.iml6nrm = istnrm::AICA_DMA_DONE;
+
+        {
+            let mut bus = SystemBus {
+                ram: &mut machine.ram,
+                holly: &mut machine.holly,
+                pvr: &mut machine.pvr,
+                aica: &mut machine.aica,
+                maple: &mut machine.maple,
+                gdrom: &mut machine.gdrom,
+                bios: &mut machine.bios,
+                extras: &mut machine.extras,
+                external_bios: None,
+                telemetry: &mut machine.telemetry,
+                ta_word_buf: &mut machine.ta_word_buf,
+                ta_word_len: &mut machine.ta_word_len,
+                dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+                dmac2_sar: &mut machine.dmac2_sar,
+                dmac2_completed: &mut machine.dmac2_completed,
+                ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+                ch2_irq_err: &mut machine.ch2_irq_err,
+                ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                maple_irq_pending: &mut machine.maple_irq_pending,
+                maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                g2_irq_pending: &mut machine.g2_irq_pending,
+                g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+                g2_pending_len: &mut machine.g2_pending_len,
+                watch: None,
+            };
+            // Program AICA G2 DMA ch0: 1024 bytes RAM 0x0C03_0000 -> Wave RAM 0x0080_1000.
+            bus.write_u32(0x005F_7800, 0x0080_1000, 100); // SB_ADSTAG
+            bus.write_u32(0x005F_7804, 0x0C03_0000, 100); // SB_ADSTAR
+            bus.write_u32(0x005F_7808, 0x8000_0400, 100); // SB_ADLEN (1024B + auto-disable)
+            bus.write_u32(0x005F_780C, 0, 100); // SB_ADDIR (RAM -> AICA)
+            bus.write_u32(0x005F_7814, 1, 100); // SB_ADEN = 1
+            bus.write_u32(0x005F_7818, 1, 200); // SB_ADST = 1 at cycle 200 -> due at 200 + 8192 = 8392
+
+            assert_eq!(bus.read_u32(0x005F_7818, 300), 1);
+            assert_eq!(bus.next_event_cycle(), 8_392);
+            assert_eq!(bus.irl_level_at(300), 15);
+            assert_eq!(bus.irl_level_at(8_392), 9); // IRL6 -> 15 - 6 = 9
+            // Reading SB_ADST at/after due cycle flushes completion -> 0 + AICA_DMA_DONE.
+            assert_eq!(bus.read_u32(0x005F_7818, 8_392), 0);
+        }
+
+        assert_ne!(machine.holly.irq.istnrm & istnrm::AICA_DMA_DONE, 0);
+        assert_eq!(machine.holly.g2_dma[0].en, 0); // bit 31 auto-disable honored
+        assert_eq!(machine.holly.g2_dma[0].lend, 1024);
+        assert_eq!(&machine.aica.wave_ram()[0x1000..0x1010], &machine.ram[0x3_0000..0x3_0010]);
+        assert!(!machine.g2_irq_pending[0]);
+
+        // Verify savestate v6 roundtrips pending G2 DMA completion state.
+        machine.g2_irq_pending[0] = true;
+        machine.g2_irq_deliver_at[0] = 98_765;
+        machine.g2_pending_len[0] = 4096;
+        let saved = machine.save_state();
+        let mut restored = Machine::new_software(PowerOn::default());
+        restored.load_state(&saved).expect("load_state");
+        assert!(restored.g2_irq_pending[0]);
+        assert_eq!(restored.g2_irq_deliver_at[0], 98_765);
+        assert_eq!(restored.g2_pending_len[0], 4096);
     }
 }

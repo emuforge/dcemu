@@ -58,7 +58,7 @@ pub enum Broadcast {
 /// Video cable type wired to SH-4 `PDTRA[9:8]` (checked by games at boot).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CableType {
-    /// Automatically select `Rgb` for PAL broadcast or non-VGA discs and `Vga` otherwise.
+    /// Automatically select `Composite` for PAL broadcast or non-VGA discs and `Vga` otherwise.
     #[default]
     Auto,
     /// VGA box (`480p` progressive, `PDTRA[9:8] = 0b00`).

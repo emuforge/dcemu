@@ -179,7 +179,7 @@ impl Machine {
         let cable = match power_on.cable {
             CableType::Auto => {
                 if broadcast == Broadcast::Pal {
-                    CableType::Rgb
+                    CableType::Composite
                 } else {
                     CableType::Vga
                 }
@@ -373,17 +373,17 @@ impl Machine {
 
     /// Resolves `CableType::Auto` from the active broadcast mode and the mounted
     /// disc's `IP.BIN` peripherals flags (bit 4 = VGA box support): PAL (`50 Hz`)
-    /// and non-VGA discs select `CableType::Rgb` (`PDTRA[9:8] = 0b10`), while
+    /// and non-VGA discs select `CableType::Composite` (`PDTRA[9:8] = 0b11`), while
     /// NTSC/PAL60 VGA-capable discs (and homebrew without `IP.BIN` flags) select
     /// `CableType::Vga` (`PDTRA[9:8] = 0b00`).
     fn effective_cable(&self) -> CableType {
         match self.power_on.cable {
             CableType::Auto => {
                 if self.broadcast == Broadcast::Pal {
-                    return CableType::Rgb;
+                    return CableType::Composite;
                 }
                 if self.gdrom.identity().and_then(DiscIdentity::supports_vga) == Some(false) {
-                    return CableType::Rgb;
+                    return CableType::Composite;
                 }
                 CableType::Vga
             }
@@ -2309,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn cable_auto_resolves_ntsc_vga_pal_rgb_and_non_vga_rgb() {
+    fn cable_auto_resolves_ntsc_vga_pal_composite_and_non_vga_composite() {
         // 1. NTSC + VGA-capable disc (peripherals bit 4 set) -> CableType::Vga (PDTRA[9:8] = 0b00)
         let mut machine = Machine::new_software(PowerOn::default());
         assert_eq!(machine.power_on.cable, CableType::Auto);
@@ -2325,7 +2325,7 @@ mod tests {
         assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0000);
         assert_eq!(machine.aica.vreg(), 0);
 
-        // 2. PAL disc (Europe) -> CableType::Rgb (PDTRA[9:8] = 0b10), even if VGA bit is set
+        // 2. PAL disc (Europe) -> CableType::Composite (PDTRA[9:8] = 0b11), even if VGA bit is set
         machine.gdrom.set_identity(DiscIdentity {
             area_symbols: "E".into(),
             peripherals: "0799A10".into(),
@@ -2333,11 +2333,11 @@ mod tests {
         });
         machine.reset();
         assert_eq!(machine.broadcast, Broadcast::Pal);
-        assert_eq!(machine.cable, CableType::Rgb);
-        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
-        assert_eq!(machine.aica.vreg(), 2);
+        assert_eq!(machine.cable, CableType::Composite);
+        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0300);
+        assert_eq!(machine.aica.vreg(), 3);
 
-        // 3. NTSC + non-VGA disc (peripherals bit 4 cleared) -> CableType::Rgb (PDTRA[9:8] = 0b10)
+        // 3. NTSC + non-VGA disc (peripherals bit 4 cleared) -> CableType::Composite (PDTRA[9:8] = 0b11)
         machine.gdrom.set_identity(DiscIdentity {
             area_symbols: "U".into(),
             peripherals: "0799A00".into(),
@@ -2345,9 +2345,9 @@ mod tests {
         });
         machine.reset();
         assert_eq!(machine.broadcast, Broadcast::Ntsc);
-        assert_eq!(machine.cable, CableType::Rgb);
-        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0200);
-        assert_eq!(machine.aica.vreg(), 2);
+        assert_eq!(machine.cable, CableType::Composite);
+        assert_eq!(machine.cpu.onchip.pdtra_ext_val, 0x0300);
+        assert_eq!(machine.aica.vreg(), 3);
 
         // 4. Savestate preserves resolved cable + pdtra_ext_val even onto explicit-VGA machine
         let saved = machine.save_state();
@@ -2356,8 +2356,8 @@ mod tests {
         assert_eq!(other.cable, CableType::Vga);
         assert_eq!(other.cpu.onchip.pdtra_ext_val, 0x0000);
         other.load_state(&saved).expect("load_state");
-        assert_eq!(other.cable, CableType::Rgb);
-        assert_eq!(other.cpu.onchip.pdtra_ext_val, 0x0200);
+        assert_eq!(other.cable, CableType::Composite);
+        assert_eq!(other.cpu.onchip.pdtra_ext_val, 0x0300);
 
         // 5. Explicit CableType::Vga override stays Vga even on PAL
         let mut forced_vga =

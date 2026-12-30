@@ -80,7 +80,7 @@ the syscall transparently.
 | `0x8C00_00B4` | `0x8C00_1010` | **`R1`** | `ROMFONT`: `0` `Address` (returns `0xA010_0020`), `1` `Lock` (returns `0`), `2` `Unlock` |
 | `0x8C00_00B8` | `0x8C00_1020` | `R7` | `FLASHROM`: `0` `Info` (writes `[start, size]` for partition `R4`), `1` `Read` (returns `0` on success), `2` `Write` (refuses RO P0), `3` `Delete` |
 | `0x8C00_00BC` | `0x8C00_10F0` | `R6` + `R7` | `GDC` (`R6 = 0`): `0` `SEND_CMD`, `1` `CHECK_CMD`, `2` `MAINLOOP` (executes queued `PIOREAD`/`DMAREAD` transfers and dispatches pending PIO callbacks), `3` `INIT`, `4` `CHECK_DRIVE` (`drive_state = 1` Pause, `disc_type = 0x80` GD-ROM / `0x20` CD-ROM XA / `0x00` CD-DA), `5` `G1_DMA_END` (acknowledges `ISTNRM.GDROM_DMA_DONE` and invokes `r4(r5)` when non-null), `6` `REQ_DMA_TRANS` (raises `GDROM_DMA_DONE`), `7` `CHECK_DMA_TRANS` (writes ready stream bytes to `*r5`), `8` `ABORT_CMD`, `9` `RESET`, `10` `SECTOR_MODE`, `11` `SET_PIO_CALLBACK`, `12` `REQ_PIO_TRANS`, `13` `CHECK_PIO_TRANS`; `MISC` (`R6 = -1`): `0` `MISC_INIT`, `1` `MISC_ROUTESET` |
-| `0x8C00_00C0` / `0x8C00_00E0` | `0x8C00_1040` / `0x1050` | `R4` / `R7` | `MENU` / `SYSTEM_RESET`: `r4 = 2` (`syBtCheckBoot`) copies the mounted disc's 256-byte `IP.BIN` header to `0x8C00_8100` for multi-disc verification |
+| `0x8C00_00C0` / `0x8C00_00E0` | `0x8C00_1040` / `0x1050` | `R4` / `R7` | `MENU` / `SYSTEM_RESET`: `r4 = 0` requests reboot, `r4 = 1` (`IP.BIN` Bootstrap 2 license/boot check) returns `0` without exiting, `r4 = 2` (`syBtCheckBoot`) copies the mounted disc's 256-byte `IP.BIN` header to `0x8C00_8100` for multi-disc verification, and `r4 = -1` (`0xFFFF_FFFF`) requests menu exit |
 
 ### Supported `GDC` commands (`R6 = 0`, `R7 = 0` `SEND_CMD`)
 

@@ -1928,6 +1928,76 @@ mod tests {
     }
 
     #[test]
+    fn menu_r4_1_bootstrap_check_returns_zero_without_menu_exit() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+
+        // r4 = 1: IP.BIN Bootstrap 2 license/boot check must return 0 without reboot/exit.
+        let mut r = [0u32; 16];
+        r[4] = 1;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::MENU,
+                pr: 0x8C00_D83A,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: None,
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::Menu, &mut ctx);
+        }
+        assert_eq!(r[0], 0);
+        assert!(!bios.menu_exit_requested);
+        assert!(!bios.reboot_requested);
+
+        // r4 = 0: reboot requested.
+        r[4] = 0;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::MENU,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: None,
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::Menu, &mut ctx);
+        }
+        assert!(bios.reboot_requested);
+        assert!(!bios.menu_exit_requested);
+
+        // r4 = 0xFFFF_FFFF: exit to BIOS menu requested.
+        bios.reboot_requested = false;
+        r[4] = 0xFFFF_FFFF;
+        {
+            let mut ctx = SyscallContext {
+                r: &mut r,
+                pc: stubs::MENU,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: None,
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::Menu, &mut ctx);
+        }
+        assert!(bios.menu_exit_requested);
+        assert!(!bios.reboot_requested);
+    }
+
+    #[test]
     fn gdc_cmd_read_prereads_without_writing_guest_ram() {
         let mut bios = Bios::new();
         let mut ram = vec![0xAAu8; MAIN_RAM_SIZE];

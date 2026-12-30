@@ -47,6 +47,7 @@ use dc_pvr::{
     vram_write_u8_64, vram_write_u16_32, vram_write_u16_64, vram_write_u32_32, vram_write_u32_64,
 };
 use forge_sh4::Sh4;
+#[cfg(not(target_arch = "wasm32"))]
 use forge_sh4_jit::{JitStats, Sh4Jit};
 use forge_state::{StateIo, Stateful};
 
@@ -105,6 +106,7 @@ pub struct Machine {
     pub cpu: Sh4,
     /// Optional native SH-4 dynamic recompiler (`forge-sh4-jit`), enabled by
     /// default when supported by the host CPU unless `CpuMode::Interpreter` is chosen.
+    #[cfg(not(target_arch = "wasm32"))]
     jit: Option<Sh4Jit>,
     /// 16 MiB Main System SDRAM (`0x0C00_0000..=0x0CFF_FFFF`).
     pub ram: Vec<u8>,
@@ -195,6 +197,7 @@ impl Machine {
             }
             explicit => explicit,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let jit = match power_on.cpu {
             CpuMode::Interpreter => None,
             CpuMode::Automatic | CpuMode::Jit => {
@@ -213,6 +216,7 @@ impl Machine {
         };
         let mut machine = Self {
             cpu: Sh4::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             jit,
             ram: vec![0; MAIN_RAM_SIZE],
             holly: Holly::new(),
@@ -254,10 +258,17 @@ impl Machine {
     #[inline]
     #[must_use]
     pub fn cpu_backend_name(&self) -> &'static str {
-        if self.jit.is_some() { "JIT" } else { "Interpreter" }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.jit.is_some() { "JIT" } else { "Interpreter" }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            "Interpreter"
+        }
     }
 
-    /// Returns the active PowerVR2 renderer name (`"Vulkan"` or `"Software"`).
+    /// Returns the active PowerVR2 renderer name (`"Vulkan"`, `"WebGPU/WebGL2"`, or `"Software"`).
     #[inline]
     #[must_use]
     pub fn gpu_backend_name(&self) -> &'static str {
@@ -265,6 +276,7 @@ impl Machine {
     }
 
     /// Returns runtime SH-4 JIT statistics when the native recompiler is active.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn jit_stats(&self) -> Option<JitStats> {
         self.jit.as_ref().map(Sh4Jit::stats)
@@ -279,7 +291,8 @@ impl Machine {
         let p = phys & PHYS_MASK;
         let off = p.wrapping_sub(MAIN_RAM_BASE);
         if off < MAIN_RAM_SIZE as u32 {
-            self.cpu.drop_code();
+            self.cpu.invalidate_code_range(MAIN_RAM_BASE, MAIN_RAM_SIZE as u32, p, len);
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(jit) = self.jit.as_mut() {
                 jit.invalidate_range(p, len);
             }
@@ -289,6 +302,7 @@ impl Machine {
     /// Invalidates all cached SH-4 interpreter and JIT blocks.
     pub fn invalidate_all_code(&mut self) {
         self.cpu.drop_code();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(jit) = self.jit.as_mut() {
             jit.invalidate_all();
         }
@@ -330,6 +344,7 @@ impl Machine {
         power_on.gpu = GpuMode::Software;
         Self {
             cpu: self.cpu.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             jit: None,
             ram: self.ram.clone(),
             holly: self.holly.clone(),
@@ -1082,9 +1097,10 @@ impl Machine {
             self.cpu.step(&mut bus);
         }
         if !self.dirty_ram_ranges.is_empty() {
-            self.cpu.drop_code();
-            if let Some(jit) = self.jit.as_mut() {
-                for &(phys, len) in &self.dirty_ram_ranges {
+            for &(phys, len) in &self.dirty_ram_ranges {
+                self.cpu.invalidate_code_range(MAIN_RAM_BASE, MAIN_RAM_SIZE as u32, phys, len);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(jit) = self.jit.as_mut() {
                     jit.invalidate_range(phys, len);
                 }
             }
@@ -1134,17 +1150,21 @@ impl Machine {
                     g2_pending_len: &mut self.g2_pending_len,
                     watch: None,
                 };
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(jit) = self.jit.as_mut() {
                     let until = self.cpu.cycles.wrapping_add(chunk);
                     jit.run(&mut self.cpu, &mut bus, until);
                 } else {
                     self.cpu.run(&mut bus, chunk);
                 }
+                #[cfg(target_arch = "wasm32")]
+                self.cpu.run(&mut bus, chunk);
             }
             if !self.dirty_ram_ranges.is_empty() {
-                self.cpu.drop_code();
-                if let Some(jit) = self.jit.as_mut() {
-                    for &(phys, len) in &self.dirty_ram_ranges {
+                for &(phys, len) in &self.dirty_ram_ranges {
+                    self.cpu.invalidate_code_range(MAIN_RAM_BASE, MAIN_RAM_SIZE as u32, phys, len);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(jit) = self.jit.as_mut() {
                         jit.invalidate_range(phys, len);
                     }
                 }
@@ -1916,8 +1936,12 @@ impl forge_sh4::Bus for SystemBus<'_> {
         !self.dirty_ram_ranges.is_empty()
     }
 
+    #[inline(always)]
     fn on_pc_hook(&mut self, pc: u32, cpu: &mut Sh4) -> bool {
-        if self.external_bios.is_some() {
+        // Fast range filter: all HLE BIOS syscall vectors & stubs reside in
+        // 0x8C00_0000..0x8C00_2000 (P0/P1/P2 mirror). Skipping out-of-range
+        // PCs here avoids the trait/match dispatch on every block entry.
+        if (pc & 0x1FFF_E000) != 0x0C00_0000 || self.external_bios.is_some() {
             return false;
         }
         if let Some(syscall) = self.bios.match_syscall(pc) {

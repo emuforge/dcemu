@@ -143,6 +143,11 @@ pub struct Machine {
     holly_events: Vec<HollyEvent>,
     /// Scratch list of `(phys_addr, byte_len)` Main RAM ranges dirtied during a CPU slice.
     dirty_ram_ranges: Vec<(u32, u32)>,
+    /// Shadow of SH-4 DMAC channel 2 `SAR2` kept in sync via `on_dmac_trigger`
+    /// so `SB_C2DST` transfers execute in strict FIFO order relative to Store Queue bursts.
+    dmac2_sar: u32,
+    /// Whether one or more CH2 DMAs completed during the active CPU slice.
+    dmac2_completed: bool,
 }
 
 impl Machine {
@@ -192,6 +197,8 @@ impl Machine {
             cdda_scratch: Vec::with_capacity(2048),
             holly_events: Vec::with_capacity(8),
             dirty_ram_ranges: Vec::with_capacity(16),
+            dmac2_sar: 0,
+            dmac2_completed: false,
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -298,6 +305,8 @@ impl Machine {
             cdda_scratch: Vec::with_capacity(2048),
             holly_events: Vec::with_capacity(8),
             dirty_ram_ranges: Vec::with_capacity(16),
+            dmac2_sar: self.dmac2_sar,
+            dmac2_completed: self.dmac2_completed,
         }
     }
 
@@ -625,6 +634,13 @@ impl Machine {
 
     /// Executes any queued HOLLY DMA / soft-reset events after a CPU slice.
     fn service_holly_events(&mut self) {
+        if self.dmac2_completed {
+            self.cpu.onchip.dmac[2].sar = self.dmac2_sar;
+            self.cpu.onchip.dmac[2].dmatcr = 0;
+            self.cpu.onchip.dmac[2].chcr |= 2; // TE (Transfer End)
+            self.dmac2_completed = false;
+        }
+
         self.holly_events.clear();
         self.holly.drain_events(&mut self.holly_events);
         if self.holly_events.is_empty() {
@@ -862,49 +878,15 @@ impl Machine {
     }
 
     fn write_area4_or_vram_burst(&mut self, phys: u32, pkt: &[u8; 32]) {
-        // Area 4 mirrors bit 25 (0x1200_0000..=0x13FF_FFFF mirrors 0x1000_0000..=0x11FF_FFFF).
-        let p = phys & PHYS_MASK;
-        if (0x1000_0000..=0x13FF_FFFF).contains(&p) {
-            let a4 = p & !0x0200_0000;
-            if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&a4) {
-                self.pvr.submit_ta_packet(pkt, &mut self.holly.irq);
-                self.telemetry.ta_packets += 1;
-            } else if (TA_YUV_FIFO_BASE..=TA_YUV_FIFO_END).contains(&a4) {
-                self.pvr.submit_yuv_packet(pkt, &mut self.holly.irq);
-                self.telemetry.yuv_packets += 1;
-            } else if (TA_TEX_BASE..=0x117F_FFFF).contains(&a4) {
-                self.pvr.write_ta_texture_burst(a4 - TA_TEX_BASE, pkt, self.holly.sb_lmmode0);
-            } else if (0x1180_0000..=TA_TEX_END).contains(&a4) {
-                self.pvr.write_ta_texture_burst(a4 - 0x1180_0000, pkt, self.holly.sb_lmmode1);
-            }
-            return;
-        }
-        if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
-            for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
-                vram_write_u32_64(
-                    &mut self.pvr.vram,
-                    p.wrapping_add((i as u32) * 4),
-                    u32::from_le_bytes(*chunk),
-                );
-            }
-            let low = ((p & 0x007F_FFFF) >> 1) & 0x003F_FFFC;
-            self.pvr.dirty.mark_dirty_64(p, 32);
-            self.pvr.backend.on_vram_write(low, 20);
-            self.pvr.backend.on_vram_write(0x0040_0000 | low, 20);
-        } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p)
-            || (0x0700_0000..=0x07FF_FFFF).contains(&p)
-        {
-            for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
-                vram_write_u32_32(
-                    &mut self.pvr.vram,
-                    p.wrapping_add((i as u32) * 4),
-                    u32::from_le_bytes(*chunk),
-                );
-            }
-            let off32 = p & 0x007F_FFFF;
-            self.pvr.dirty.mark_dirty_32(off32, 32);
-            self.pvr.backend.on_vram_write(off32, 32);
-        }
+        write_area4_or_vram_burst_with(
+            &mut self.pvr,
+            self.holly.sb_lmmode0,
+            self.holly.sb_lmmode1,
+            &mut self.holly.irq,
+            &mut self.telemetry,
+            phys,
+            pkt,
+        );
     }
 
     /// Returns the number of SH-4 CPU cycles per video frame for the active broadcast mode.
@@ -947,6 +929,7 @@ impl Machine {
         let irq_vec = self.cpu.vbr.wrapping_add(0x600);
         let prev_pc = self.cpu.pc;
         self.dirty_ram_ranges.clear();
+        self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
         {
             let mut bus = SystemBus {
                 ram: &mut self.ram,
@@ -961,6 +944,8 @@ impl Machine {
                 ta_word_buf: &mut self.ta_word_buf,
                 ta_word_len: &mut self.ta_word_len,
                 dirty_ram_ranges: &mut self.dirty_ram_ranges,
+                dmac2_sar: &mut self.dmac2_sar,
+                dmac2_completed: &mut self.dmac2_completed,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -988,6 +973,7 @@ impl Machine {
         while self.cpu.cycles < target {
             let chunk = SLICE.min(target - self.cpu.cycles);
             self.dirty_ram_ranges.clear();
+            self.dmac2_sar = self.cpu.onchip.dmac[2].sar;
             {
                 let mut bus = SystemBus {
                     ram: &mut self.ram,
@@ -1002,6 +988,8 @@ impl Machine {
                     ta_word_buf: &mut self.ta_word_buf,
                     ta_word_len: &mut self.ta_word_len,
                     dirty_ram_ranges: &mut self.dirty_ram_ranges,
+                    dmac2_sar: &mut self.dmac2_sar,
+                    dmac2_completed: &mut self.dmac2_completed,
                     watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
@@ -1087,6 +1075,50 @@ impl Stateful for Machine {
     }
 }
 
+fn write_area4_or_vram_burst_with(
+    pvr: &mut Pvr,
+    lmmode0: u32,
+    lmmode1: u32,
+    irqs: &mut dyn IrqController,
+    telemetry: &mut MachineTelemetry,
+    phys: u32,
+    pkt: &[u8; 32],
+) {
+    // Area 4 mirrors bit 25 (0x1200_0000..=0x13FF_FFFF mirrors 0x1000_0000..=0x11FF_FFFF).
+    let p = phys & PHYS_MASK;
+    if (0x1000_0000..=0x13FF_FFFF).contains(&p) {
+        let a4 = p & !0x0200_0000;
+        if (TA_POLY_FIFO_BASE..=TA_POLY_FIFO_END).contains(&a4) {
+            pvr.submit_ta_packet(pkt, irqs);
+            telemetry.ta_packets += 1;
+        } else if (TA_YUV_FIFO_BASE..=TA_YUV_FIFO_END).contains(&a4) {
+            pvr.submit_yuv_packet(pkt, irqs);
+            telemetry.yuv_packets += 1;
+        } else if (TA_TEX_BASE..=0x117F_FFFF).contains(&a4) {
+            pvr.write_ta_texture_burst(a4 - TA_TEX_BASE, pkt, lmmode0);
+        } else if (0x1180_0000..=TA_TEX_END).contains(&a4) {
+            pvr.write_ta_texture_burst(a4 - 0x1180_0000, pkt, lmmode1);
+        }
+        return;
+    }
+    if (VRAM_64_BASE..=VRAM_64_END).contains(&p) || (0x0600_0000..=0x06FF_FFFF).contains(&p) {
+        for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
+            vram_write_u32_64(&mut pvr.vram, p.wrapping_add((i as u32) * 4), u32::from_le_bytes(*chunk));
+        }
+        let low = ((p & 0x007F_FFFF) >> 1) & 0x003F_FFFC;
+        pvr.dirty.mark_dirty_64(p, 32);
+        pvr.backend.on_vram_write(low, 20);
+        pvr.backend.on_vram_write(0x0040_0000 | low, 20);
+    } else if (VRAM_32_BASE..=VRAM_32_END).contains(&p) || (0x0700_0000..=0x07FF_FFFF).contains(&p) {
+        for (i, chunk) in pkt.as_chunks::<4>().0.iter().enumerate() {
+            vram_write_u32_32(&mut pvr.vram, p.wrapping_add((i as u32) * 4), u32::from_le_bytes(*chunk));
+        }
+        let off32 = p & 0x007F_FFFF;
+        pvr.dirty.mark_dirty_32(off32, 32);
+        pvr.backend.on_vram_write(off32, 32);
+    }
+}
+
 /// Disjoint borrow view implementing [`forge_sh4::Bus`] over all Dreamcast
 /// memory regions and hardware registers.
 struct SystemBus<'a> {
@@ -1102,6 +1134,8 @@ struct SystemBus<'a> {
     ta_word_buf: &'a mut [u8; 32],
     ta_word_len: &'a mut usize,
     dirty_ram_ranges: &'a mut Vec<(u32, u32)>,
+    dmac2_sar: &'a mut u32,
+    dmac2_completed: &'a mut bool,
     watch: Option<&'a mut BusWatch>,
 }
 
@@ -1249,7 +1283,42 @@ impl SystemBus<'_> {
                     w.port_writes.push((p & !3, val, size as u8));
                 }
             }
-            self.holly.write_u32(p & !3, val);
+            let reg = p & !3;
+            if reg == 0x005F_6808 && (val & 1) != 0 {
+                // Execute CH2 DMA bursts immediately in strict FIFO order and raise
+                // completion IRQs directly into HOLLY so queued Kamui2 CH2 DMA chains
+                // finish before subsequent main-thread Store Queue TA writes.
+                let src = *self.dmac2_sar;
+                let dst_p = self.holly.sb_c2dstat & PHYS_MASK;
+                let byte_len = (self.holly.sb_c2dlen as usize) & !31;
+                let ram_mask = MAIN_RAM_SIZE - 1;
+                let lmmode0 = self.holly.sb_lmmode0;
+                let lmmode1 = self.holly.sb_lmmode1;
+                let mut off = 0usize;
+                while off < byte_len {
+                    let mut pkt = [0u8; 32];
+                    for (j, b) in pkt.iter_mut().enumerate() {
+                        *b = self.ram[(src as usize + off + j) & ram_mask];
+                    }
+                    write_area4_or_vram_burst_with(
+                        self.pvr,
+                        lmmode0,
+                        lmmode1,
+                        &mut self.holly.irq,
+                        self.telemetry,
+                        dst_p.wrapping_add(off as u32),
+                        &pkt,
+                    );
+                    off += 32;
+                }
+                *self.dmac2_sar = src.wrapping_add(byte_len as u32);
+                *self.dmac2_completed = true;
+                self.holly.sb_c2dst = 0;
+                self.holly.irq.raise_normal(istnrm::PVR_CH2_DMA_DONE);
+                self.telemetry.ch2_dmas += 1;
+                return;
+            }
+            self.holly.write_u32(reg, val);
             return;
         }
         if (GDROM_BASE..=GDROM_END).contains(&p) {
@@ -1614,6 +1683,12 @@ impl forge_sh4::Bus for SystemBus<'_> {
         false
     }
 
+    fn on_dmac_trigger(&mut self, ch: usize, cpu: &mut Sh4, _at: u64) {
+        if ch == 2 {
+            *self.dmac2_sar = cpu.onchip.dmac[2].sar;
+        }
+    }
+
     fn scif_tx(&mut self, byte: u8) {
         if self.telemetry.scif_output.len() < 4096 {
             self.telemetry.scif_output.push(byte as char);
@@ -1729,5 +1804,50 @@ mod tests {
         machine.service_holly_events();
         assert_eq!(machine.pvr.read_reg(reg_offset::SPG_TRIGGER_POS), 0);
         assert_eq!(machine.holly.irq.istnrm & istnrm::HBLANK_IN, 0);
+    }
+
+    #[test]
+    fn ch2_dma_executes_immediately_in_fifo_order_before_store_queue_burst() {
+        use forge_sh4::Bus;
+
+        let mut machine = Machine::new_software(PowerOn::default());
+        // Prepare a 64-byte Translucent list (Global + End-of-List) at Main RAM 0x0002_0000.
+        write_slice_le(&mut machine.ram, 0x20000, 4, 0x828C_0002); // ParaType=4, ListType=2 (Translucent)
+        write_slice_le(&mut machine.ram, 0x20020, 4, 0x0000_0000); // ParaType=0 (End of List)
+
+        // Program DMAC Ch2 SAR2 + HOLLY SB_C2DSTAT/SB_C2DLEN and start CH2 DMA via SystemBus,
+        // then immediately submit an Opaque Sprite Global via Store Queue in the same slice.
+        machine.dmac2_sar = 0x8C02_0000;
+        let mut bus = SystemBus {
+            ram: &mut machine.ram,
+            holly: &mut machine.holly,
+            pvr: &mut machine.pvr,
+            aica: &mut machine.aica,
+            gdrom: &mut machine.gdrom,
+            bios: &mut machine.bios,
+            extras: &mut machine.extras,
+            external_bios: None,
+            telemetry: &mut machine.telemetry,
+            ta_word_buf: &mut machine.ta_word_buf,
+            ta_word_len: &mut machine.ta_word_len,
+            dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+            dmac2_sar: &mut machine.dmac2_sar,
+            dmac2_completed: &mut machine.dmac2_completed,
+            watch: None,
+        };
+        bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
+        bus.write_u32(0x005F_6804, 0x40, 1); // SB_C2DLEN = 64 bytes
+        bus.write_u32(0x005F_6808, 1, 2); // SB_C2DST = 1
+
+        let mut opaque_sq = [0u8; 32];
+        opaque_sq[0..4].copy_from_slice(&0xA082_0000u32.to_le_bytes()); // Opaque Sprite Global
+        bus.store_queue_burst(0x1000_0000, &opaque_sq, 10);
+
+        // CH2 DMA must have completed before the SQ burst, raising TA_TRANS_DONE (not TA_OPAQUE_DONE).
+        assert_ne!(machine.holly.irq.istnrm & istnrm::PVR_CH2_DMA_DONE, 0);
+        assert_ne!(machine.holly.irq.istnrm & istnrm::TA_TRANS_DONE, 0);
+        assert_eq!(machine.holly.irq.istnrm & istnrm::TA_OPAQUE_DONE, 0);
+        assert_eq!(machine.holly.sb_c2dst, 0);
+        assert_eq!(machine.dmac2_sar, 0x8C02_0040);
     }
 }

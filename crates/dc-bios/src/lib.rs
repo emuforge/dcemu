@@ -87,9 +87,20 @@ impl Default for Bios {
 
 impl Bios {
     /// Builds a clean 2 MiB HLE BIOS ROM image with zero proprietary Sega bytes.
+    ///
+    /// Fills the non-font region (`0x0000_0000..0x0010_0000`) with clean-room
+    /// SH-4 `NOP` opcodes (`0x0009` little-endian, `0x0009_0009` per `u32`,
+    /// bit 0 == 1) rather than zeros so accidental NULL-offset reads into BIOS
+    /// ROM see non-zero valid SH-4 instructions, while leaving the font region
+    /// (`0x0010_0000..0x0020_0000`) untouched.
     #[must_use]
     pub fn new() -> Self {
+        const NON_FONT_BIOS_END: usize = 0x0010_0000;
         let mut rom = vec![0u8; BIOS_SIZE];
+        for pair in rom[..NON_FONT_BIOS_END].chunks_exact_mut(2) {
+            pair[0] = 0x09;
+            pair[1] = 0x00;
+        }
         font::populate_clean_font(&mut rom);
         Self {
             rom,
@@ -1927,5 +1938,23 @@ mod tests {
         assert_eq!(&combined[2..12], b"HDR-0115  ");
         let payload_crc = u16::from_le_bytes([combined[112], combined[113]]);
         assert_eq!(payload_crc, flash_init::flash_crc16(&combined[2..112]));
+    }
+
+    #[test]
+    fn hle_bios_rom_fills_non_font_region_with_sh4_nop() {
+        let bios = Bios::new();
+        let rom = bios.rom();
+        assert_eq!(rom.len(), BIOS_SIZE);
+
+        // Non-font region 0x0000_0000..0x0010_0000 is filled with SH-4 NOP (0x0009 LE).
+        for chunk in rom[..0x0010_0000].chunks_exact(4) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert_eq!(word, 0x0009_0009);
+            assert_eq!(word & 1, 1);
+        }
+        // Font header gap 0x0010_0000..0x0010_0020 stays zero and font table is intact.
+        assert!(rom[0x0010_0000..BIOS_FONT_ROM_OFFSET].iter().all(|&b| b == 0));
+        let a_off = BIOS_FONT_ROM_OFFSET + ((b'A' - 0x20) as usize) * HALF_WIDTH_GLYPH_BYTES;
+        assert!(rom[a_off..a_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
     }
 }

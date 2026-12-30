@@ -118,6 +118,12 @@ be toggled live from the settings menu:
 
 - **Linux (`x86_64` / `aarch64`):** Native Vulkan with DMA-BUF / external-memory zero-copy
   presentation and native SH-4 + ARMv3 JITs.
+- **WebAssembly (`wasm32`):** Zero-import browser core (`dcemu.wasm` + `dcemu-gpu.mjs`) streaming
+  `.chd`/`.gdi`/`.cdi`/`.cue`/`.iso` images on demand via `openFiles()`, using WebGPU (primary,
+  with per-pixel OIT, `depth32float-stencil8`, hardware stencil modifier volumes, `1x..=8x` scale,
+  FXAA, AF, and VMU LCD overlay) or WebGL2 (fallback, with `EXT_clip_control` `[0, 1]` depth
+  precision, painter-sorted translucency, and VMU LCD overlay), and portable `DCEM` savestates +
+  Port A/B VMU flash cards.
 - **Windows (`x86_64` MSVC):** Static-CRT (`+crt-static`) standalone binary and DLLs with native
   Win64 SH-4 + ARMv3 JITs and Vulkan.
 - **macOS (`arm64` Apple Silicon):** Signed `.app` bundle with bundled `libMoltenVK.dylib`,

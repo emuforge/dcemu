@@ -25,6 +25,8 @@ forge-libretro = { git = "https://github.com/emuforge/forge", rev = "b70174f32f2
 forge-sh4 = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 forge-sh4-jit = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 
 ash = "0.38.0"
 log = "0.4.29"
@@ -35,6 +37,7 @@ sha1 = "0.10"
 dc-bus = { path = "crates/dc-bus" }
 dc-holly = { path = "crates/dc-holly" }
 dc-pvr = { path = "crates/dc-pvr" }
+dc-pvr-packet = { path = "crates/dc-pvr-packet" }
 dc-pvr-vk = { path = "crates/dc-pvr-vk" }
 dc-aica = { path = "crates/dc-aica" }
 dc-maple = { path = "crates/dc-maple" }
@@ -76,3 +79,5 @@ forge-libretro = { path = "../forge/crates/forge-libretro" }
 forge-sh4 = { path = "../forge/crates/forge-sh4" }
 forge-sh4-jit = { path = "../forge/crates/forge-sh4-jit" }
 forge-state = { path = "../forge/crates/forge-state" }
+forge-wasm = { path = "../forge/crates/forge-wasm" }
+forge-wasm-compare = { path = "../forge/crates/forge-wasm-compare" }

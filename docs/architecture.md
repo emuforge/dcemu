@@ -15,6 +15,7 @@ contract layer, and one versioned `forge-state` savestate format.
 | `crates/dc-bus` | Frozen hardware contracts: memory map, clocks, IRQs, DMA, traits, config, extra plug points | `forge-state` |
 | `crates/dc-holly` | HOLLY ASIC, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM | `dc-bus`, `forge-state` |
 | `crates/dc-pvr` | PowerVR2 CLX2 registers, 8 MiB VRAM (64/32-bit), YUV converter, SPG timing, TA parser, texture decoders, 1x software TBDR | `dc-bus`, `forge-state` |
+| `crates/dc-pvr-packet` | Zero-import `"PVR2"` binary GPU command-packet PowerVR2 backend (`#![forbid(unsafe_code)]`) for WebAssembly WebGPU / WebGL2 hosts | `dc-bus`, `dc-pvr` |
 | `crates/dc-pvr-vk` | Vulkan 1.1 hardware PowerVR2 backend (per-pixel OIT, `1x..=8x` scale, FXAA, AF, 2-in-flight async, lazy VRAM writeback, Linux DMA-BUF / external memory, pictures that Android and macOS show from where they are, by `forge-gpu-picture`) | `dc-bus`, `dc-pvr`, `ash` |
 | `crates/dc-aica` | Yamaha AICA 64-ch PCM/ADPCM, ADSR EG, LFO, 128-step DSP, 2 MiB Wave RAM, RTC, ARM7DI | `dc-bus`, `forge-arm7tdmi`, `forge-state` |
 | `crates/dc-maple` | Maple Bus host, 4-port controllers, VMU (128 KiB flash + 48x32 LCD), Puru Puru rumble, Light Gun, Keyboard, Mouse | `dc-bus`, `forge-state` |
@@ -27,6 +28,8 @@ contract layer, and one versioned `forge-state` savestate format.
 | `apps/dcemu-libretro` | Dual-export `forge-libretro` (`retro_*`) + `forge-c` (`emuforge_*`) live core with `LiveFrameGate` pacing | `dcemu`, `forge-libretro`, `forge-c` |
 | `apps/dcemu-dev` | Headless developer CLI (`info`, `run`, `reload`) + opt-in `firmware` feature (`forge-firmware`) | `dc-core`, `dc-pvr-vk`, `extras/*`, optional `forge-firmware` |
 | `apps/dcemu-lab` | Unattended compatibility sweep and identification CLI (runs pure core with zero extras) | `dc-core`, `forge-lab`, `forge-sweep` |
+| `apps/dcemu-wasm` | Zero-import `wasm32-unknown-unknown` (`+simd128`) core (`dcemu.wasm`) and WebGPU / WebGL2 `"PVR2"` hardware renderer (`dcemu-gpu.mjs`) | `dcemu`, `forge-wasm` |
+| `apps/dcemu-wasm-compare` | Headless programmatic WASM-path visual & performance compare lab (`VulkanPvrBackend` vs `"PVR2"` + literal `dcemu-gpu.mjs` WGSL shaders on `wgpu`) | `dc-core`, `dc-pvr-vk`, `dc-pvr-packet`, `forge-wasm-compare`, `wgpu` |
 
 ## Clocks and timing
 
@@ -76,6 +79,7 @@ scanline loop:
 | SH-4 <-> AICA | `0x0070_0000` regs, `0x0071_0000` RTC, `0x0080_0000` 2 MiB Wave RAM + G2 AICA DMA -> `ISTEXT::AICA` |
 | SH-4 <-> `dc-bios` | `on_pc_hook` interception on `0x8C00_00B0..=0x8C00_00E0` syscall vectors, `0x8C00_1000..=0x8C00_10F0` stubs, and 2 MiB BIOS ROM |
 | `apps/dcemu` <-> `dc-pvr-vk` | `PvrBackend::as_any_mut` downcast for Linux DMA-BUF (`Screen::dmabuf_push`) / external-memory (`Screen::share`) and for Android and macOS pictures (`present_picture`, shown by `forge_app::gpu_picture`), with direct `read_frame_rgba_into` CPU fallback |
+| `apps/dcemu` (`wasm32`) <-> `dc-pvr-packet` | Synchronous `Pace::Steps` console emitting `"PVR2"` GPU command packets (`Screen::gpu_packet`, plus optional VMU LCD overlay payloads and `gpu_feedback` full-sync) consumed by `apps/dcemu-wasm/dcemu-gpu.mjs` |
 
 ## Live core (`Pace::Own`) and libretro pacing
 

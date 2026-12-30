@@ -38,10 +38,14 @@ extras behind default-on Cargo features of `apps/dcemu` (and `apps/dcemu-libretr
   reload, `Keyboard` 6-key rollover HID passthrough, and `Mouse` relative delta passthrough),
   Puru Puru rumble pack support, Dreamcast mobile touch controls, and 128 KiB VMU flash images
   persisted outside savestates so loading a savestate never overwrites player saves.
-- **Versioned savestates and front ends:** `forge-state` sectioned states across 10 slots,
-  standalone app (`dcemu` on Linux, Windows MSVC `+crt-static`, macOS `.app`, Android APK),
-  `forge-c` v0.2/v0.5 shared library (`dcemu-core`), dual-export libretro core (`dcemu-libretro`
-  with `dcemu_libretro.info`), developer CLI (`dcemu-dev`), and unattended lab (`dcemu-lab`).
+- **Versioned savestates and front ends:** `forge-state` sectioned states across 10 slots
+  (portable between native and WebAssembly builds), standalone app (`dcemu` on Linux, Windows
+  MSVC `+crt-static`, macOS `.app`, Android APK), WebAssembly browser core (`dcemu-wasm` with
+  zero host imports, streaming `openFiles()`, persistent Port A/B VMU cards, and WebGPU/WebGL2
+  `"PVR2"` hardware rendering including `1x..=8x` scale, FXAA, AF, OIT, and crisp VMU LCD
+  overlay compositing), `forge-c` v0.2/v0.5 shared library (`dcemu-core`), dual-export libretro
+  core (`dcemu-libretro` with `dcemu_libretro.info`), developer CLI (`dcemu-dev`), and unattended
+  lab (`dcemu-lab`).
 
 ## Optional extras (zero-cost when Off)
 

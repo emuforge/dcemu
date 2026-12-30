@@ -180,6 +180,29 @@ forge-libretro-check /path/to/staged/dcemu_libretro.so path/to/game.cue \
   --frames 240 --picture /tmp/libretro.png --live
 ```
 
+## WebAssembly build and compare lab (`dcemu-wasm` / `dcemu-wasm-compare`)
+
+Build and smoke-test the zero-import `wasm32-unknown-unknown` (`+simd128`) core and `dcemu-gpu.mjs`
+WebGPU/WebGL2 renderer bundle:
+
+```
+../forge/release/build-wasm.sh .
+```
+
+To drive the staged browser build locally over HTTP:
+
+```
+../forge/tools/wasm-gpu-demo.sh . 8088
+```
+
+To compare the `"PVR2"` packet backend and literal WGSL shaders from `apps/dcemu-wasm/dcemu-gpu.mjs`
+programmatically against desktop `VulkanPvrBackend` (computing per-frame PSNR/MAE and saving
+3-panel diff triptychs on regressions):
+
+```
+cargo run --release -p dcemu-wasm-compare -- --frames 1200 --scale 1 path/to/game.chd
+```
+
 ## External SH-4 instruction tests (`SingleStepTests/sh4`)
 
 `forge-sh4` and `forge-sh4-jit` include ignored integration tests that run external

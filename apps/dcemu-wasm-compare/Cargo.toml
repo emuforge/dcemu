@@ -1,0 +1,23 @@
+[package]
+name = "dcemu-wasm-compare"
+description = "Headless programmatic WASM-path compare lab: runs the browser dcemu-gpu.mjs WGSL shaders via wgpu against desktop dc-pvr-vk."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dc-bus.workspace = true
+dc-core.workspace = true
+dc-pvr.workspace = true
+dc-pvr-packet.workspace = true
+dc-pvr-vk.workspace = true
+forge-wasm-compare.workspace = true
+pollster = "0.4"
+wgpu = "25.0"

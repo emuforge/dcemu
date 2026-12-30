@@ -18,7 +18,7 @@ Top-level container tag: `DCEM` (version `6`, backwards-compatible load for `v1`
 | `AICA` | `4` | `dc-aica` | 2 MiB AICA Wave RAM, embedded ARM7DI (`forge-arm7tdmi`), 64 channel slots and latched `keyed_on` states (`v2`), common/timer registers, 128-step DSP RAM/registers, reset latch, `VREG` (`0x2C00[9:8]`, `v4`), RTC, audio cycle accumulator, queued CD-DA stereo samples (`v3`) |
 | `MAPL` | `2` | `dc-maple` | Transient controller/mouse/lightgun/keyboard inputs, 48x32 VMU LCD bitmaps and multi-phase `BWRITE` staging buffer, Puru Puru rumble state and decay timers, light gun latch (explicitly excludes persistent 128 KiB VMU flash) |
 | `GDRM` | `1` | `dc-gdrom` | ATA/SPI status, error, byte count, packet transfer state, lid-open timer, CD-DA playback cursor |
-| `BIOS` | `3` | `dc-bios` | Font lock flag, HLE syscall counter, GDC command server and streaming transfer cursor (`v3`, backwards-compatible load for `v2`), menu/reboot flags |
+| `BIOS` | `4` | `dc-bios` | Font lock flag, HLE syscall counter, GDC command server, streaming transfer cursor (`v3`), queued `PIOREAD`/`DMAREAD` command (`v4`, backwards-compatible load for `v2`..`v3`), menu/reboot flags |
 | (`u64` + tail) | `6` | `dc-core` | `frame_count`, deferred CH2 DMA IRQs (`v2`), direct TA word staging buffer, DMAC2 shadow state, resolved `broadcast` mode (`v3`), resolved `cable` type (`v4`), deferred Maple DMA completion (`v5`), deferred G2 DMA completions (`v6`) |
 
 ## Commandment 6: VMU flash separation

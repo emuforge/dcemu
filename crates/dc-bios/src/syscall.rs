@@ -112,6 +112,20 @@ pub enum CddaCommand {
     Stop,
 }
 
+/// Deferred `PIOREAD` / `DMAREAD` command queued by `GDCCMD_REQ_CMD` (`r7 = 0`)
+/// and executed when the caller pumps `GDCCMD_EXEC_SERVER` (`r7 = 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingGdcRead {
+    /// Starting Frame Address Data (`params[0]`).
+    pub fad: u32,
+    /// Number of sectors to transfer (`params[1]`).
+    pub count: u32,
+    /// Destination guest virtual or physical buffer address (`params[2]`).
+    pub dst_va: u32,
+    /// True for `DMAREAD`, false for `PIOREAD`.
+    pub is_dma: bool,
+}
+
 /// GD-ROM BIOS HLE command server state (`0x8C00_00BC`, `r6 == 0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GdcState {
@@ -160,6 +174,8 @@ pub struct GdcState {
     /// Sectors already written within an in-progress `PIOREAD`/`DMAREAD`/`READ`
     /// command before a guest SH-4 TLB miss.
     pub read_progress: u32,
+    /// Queued `PIOREAD` / `DMAREAD` command waiting for `GDCCMD_EXEC_SERVER` (`r7 = 2`).
+    pub pending_read: Option<PendingGdcRead>,
     /// Transient CD-DA action drained by `dc-core` right after syscall dispatch.
     pub pending_cdda: Option<CddaCommand>,
     /// Transient `(callback_pc, param)` tail-call drained by `dc-core` on `EXEC_SERVER`.
@@ -198,6 +214,7 @@ impl GdcState {
             stream_last_chunk: 0,
             stream_chunk_progress: 0,
             read_progress: 0,
+            pending_read: None,
             pending_cdda: None,
             pending_pio_callback: None,
         }
@@ -228,6 +245,7 @@ impl Stateful for GdcState {
         self.stream_chunk_progress.state(io);
         self.read_progress.state(io);
         if io.loading() {
+            self.pending_read = None;
             self.pending_cdda = None;
             self.pending_pio_callback = None;
         }
@@ -719,73 +737,23 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             bios.gdc.stream_total_bytes = 0;
             bios.gdc.stream_last_chunk = 0;
             bios.gdc.stream_chunk_progress = 0;
+            bios.gdc.pending_read = None;
+            bios.gdc.read_progress = 0;
 
             match cmd {
                 gdc_cmd::PIOREAD | gdc_cmd::DMAREAD => {
-                    let fad = p0;
-                    let count = p1;
-                    let dst_va = p2;
-                    let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
-                    let is_dma = cmd == gdc_cmd::DMAREAD;
-                    // G1 GD-DMA targets physical Main RAM, VRAM (0x0400_0000 / 0x0500_0000),
-                    // or AICA Wave RAM (0x0080_0000) directly even with MMUCR.AT=1
-                    // (e.g. Ikaruga/Rez RAM reads and WinCE Rainbow Six VRAM textures).
-                    let direct_phys = direct_dma_phys_addr(is_dma, dst_va);
-
-                    let mut ok = false;
-                    let start_sec = bios.gdc.read_progress.min(count);
-                    if ctx.disc.is_some() {
-                        ok = true;
-                        let mut raw = [0u8; 2352];
-                        let mut user = [0u8; 2048];
-                        for i in start_sec..count {
-                            let read_res = if sec_size == 2352 {
-                                ctx.disc
-                                    .as_deref_mut()
-                                    .expect("disc checked")
-                                    .read_sector_raw(fad + i, &mut raw)
-                            } else {
-                                ctx.disc
-                                    .as_deref_mut()
-                                    .expect("disc checked")
-                                    .read_sector_data(fad + i, &mut user)
-                            };
-                            if read_res.is_err() {
-                                ok = false;
-                                break;
-                            }
-                            let slice: &[u8] = if sec_size == 2352 { &raw } else { &user };
-                            if let Some(base_phys) = direct_phys {
-                                let dst_phys =
-                                    base_phys.wrapping_add(i.wrapping_mul(sec_size as u32));
-                                if !ctx.write_phys_bytes(dst_phys, slice) {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                let cur_va = dst_va.wrapping_add(i.wrapping_mul(sec_size as u32));
-                                match ctx.write_guest_bytes(cur_va, slice) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        ok = false;
-                                        break;
-                                    }
-                                    Err(()) => {
-                                        // Preserve progress so retries resume at sector `i`
-                                        // instead of thrashing the 64-entry SH-4 UTLB.
-                                        bios.gdc.read_progress = i;
-                                        return 0;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    bios.gdc.read_progress = 0;
-                    if ok {
-                        bios.gdc.last_bytes_transferred = count.saturating_mul(sec_size as u32);
-                        bios.gdc.current_fad = fad.wrapping_add(count);
-                    }
-                    bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
+                    // On real Dreamcast BIOS, GDCCMD_REQ_CMD only queues PIOREAD/DMAREAD
+                    // without touching the guest buffer yet; actual sector transfers run
+                    // when the caller pumps GDCCMD_EXEC_SERVER (r7 = 2). Titles such as
+                    // Rush Rush Rally Racing write completion sentinels (0x55AA_AAAA) into
+                    // the destination buffer right after REQ_CMD returns.
+                    bios.gdc.pending_read = Some(PendingGdcRead {
+                        fad: p0,
+                        count: p1,
+                        dst_va: p2,
+                        is_dma: cmd == gdc_cmd::DMAREAD,
+                    });
+                    bios.gdc.last_cmd_status = 1; // BUSY until EXEC_SERVER executes it
                 }
                 gdc_cmd::READ
                 | gdc_cmd::PIOREAD_STREAM
@@ -1056,8 +1024,71 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             }
         }
         2 => {
-            // GDCCMD_EXEC_SERVER (MAINLOOP): fire pending PIO completion callback
+            // GDCCMD_EXEC_SERVER (MAINLOOP): execute any queued PIOREAD/DMAREAD
+            // sector transfer, then fire any pending PIO completion callback
             // registered via SET_PIO_CALLBACK (r7=11) after REQ_PIO_TRANS (r7=12).
+            if let Some(req) = bios.gdc.pending_read {
+                let sec_size = if bios.gdc.sector_mode[2] == 2352 { 2352usize } else { 2048 };
+                // G1 GD-DMA targets physical Main RAM, VRAM (0x0400_0000 / 0x0500_0000),
+                // or AICA Wave RAM (0x0080_0000) directly even with MMUCR.AT=1
+                // (e.g. Ikaruga/Rez RAM reads and WinCE Rainbow Six VRAM textures).
+                let direct_phys = direct_dma_phys_addr(req.is_dma, req.dst_va);
+
+                let mut ok = false;
+                let start_sec = bios.gdc.read_progress.min(req.count);
+                if ctx.disc.is_some() {
+                    ok = true;
+                    let mut raw = [0u8; 2352];
+                    let mut user = [0u8; 2048];
+                    for i in start_sec..req.count {
+                        let read_res = if sec_size == 2352 {
+                            ctx.disc
+                                .as_deref_mut()
+                                .expect("disc checked")
+                                .read_sector_raw(req.fad + i, &mut raw)
+                        } else {
+                            ctx.disc
+                                .as_deref_mut()
+                                .expect("disc checked")
+                                .read_sector_data(req.fad + i, &mut user)
+                        };
+                        if read_res.is_err() {
+                            ok = false;
+                            break;
+                        }
+                        let slice: &[u8] = if sec_size == 2352 { &raw } else { &user };
+                        if let Some(base_phys) = direct_phys {
+                            let dst_phys = base_phys.wrapping_add(i.wrapping_mul(sec_size as u32));
+                            if !ctx.write_phys_bytes(dst_phys, slice) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            let cur_va = req.dst_va.wrapping_add(i.wrapping_mul(sec_size as u32));
+                            match ctx.write_guest_bytes(cur_va, slice) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    ok = false;
+                                    break;
+                                }
+                                Err(()) => {
+                                    // Preserve progress so retries resume at sector `i`
+                                    // instead of thrashing the 64-entry SH-4 UTLB.
+                                    bios.gdc.read_progress = i;
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                bios.gdc.pending_read = None;
+                bios.gdc.read_progress = 0;
+                if ok {
+                    bios.gdc.last_bytes_transferred = req.count.saturating_mul(sec_size as u32);
+                    bios.gdc.current_fad = req.fad.wrapping_add(req.count);
+                }
+                bios.gdc.last_cmd_status = if ok { 2 } else { -1 };
+            }
             if bios.gdc.pio_callback_pending && bios.gdc.pio_callback != 0 {
                 bios.gdc.pio_callback_pending = false;
                 bios.gdc.pending_pio_callback =
@@ -1142,6 +1173,7 @@ fn handle_gdc(bios: &mut Bios, ctx: &mut SyscallContext<'_>) -> u32 {
             // READ_ABORT
             bios.gdc.stream_active = false;
             bios.gdc.stream_chunk_progress = 0;
+            bios.gdc.pending_read = None;
             bios.gdc.read_progress = 0;
             bios.gdc.pio_callback_pending = false;
             bios.gdc.last_cmd_status = 0;

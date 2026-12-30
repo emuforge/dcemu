@@ -30,8 +30,8 @@ pub use font::{
     ROMFONT_LATIN1_OFFSET, ROMFONT_NONKANJI_OFFSET, ROMFONT_RAW_BYTES, jis_kuten_offset,
 };
 pub use syscall::{
-    CddaCommand, GdcState, SyscallContext, build_toc_408, dispatch_syscall, gdc_cmd,
-    install_hle_ram_vectors, stubs, vectors,
+    CddaCommand, GdcState, PendingGdcRead, SyscallContext, build_toc_408, dispatch_syscall,
+    gdc_cmd, install_hle_ram_vectors, stubs, vectors,
 };
 
 use dc_bus::config::{Broadcast, CableType, Language, Region};
@@ -166,13 +166,36 @@ impl BiosInterface for Bios {
 
 impl Stateful for Bios {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"BIOS", 3, |io, v| {
+        io.section(*b"BIOS", 4, |io, v| {
             self.font_locked.state(io);
             self.syscalls_handled.state(io);
             if v >= 3 {
                 self.gdc.state(io);
                 self.menu_exit_requested.state(io);
                 self.reboot_requested.state(io);
+                if v >= 4 {
+                    let mut has_pending = self.gdc.pending_read.is_some();
+                    has_pending.state(io);
+                    if has_pending {
+                        let mut req = self.gdc.pending_read.unwrap_or(PendingGdcRead {
+                            fad: 0,
+                            count: 0,
+                            dst_va: 0,
+                            is_dma: false,
+                        });
+                        req.fad.state(io);
+                        req.count.state(io);
+                        req.dst_va.state(io);
+                        req.is_dma.state(io);
+                        if io.loading() {
+                            self.gdc.pending_read = Some(req);
+                        }
+                    } else if io.loading() {
+                        self.gdc.pending_read = None;
+                    }
+                } else if io.loading() {
+                    self.gdc.pending_read = None;
+                }
             } else if v == 2 {
                 // Backwards-compatible load for v2 savestates prior to GdcState streaming fields.
                 self.gdc.next_cmd_id.state(io);
@@ -199,6 +222,7 @@ impl Stateful for Bios {
                     self.gdc.stream_last_chunk = 0;
                     self.gdc.stream_chunk_progress = 0;
                     self.gdc.read_progress = 0;
+                    self.gdc.pending_read = None;
                     self.gdc.pending_cdda = None;
                     self.gdc.pending_pio_callback = None;
                 }
@@ -460,8 +484,25 @@ mod tests {
         };
         bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(r[0], 1); // cmd id 1
+        // Pump GDCCMD_EXEC_SERVER (r7 = 2) to execute the queued PIOREAD.
+        r = [0u32; 16];
+        r[6] = 0;
+        r[7] = 2;
+        let mut ctx = SyscallContext {
+            r: &mut r,
+            pc: stubs::GDROM_MISC,
+            pr: 0x8C01_0014,
+            ram: &mut ram,
+            flash: &mut flash,
+            disc: Some(&mut disc),
+            translate_va: None,
+            tlb_fault: false,
+            raise_gdrom_dma_irq: false,
+            write_phys: None,
+        };
+        bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
         assert_eq!(&ram[0x30000..0x3000F], b"SEGA SEGAKATANA");
-        assert_eq!(bios.boundary_events.len(), 5);
+        assert_eq!(bios.boundary_events.len(), 6);
     }
 
     #[test]
@@ -1581,6 +1622,26 @@ mod tests {
         }
         assert_eq!(regs[0], 0, "interleaved REQ_CMD must return 0 while prior handle is unretired");
 
+        // Pump EXEC_SERVER (r7 = 2) so the queued DMAREAD completes.
+        regs = [0u32; 16];
+        regs[6] = 0;
+        regs[7] = 2; // EXEC_SERVER
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+
         // Polling GET_CMD_STAT(dma_id) must report COMPLETED (2) and retire it.
         regs = [0u32; 16];
         regs[4] = dma_id;
@@ -2036,5 +2097,103 @@ mod tests {
             0xCAFE_BABE,
             "custom IP.BIN Bootstrap 1/2 tail at 0x8C00_F400..0x8C01_0000 must stay intact"
         );
+    }
+
+    #[test]
+    fn gdc_pioread_defers_sector_copy_to_exec_server_past_post_req_sentinel() {
+        let mut bios = Bios::new();
+        let mut ram = vec![0u8; MAIN_RAM_SIZE];
+        let mut flash = vec![0xFFu8; FLASH_SIZE];
+        let mut disc = build_synthetic_disc("1ST_READ.BIN", "0799A10", &[0x09, 0x00, 0x0B, 0x00]);
+
+        // Enqueue PIOREAD of 1 sector (FAD 45150 -> 0x8C04_0000).
+        ram[0x02_0000..0x02_0004].copy_from_slice(&GD_HD_START_FAD.to_le_bytes());
+        ram[0x02_0004..0x02_0008].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x02_0008..0x02_000C].copy_from_slice(&0x8C04_0000u32.to_le_bytes());
+        let mut regs = [0u32; 16];
+        regs[4] = gdc_cmd::PIOREAD;
+        regs[5] = 0x8C02_0000;
+        regs[6] = 0;
+        regs[7] = 0; // REQ_CMD
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        let cmd_id = regs[0];
+        assert_eq!(cmd_id, 1);
+        assert!(bios.gdc.pending_read.is_some());
+        // REQ_CMD must NOT have copied sectors into guest RAM yet.
+        assert!(ram[0x04_0000..0x04_0800].iter().all(|&b| b == 0));
+
+        // Simulate Rush Rush Rally Racing writing 0x55AA_AAAA sentinel to sector end after REQ_CMD.
+        ram[0x04_07FC..0x04_0800].copy_from_slice(&0x55AA_AAAAu32.to_le_bytes());
+
+        // GET_CMD_STAT before EXEC_SERVER reports BUSY (1) without retiring the command.
+        regs = [0u32; 16];
+        regs[4] = cmd_id;
+        regs[5] = 0x8C02_0100;
+        regs[6] = 0;
+        regs[7] = 1; // GET_CMD_STAT
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            bios.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert_eq!(regs[0], 1, "queued PIOREAD must report BUSY before EXEC_SERVER");
+
+        // Verify BIOS v4 savestate preserves pending_read across reload.
+        let saved = dc_bus::state::save_bytes(&mut bios);
+        let mut restored = Bios::new();
+        dc_bus::state::load_bytes(&mut restored, saved).expect("load BIOS v4 state");
+        assert_eq!(restored.gdc.pending_read, bios.gdc.pending_read);
+
+        // Pump EXEC_SERVER (r7 = 2): copies real sector data, overwriting 0x55AA_AAAA sentinel.
+        regs = [0u32; 16];
+        regs[6] = 0;
+        regs[7] = 2; // EXEC_SERVER
+        {
+            let mut ctx = SyscallContext {
+                r: &mut regs,
+                pc: stubs::GDROM_MISC,
+                pr: 0x8C01_0000,
+                ram: &mut ram,
+                flash: &mut flash,
+                disc: Some(&mut disc),
+                translate_va: None,
+                tlb_fault: false,
+                raise_gdrom_dma_irq: false,
+                write_phys: None,
+            };
+            restored.handle_syscall(BiosSyscall::GdromMisc, &mut ctx);
+        }
+        assert!(restored.gdc.pending_read.is_none());
+        assert_eq!(&ram[0x04_0000..0x04_000F], b"SEGA SEGAKATANA");
+        assert_eq!(
+            &ram[0x04_07FC..0x04_0800],
+            &[b' ', b' ', b' ', b' '],
+            "EXEC_SERVER must overwrite post-REQ_CMD sentinel with actual sector tail bytes"
+        );
+        assert_eq!(restored.gdc.last_cmd_status, 2);
     }
 }

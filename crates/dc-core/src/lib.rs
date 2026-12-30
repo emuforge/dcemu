@@ -1920,7 +1920,8 @@ impl forge_sh4::Bus for SystemBus<'_> {
             let r7 = regs[7];
             let mut mmu_fault = None;
 
-            let gdc_p_va = if syscall == BiosSyscall::GdromMisc && (r7 == 0 || r7 == 6 || r7 == 12)
+            let gdc_p_va = if syscall == BiosSyscall::GdromMisc
+                && (r7 == 0 || r7 == 2 || r7 == 6 || r7 == 12)
             {
                 let read_p = |cpu: &mut Sh4, delta: u32| -> Option<u32> {
                     let phys = cpu.translate_va(r5.wrapping_add(delta), false).ok()?;
@@ -1932,7 +1933,9 @@ impl forge_sh4::Bus for SystemBus<'_> {
                         None
                     }
                 };
-                if r7 == 6 || r7 == 12 {
+                if r7 == 2 {
+                    self.bios.gdc.pending_read.map(|req| req.dst_va)
+                } else if r7 == 6 || r7 == 12 {
                     read_p(cpu, 0) // REQ_DMA_TRANS / REQ_PIO_TRANS dst = params[0]
                 } else {
                     match r4 {

@@ -97,7 +97,7 @@ impl Bios {
     pub fn new() -> Self {
         const NON_FONT_BIOS_END: usize = 0x0010_0000;
         let mut rom = vec![0u8; BIOS_SIZE];
-        for pair in rom[..NON_FONT_BIOS_END].chunks_exact_mut(2) {
+        for pair in rom[..NON_FONT_BIOS_END].as_chunks_mut::<2>().0 {
             pair[0] = 0x09;
             pair[1] = 0x00;
         }
@@ -1947,8 +1947,8 @@ mod tests {
         assert_eq!(rom.len(), BIOS_SIZE);
 
         // Non-font region 0x0000_0000..0x0010_0000 is filled with SH-4 NOP (0x0009 LE).
-        for chunk in rom[..0x0010_0000].chunks_exact(4) {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in rom[..0x0010_0000].as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(*chunk);
             assert_eq!(word, 0x0009_0009);
             assert_eq!(word & 1, 1);
         }

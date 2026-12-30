@@ -689,14 +689,13 @@ impl Gl2Pvr2Runner {
 
             let has_geom = p.vert_count > 0 && p.index_count > 0;
 
-            let draw_one_op =
-                |i: usize, mode: u8, override_range: Option<(u32, u32)>| {
-                    let b = i * 9;
-                    let (first_idx, idx_count) = override_range
-                        .unwrap_or((p.draw_ops[b + 1], p.draw_ops[b + 2]));
-                    if idx_count == 0 {
-                        return;
-                    }
+            let draw_one_op = |i: usize, mode: u8, override_range: Option<(u32, u32)>| {
+                let b = i * 9;
+                let (first_idx, idx_count) =
+                    override_range.unwrap_or((p.draw_ops[b + 1], p.draw_ops[b + 2]));
+                if idx_count == 0 {
+                    return;
+                }
                 let tex_slot = p.draw_ops[b + 3];
                 let mut flags_x = p.draw_ops[b + 4];
                 let user_clip = p.draw_ops[b + 5];

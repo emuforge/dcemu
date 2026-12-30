@@ -12,7 +12,8 @@ presentation). All optional extras (`dc-widescreen`, `dc-vmu-overlay`, `dc-texup
 
 | Area | Optimization | Why output stays identical |
 |---|---|---|
-| `forge-sh4` interpreter | Pre-decoded physical block cache with fast RAM/VRAM pointer dispatch, range-checked DMA code invalidation (`invalidate_code_range`), inline Store Queue fast paths, `dn == false` / `wasm32` `simd128` `FTRV`/`FIPR` paths, and compact hot-opcode paths | Every cached basic block decodes the exact SH-4 opcode stream, invalidates on Main RAM writes or overlapping code-page DMA while preserving cached blocks across data-only DMA (such as Maple controller polling), and preserves cycle counts and delay-slot exception `SPC` semantics |
+| `forge-sh4` interpreter | Pre-decoded physical block cache with fast P1/P2 MMU bypass (`MMUCR.AT == 1 && SR.MD == 1`), 64 MiB Area 3 Main RAM mirror fast path, hoisted `RamFast` window across slices, L1 4 KiB SMC invalidation, self-loop re-entry, range-checked DMA code invalidation (`invalidate_code_range`), inline Store Queue fast paths, `dn == false` / `wasm32` `simd128` `FTRV`/`FIPR` paths, and compact WASM-friendly slow-path outlining | Every cached basic block decodes the exact SH-4 opcode stream, invalidates on Main RAM writes or overlapping code-page DMA while preserving cached blocks across data-only DMA (such as Maple controller polling), and preserves cycle counts and delay-slot exception `SPC` semantics; verified bit-identical on packet, audio, and savestate SHA-256 across 180-frame WASM gameplay and FMV workloads |
+| `dc-pvr` / `dc-aica` / `dc-pvr-packet` CPU & FMV paths | 16.16 fixed-point BT.601 YUV422 LUT decoding (`yuv_to_rgba_pair` with 64-bit VRAM row reads), in-place `TextureCache` RGBA buffer reuse and 8-byte fast content hashing when extras are disabled, recycled upload buffers in `PacketPvrBackend`, `i32` AICA DSP MAC accumulation, and cached single-deadline deferred IRQ scheduling in `SystemBus` | Matches the reference floating-point YUV422 decoder, `fnv1a_hash64` HD-pack path (preserved whenever extras are enabled), AICA DSP saturation, and CH2/PVR/AICA IRQ cycle ordering bit-for-bit across 180-frame Sofdec FMV and 3D gameplay tests |
 | `forge-sh4` MMU native JIT | Native x86-64 JIT execution under `MMUCR.AT == 1`: P1/P2 kernel code and data stay on the 1-cycle fast RAM path, P0/P3 virtual blocks are 1 KiB page-bounded with `(AT, SV, ASID)` in `jit_mode`, and `MmuState` performs O(page) selective P0/P3 eviction on `LDTLB` | Exact same UTLB/ITLB translation, fault codes, and kernel-to-user `RTE` delay-slot semantics as the interpreter; verified by `lockstep_tmu_irq_and_mmu_native` and `rte_kernel_to_user_delay_slot_step_matches_run` |
 | `forge-sh4-jit` (`x86_64` SSE2 & `aarch64` NEON) | Pure-Rust `x86_64` SSE2 and `aarch64` NEON basic-block emitters using `forge-jit-memory` for integer, branch, load/store, packed-float (`FIPR`/`FTRV`/`FSCA`), inline `FRCHG`/`FPSCR`/`FSCHG`/`LDC SR`/`TAS.B`, inline 4 KiB soft-TLB, inline 8 KiB OCRAM, L1+L2 SMC invalidation, static block chaining, and exact idle spin-skip | Verified instruction-for-instruction against 228/228 external `SingleStepTests/sh4` groups (`110,470 / 110,470` cases) on both `x86_64` and `aarch64` Apple Silicon M2, lockstep `run_checked` tests, and `dcemu-dev reload` state equivalence |
 | `forge-arm7tdmi` ARMv3 JIT (`x86_64` & `aarch64`) | Pure-Rust `x86_64` and 1:1 `aarch64` (native `NZCV` flags + shifted operands) dynamic recompilers for the AICA 2.82 MHz ARM7DI sound CPU, plus active-channel and DSP bypasses | Exact register, CPSR/SPSR, cycle, and SMC bitmap equivalence against the ARMv3 interpreter verified by lockstep unit tests on both `x86_64` and `aarch64` |
@@ -51,7 +52,18 @@ and 2-in-flight async Vulkan submission across three platforms:
 - **Android `arm64` (Google Pixel 8 Pro, Tensor G3 + Mali-G715 Vulkan, Android 16):**
   - Katana MMU vertical shooter (2,400f into Stage 1 combat): **`211.3` fps** overall (`198.0` fps over 3,000f); **`178.8` fps** pure Stage 1 combat delta (frames 1,800..3,000, **~3.0x real-time**).
 
-### 3. Android and macOS
+### 3. WebAssembly (`wasm32-unknown-unknown +simd128`, SH-4 interpreter)
+
+Measured on **AMD Ryzen 9 5950X** running the production `build-wasm.sh` (`-C target-feature=+simd128`,
+fat LTO, `wasm-opt -O3 --enable-simd`) `dcemu.wasm` module (`1,802.5 KiB`, `0` imports) under
+Node.js v24.13.0 (default V8 TurboFan tiering, 180 frames per workload):
+
+| Workload (180 frames, `dcemu.wasm`) | Before | After | Speedup |
+|---|---:|---:|---:|
+| MMU (`AT=1`) 3D rhythm shooter gameplay (Area 01) | `18.12 ms/f` (`55.2 fps`, `p95=29.37 ms`) | `13.26 ms/f` (`75.4 fps`, `p95=21.78 ms`) | **+36.6%** |
+| Opening Sofdec YUV422 FMV (CPU software decode) | `22.62 ms/f` (`44.2 fps`, `p95=25.56 ms`) | `14.46 ms/f` (`69.2 fps`, `p95=15.64 ms`) | **+56.4%** |
+
+### 4. Android and macOS
 
 - **Pictures:** the renderer copies a finished picture on the GPU into one of four shared images
   (`forge-gpu-picture`: `AHardwareBuffer` on Android, `IOSurface` on macOS), and the window or a

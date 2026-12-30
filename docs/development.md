@@ -195,12 +195,15 @@ To drive the staged browser build locally over HTTP:
 ../forge/tools/wasm-gpu-demo.sh . 8088
 ```
 
-To compare the `"PVR2"` packet backend and literal WGSL shaders from `apps/dcemu-wasm/dcemu-gpu.mjs`
-programmatically against desktop `VulkanPvrBackend` (computing per-frame PSNR/MAE and saving
-3-panel diff triptychs on regressions):
+To compare the `"PVR2"` packet backend and literal WebGPU (`WGSL_*`) and WebGL2 (`GLSL_*` ES 3.00)
+shaders from `apps/dcemu-wasm/dcemu-gpu.mjs` programmatically against desktop `VulkanPvrBackend`
+(using the 3x3 edge-jitter-filtered interior-pixel oracle from `forge-wasm-compare`, optional
+`O(log2(N))` draw-op bisection, parallel multi-disc directory sweeps, and 3-panel diff triptychs):
 
 ```
-cargo run --release -p dcemu-wasm-compare -- --frames 1200 --scale 1 path/to/game.chd
+cargo run --release -p dcemu-wasm-compare -- \
+  --backend both --bisect --dedupe-region --limit 80 --threads 6 \
+  --frames 720 --sample-from 240 --sample-every 120 path/to/games/
 ```
 
 ## External SH-4 instruction tests (`SingleStepTests/sh4`)

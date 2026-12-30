@@ -1957,4 +1957,26 @@ mod tests {
         let a_off = BIOS_FONT_ROM_OFFSET + ((b'A' - 0x20) as usize) * HALF_WIDTH_GLYPH_BYTES;
         assert!(rom[a_off..a_off + HALF_WIDTH_GLYPH_BYTES].iter().any(|&b| b != 0));
     }
+
+    #[test]
+    fn iso9660_root_file_prefers_big_endian_extent_and_length_over_le_decoy() {
+        let decoy = b"Thanks for buying this product";
+        let real_bin = [0x09u8, 0x00, 0x0B, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
+        let mut disc = build_synthetic_disc("WWWXXXXX.TXT", "0799A10", decoy);
+
+        // Place real executable at LBA 45_050 (FAD 45_200) and update the root
+        // directory record's ECMA-119 big-endian extent (+6..+10) and length
+        // (+14..+18) while leaving the little-endian fields pointing at the decoy.
+        let mut real_sec = [0u8; 2048];
+        real_sec[..real_bin.len()].copy_from_slice(&real_bin);
+        disc.sectors.insert(45_050 + 150, real_sec);
+
+        let dir = disc.sectors.get_mut(&(45_020 + 150)).expect("root dir sector");
+        dir[6..10].copy_from_slice(&45_050u32.to_be_bytes());
+        dir[14..18].copy_from_slice(&(real_bin.len() as u32).to_be_bytes());
+
+        let loaded =
+            read_iso9660_root_file(&mut disc, GD_HD_START_FAD, "WWWXXXXX.TXT").expect("read BE");
+        assert_eq!(loaded, real_bin);
+    }
 }

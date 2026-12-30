@@ -248,10 +248,24 @@ pub fn read_iso9660_root_file(
             if off + rec_len > 2048 || rec_len < 34 {
                 break;
             }
-            let file_lba =
-                u32::from_le_bytes([sec[off + 2], sec[off + 3], sec[off + 4], sec[off + 5]]);
-            let file_len =
-                u32::from_le_bytes([sec[off + 10], sec[off + 11], sec[off + 12], sec[off + 13]]);
+            // ECMA-119 stores dual-endian 32-bit fields (LE at +2/+10, BE at +6/+14).
+            // Dreamcast Boot ROM reads the big-endian fields, which Datel discs
+            // intentionally populate differently from the little-endian PC decoy
+            // fields. Fall back to LE only when BE is zero (minimal synthetic images).
+            let file_lba_be =
+                u32::from_be_bytes([sec[off + 6], sec[off + 7], sec[off + 8], sec[off + 9]]);
+            let file_lba = if file_lba_be != 0 {
+                file_lba_be
+            } else {
+                u32::from_le_bytes([sec[off + 2], sec[off + 3], sec[off + 4], sec[off + 5]])
+            };
+            let file_len_be =
+                u32::from_be_bytes([sec[off + 14], sec[off + 15], sec[off + 16], sec[off + 17]]);
+            let file_len = if file_len_be != 0 {
+                file_len_be
+            } else {
+                u32::from_le_bytes([sec[off + 10], sec[off + 11], sec[off + 12], sec[off + 13]])
+            };
             let flags = sec[off + 25];
             let name_len = sec[off + 32] as usize;
             if (flags & 0x02) == 0 && off + 33 + name_len <= off + rec_len {

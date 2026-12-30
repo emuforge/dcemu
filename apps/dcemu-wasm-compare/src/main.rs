@@ -191,7 +191,36 @@ fn parse_script(spec: &str) -> Result<Vec<(u64, u16)>, String> {
     Ok(out)
 }
 
-fn parse_args() -> Result<Config, String> {
+enum CliAction {
+    Run(Config),
+    Help,
+    Version,
+}
+
+const USAGE: &str = "\
+usage: dcemu-wasm-compare [OPTIONS] <disc.chd ...>
+
+options:
+  --frames N           frames to run per disc (default: 600)
+  --sample-every N     compare every Nth frame (default: 30)
+  --sample-from N      first frame to compare (default: 1)
+  --scale 1..8         internal render scale (default: 1)
+  --gpu NAME           select wgpu adapter substring
+  --mjs PATH           path to dcemu-gpu.mjs (default: apps/dcemu-wasm/dcemu-gpu.mjs)
+  --out DIR            output directory for diff PNGs (default: target/wasm-compare)
+  --script SPEC        button tap script (FRAME:BTN,...)
+  --software-ref       compare against software PVR2 instead of Vulkan
+  --interpreter        run SH-4 interpreter instead of JIT
+  --bench-only         skip GPU compare and benchmark core + packet encoding
+  --save-all           save diff PNGs for every sampled frame
+  --no-start           disable periodic Start/A auto-press
+  --force-d24          emulate depth24plus-stencil8 fallback
+  --dump-pkt DIR       dump raw PVR2 packets into DIR
+  --threshold DB       PSNR threshold for diff PNGs (default: 38.0)
+  -h, --help           show this help message
+  -V, --version        show version";
+
+fn parse_args() -> Result<CliAction, String> {
     let mut cfg = Config {
         gpu: None,
         mjs_path: PathBuf::from("apps/dcemu-wasm/dcemu-gpu.mjs"),
@@ -214,6 +243,8 @@ fn parse_args() -> Result<Config, String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
             "--gpu" => cfg.gpu = Some(args.next().ok_or("--gpu needs value")?),
             "--mjs" => cfg.mjs_path = PathBuf::from(args.next().ok_or("--mjs needs path")?),
             "--out" => cfg.out_dir = PathBuf::from(args.next().ok_or("--out needs dir")?),
@@ -268,12 +299,9 @@ fn parse_args() -> Result<Config, String> {
         }
     }
     if cfg.discs.is_empty() {
-        return Err(
-            "usage: dcemu-wasm-compare [--frames N] [--sample-every N] [--scale 1..8] [--software-ref] [--interpreter] [--out DIR] <disc.chd ...>"
-                .into(),
-        );
+        return Err(USAGE.into());
     }
-    Ok(cfg)
+    Ok(CliAction::Run(cfg))
 }
 
 fn compare_disc(disc_path: &Path, cfg: &Config, runner: &mut WgpuPvr2Runner) -> GameReport {
@@ -571,7 +599,15 @@ fn compare_disc(disc_path: &Path, cfg: &Config, runner: &mut WgpuPvr2Runner) -> 
 
 fn main() -> ExitCode {
     let cfg = match parse_args() {
-        Ok(c) => c,
+        Ok(CliAction::Run(c)) => c,
+        Ok(CliAction::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Version) => {
+            println!("dcemu-wasm-compare {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;

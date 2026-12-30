@@ -289,17 +289,22 @@ mod tests {
         let mut ram = vec![0u8; MAIN_RAM_SIZE];
         let booted = boot_disc(&mut disc, &mut ram).expect("boot 0.BIN");
         assert_eq!(booted.pc, BOOT_BIN_ENTRY_PC);
+        assert_eq!(booted.sp, BOOT_INITIAL_SP);
+        assert_eq!(booted.vbr, boot::BOOT_INITIAL_VBR);
         assert!(!booted.is_wince);
         assert!(!booted.descrambled);
         assert_eq!(&ram[BOOT_BIN_RAM_OFFSET..BOOT_BIN_RAM_OFFSET + payload.len()], &payload);
         assert_eq!(booted.identity.as_ref().expect("id").boot_filename, "0.BIN");
 
-        // Test Windows CE ("0WINCEOS.BIN" + peripherals bit 0) boots via IP.BIN Bootstrap 1.
+        // Test Windows CE ("0WINCEOS.BIN" + peripherals bit 0) boots via IP.BIN Bootstrap 1
+        // with SP/VBR placed below IP.BIN (0x8C00_8000 / 0x8C00_0000) so Bootstrap 1 stack
+        // frames never overwrite Bootstrap 2 code at 0x8C00_F3EC..0x8C00_F3FF.
         let mut ce_disc = build_synthetic_disc("0WINCEOS.BIN", "0799A11", &payload);
         let ce = boot_disc(&mut ce_disc, &mut ram).expect("boot WinCE");
         assert!(ce.is_wince);
         assert_eq!(ce.pc, boot::IP_BIN_BOOTSTRAP1_PC);
-        assert_eq!(ce.sp, BOOT_INITIAL_SP);
+        assert_eq!(ce.sp, boot::WINCE_BOOTSTRAP_SP);
+        assert_eq!(ce.vbr, boot::WINCE_BOOTSTRAP_VBR);
     }
 
     #[test]
@@ -576,10 +581,10 @@ mod tests {
         let booted = boot_disc(&mut disc, &mut ram).expect("boot WinCE headered");
         assert!(booted.is_wince);
         assert_eq!(booted.pc, boot::IP_BIN_BOOTSTRAP1_PC);
-        assert_eq!(booted.sp, BOOT_INITIAL_SP);
-        assert_eq!(booted.vbr, boot::BOOT_INITIAL_VBR);
-        assert_eq!(booted.sp, 0x8C00_F400);
-        assert_eq!(booted.vbr, 0x8C00_F400);
+        assert_eq!(booted.sp, boot::WINCE_BOOTSTRAP_SP);
+        assert_eq!(booted.vbr, boot::WINCE_BOOTSTRAP_VBR);
+        assert_eq!(booted.sp, 0x8C00_8000);
+        assert_eq!(booted.vbr, 0x8C00_0000);
         assert_eq!(booted.binary_len, 0x100);
         assert_eq!(&ram[BOOT_BIN_RAM_OFFSET + 0x40..BOOT_BIN_RAM_OFFSET + 0x44], b"ECEC");
 

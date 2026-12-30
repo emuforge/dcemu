@@ -28,6 +28,13 @@ pub const BOOT_INITIAL_VBR: u32 = 0x8C00_F400;
 /// `IP.BIN` Bootstrap 1 entry point (`0x8C00_B800`, used to boot Windows CE
 /// `0WINCEOS.BIN` images cleanly).
 pub const IP_BIN_BOOTSTRAP1_PC: u32 = 0x8C00_B800;
+/// Initial SH-4 stack pointer for Windows CE `IP.BIN` Bootstrap 1 entry
+/// (`0x8C00_8000`, below `IP.BIN` at `0x8C00_8000..0x8C00_FFFF`, growing down
+/// into unused RAM so Bootstrap 1 stack frames never overwrite Bootstrap 2).
+pub const WINCE_BOOTSTRAP_SP: u32 = 0x8C00_8000;
+/// Initial SH-4 `VBR` for Windows CE `IP.BIN` Bootstrap 1 entry (`0x8C00_0000`,
+/// outside `IP.BIN` at `0x8C00_8000..0x8C00_FFFF`).
+pub const WINCE_BOOTSTRAP_VBR: u32 = 0x8C00_0000;
 /// Default initial SH-4 status register (`MD=1, RB=1, BL=0, IMASK=15`),
 /// matching the Dreamcast BIOS / `IP.BIN` handoff state (SH-4 hardware reset
 /// `0x7000_00F0` with `BL` cleared). Katana/Shinobi startup only clears
@@ -347,10 +354,10 @@ pub fn boot_disc(disc: &mut dyn DiscSource, ram: &mut [u8]) -> Result<BootResult
 
     Ok(BootResult {
         pc: if is_wince { IP_BIN_BOOTSTRAP1_PC } else { BOOT_BIN_ENTRY_PC },
-        sp: BOOT_INITIAL_SP,
+        sp: if is_wince { WINCE_BOOTSTRAP_SP } else { BOOT_INITIAL_SP },
         sr: BOOT_INITIAL_SR,
         fpscr: BOOT_INITIAL_FPSCR,
-        vbr: BOOT_INITIAL_VBR,
+        vbr: if is_wince { WINCE_BOOTSTRAP_VBR } else { BOOT_INITIAL_VBR },
         binary_len: payload.len(),
         is_wince,
         descrambled,

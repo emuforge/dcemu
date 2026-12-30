@@ -158,6 +158,12 @@ pub struct Machine {
     ch2_irq_err: u32,
     /// Target SH-4 cycle at which `ch2_irq_nrm`/`ch2_irq_err` become visible.
     ch2_irq_deliver_at: u64,
+    /// Pending HOLLY Maple DMA completion (`SB_MDST = 0` + `MAPLE_DMA_DONE`)
+    /// deferred until `maple_irq_deliver_at` SH-4 cycles so Shinobi's
+    /// `mdStartMapleDma` finishes its post-`SB_MDST` epilogue before the ISR fires.
+    maple_irq_pending: bool,
+    /// Target SH-4 cycle at which the pending Maple DMA completes.
+    maple_irq_deliver_at: u64,
 }
 
 impl Machine {
@@ -223,6 +229,8 @@ impl Machine {
             ch2_irq_nrm: 0,
             ch2_irq_err: 0,
             ch2_irq_deliver_at: 0,
+            maple_irq_pending: false,
+            maple_irq_deliver_at: 0,
         };
         machine.pvr.backend.set_config(power_on.render);
         machine.gdrom.set_speed(power_on.disc_speed);
@@ -335,6 +343,8 @@ impl Machine {
             ch2_irq_nrm: self.ch2_irq_nrm,
             ch2_irq_err: self.ch2_irq_err,
             ch2_irq_deliver_at: self.ch2_irq_deliver_at,
+            maple_irq_pending: self.maple_irq_pending,
+            maple_irq_deliver_at: self.maple_irq_deliver_at,
         }
     }
 
@@ -429,6 +439,8 @@ impl Machine {
         self.ch2_irq_nrm = 0;
         self.ch2_irq_err = 0;
         self.ch2_irq_deliver_at = 0;
+        self.maple_irq_pending = false;
+        self.maple_irq_deliver_at = 0;
 
         if self.external_bios.is_none() {
             // Dreamcast Boot ROM initializes DMAOR = 0x8201 (DDT=1, PR=10, DME=1)
@@ -673,42 +685,7 @@ impl Machine {
     /// PowerVR2 `SPG_TRIGGER_POS` (`0x005F_80C4`) and raises `HBLANK_IN` when
     /// `SPG_HBLANK_INT` is configured for external trigger mode.
     fn latch_lightgun_spg(&mut self, port_idx: usize) {
-        let Some(port) = self.maple.ports.get(port_idx) else {
-            return;
-        };
-        let gun = port.lightgun;
-        let trig_idx = (reg_offset::SPG_TRIGGER_POS as usize) >> 2;
-        if gun.on_screen && !gun.reload {
-            let vo_startx_raw = self.pvr.regs[(reg_offset::VO_STARTX as usize) >> 2] & 0x3FF;
-            let vo_startx = if vo_startx_raw != 0 { vo_startx_raw } else { 168 };
-            let vo_starty_raw = self.pvr.regs[(reg_offset::VO_STARTY as usize) >> 2];
-            let f1 = vo_starty_raw & 0x3FF;
-            let f2 = (vo_starty_raw >> 16) & 0x3FF;
-            let vo_starty = if self.pvr.field_num && f2 != 0 {
-                f2
-            } else if f1 != 0 {
-                f1
-            } else {
-                40
-            };
-            let spg_control = self.pvr.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
-            let spg_load = self.pvr.regs[(reg_offset::SPG_LOAD as usize) >> 2];
-            let interlace = (spg_control & (1 << 4)) != 0;
-            let vcount = (spg_load >> 16) & 0x3FF;
-            let active_w = 640.0f32;
-            let active_h = if !interlace && vcount >= 480 { 480.0f32 } else { 240.0f32 };
-            let h = (vo_startx + (gun.x.clamp(0.0, 1.0) * active_w).round() as u32).min(0x3FF);
-            let v = (vo_starty + (gun.y.clamp(0.0, 1.0) * active_h).round() as u32).min(0x3FF);
-            self.pvr.regs[trig_idx] = (v << 16) | h;
-
-            let spg_hblank_int = self.pvr.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
-            if ((spg_hblank_int >> 12) & 0x3) == 1 {
-                self.holly.irq.raise_normal(istnrm::HBLANK_IN);
-            }
-        } else {
-            // Aimed off-screen (or reload pressed): photodiode does not see the beam.
-            self.pvr.regs[trig_idx] = 0;
-        }
+        latch_lightgun_spg_with(&mut self.pvr, &self.maple, &mut self.holly.irq, port_idx);
     }
 
     /// Returns Puru Puru rumble intensity for Maple port `port`.
@@ -736,6 +713,12 @@ impl Machine {
                 self.ch2_irq_err = 0;
             }
             self.ch2_irq_deliver_at = 0;
+        }
+        if self.maple_irq_pending && self.cpu.cycles >= self.maple_irq_deliver_at {
+            self.holly.sb_mdst = 0;
+            self.holly.irq.raise_normal(istnrm::MAPLE_DMA_DONE);
+            self.maple_irq_pending = false;
+            self.maple_irq_deliver_at = 0;
         }
 
         self.holly_events.clear();
@@ -1033,6 +1016,7 @@ impl Machine {
                 holly: &mut self.holly,
                 pvr: &mut self.pvr,
                 aica: &mut self.aica,
+                maple: &mut self.maple,
                 gdrom: &mut self.gdrom,
                 bios: &mut self.bios,
                 extras: &mut self.extras,
@@ -1046,6 +1030,8 @@ impl Machine {
                 ch2_irq_nrm: &mut self.ch2_irq_nrm,
                 ch2_irq_err: &mut self.ch2_irq_err,
                 ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
+                maple_irq_pending: &mut self.maple_irq_pending,
+                maple_irq_deliver_at: &mut self.maple_irq_deliver_at,
                 watch,
             };
             self.cpu.step(&mut bus);
@@ -1080,6 +1066,7 @@ impl Machine {
                     holly: &mut self.holly,
                     pvr: &mut self.pvr,
                     aica: &mut self.aica,
+                    maple: &mut self.maple,
                     gdrom: &mut self.gdrom,
                     bios: &mut self.bios,
                     extras: &mut self.extras,
@@ -1093,6 +1080,8 @@ impl Machine {
                     ch2_irq_nrm: &mut self.ch2_irq_nrm,
                     ch2_irq_err: &mut self.ch2_irq_err,
                     ch2_irq_deliver_at: &mut self.ch2_irq_deliver_at,
+                    maple_irq_pending: &mut self.maple_irq_pending,
+                    maple_irq_deliver_at: &mut self.maple_irq_deliver_at,
                     watch: None,
                 };
                 if let Some(jit) = self.jit.as_mut() {
@@ -1164,7 +1153,7 @@ impl Stateful for Machine {
         if !io.loading() {
             self.pvr.backend.flush_vram_writeback(&mut self.pvr.vram);
         }
-        io.section(*b"DCEM", 4, |io, v| {
+        io.section(*b"DCEM", 5, |io, v| {
             self.cpu.state(io);
             self.ram.state(io);
             self.holly.state(io);
@@ -1231,6 +1220,13 @@ impl Stateful for Machine {
             } else if io.loading() {
                 self.cable = self.effective_cable();
                 self.cpu.onchip.pdtra_ext_val = self.cable.pdtra_bits() << 8;
+            }
+            if v >= 5 {
+                self.maple_irq_pending.state(io);
+                self.maple_irq_deliver_at.state(io);
+            } else if io.loading() {
+                self.maple_irq_pending = false;
+                self.maple_irq_deliver_at = 0;
             }
         });
     }
@@ -1319,6 +1315,7 @@ struct SystemBus<'a> {
     holly: &'a mut Holly,
     pvr: &'a mut Pvr,
     aica: &'a mut Aica,
+    maple: &'a mut MapleBus,
     gdrom: &'a mut Gdrom,
     bios: &'a mut Bios,
     extras: &'a mut ExtraHooks,
@@ -1332,6 +1329,8 @@ struct SystemBus<'a> {
     ch2_irq_nrm: &'a mut u32,
     ch2_irq_err: &'a mut u32,
     ch2_irq_deliver_at: &'a mut u64,
+    maple_irq_pending: &'a mut bool,
+    maple_irq_deliver_at: &'a mut u64,
     watch: Option<&'a mut BusWatch>,
 }
 
@@ -1348,6 +1347,12 @@ impl SystemBus<'_> {
                 *self.ch2_irq_err = 0;
             }
             *self.ch2_irq_deliver_at = 0;
+        }
+        if *self.maple_irq_pending && at >= *self.maple_irq_deliver_at {
+            self.holly.sb_mdst = 0;
+            self.holly.irq.raise_normal(istnrm::MAPLE_DMA_DONE);
+            *self.maple_irq_pending = false;
+            *self.maple_irq_deliver_at = 0;
         }
     }
 
@@ -1543,6 +1548,38 @@ impl SystemBus<'_> {
                 self.telemetry.ch2_dmas += 1;
                 return;
             }
+            if reg == 0x005F_6C18 {
+                let start = (val & 1) != 0;
+                if start && self.holly.sb_mden != 0 {
+                    let mdstar = self.holly.sb_mdstar;
+                    self.holly.sb_mdst = 1;
+                    record_maple_recv_buffers(self.ram, mdstar, self.dirty_ram_ranges);
+                    let mut sink = Ch2IrqSink::default();
+                    self.maple.process_dma(mdstar, self.ram, &mut sink);
+                    if let Some(port_idx) = self.maple.take_gun_latch() {
+                        latch_lightgun_spg_with(
+                            self.pvr,
+                            self.maple,
+                            &mut self.holly.irq,
+                            port_idx,
+                        );
+                    }
+                    // Realistic Maple serial bus latency (~100,000 SH-4 cycles = ~0.5 ms
+                    // at 2 Mbps) gives Shinobi mdStartMapleDma ample time to finish its
+                    // post-SB_MDST epilogue even if higher-priority IRL6 CH2/PVR IRQs
+                    // preempt it before MAPLE_DMA_DONE fires.
+                    *self.maple_irq_pending = true;
+                    *self.maple_irq_deliver_at = at.saturating_add(100_000);
+                    self.telemetry.maple_dmas += 1;
+                } else if !start {
+                    self.holly.sb_mdst = 0;
+                }
+                return;
+            }
+            if reg == 0x005F_6C14 && (val & 1) == 0 {
+                *self.maple_irq_pending = false;
+                *self.maple_irq_deliver_at = 0;
+            }
             self.holly.write_u32(reg, val);
             return;
         }
@@ -1689,9 +1726,16 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     #[inline]
     fn irl_level_at(&self, at: u64) -> u8 {
-        let nrm = *self.ch2_irq_nrm;
-        let err = *self.ch2_irq_err;
-        if (nrm | err) != 0 && at >= *self.ch2_irq_deliver_at {
+        let mut nrm = 0u32;
+        let mut err = 0u32;
+        if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 && at >= *self.ch2_irq_deliver_at {
+            nrm |= *self.ch2_irq_nrm;
+            err |= *self.ch2_irq_err;
+        }
+        if *self.maple_irq_pending && at >= *self.maple_irq_deliver_at {
+            nrm |= istnrm::MAPLE_DMA_DONE;
+        }
+        if (nrm | err) != 0 {
             return self.holly.irq.sh4_irl_with(nrm, err);
         }
         self.holly.irq.sh4_irl()
@@ -1699,11 +1743,14 @@ impl forge_sh4::Bus for SystemBus<'_> {
 
     #[inline]
     fn next_event_cycle(&self) -> u64 {
+        let mut next = u64::MAX;
         if (*self.ch2_irq_nrm | *self.ch2_irq_err) != 0 {
-            *self.ch2_irq_deliver_at
-        } else {
-            u64::MAX
+            next = next.min(*self.ch2_irq_deliver_at);
         }
+        if *self.maple_irq_pending {
+            next = next.min(*self.maple_irq_deliver_at);
+        }
+        next
     }
 
     #[inline]
@@ -1956,6 +2003,70 @@ impl forge_sh4::Bus for SystemBus<'_> {
     }
 }
 
+fn latch_lightgun_spg_with(
+    pvr: &mut Pvr,
+    maple: &MapleBus,
+    irq: &mut dc_holly::HollyIrq,
+    port_idx: usize,
+) {
+    let Some(port) = maple.ports.get(port_idx) else {
+        return;
+    };
+    let gun = port.lightgun;
+    let trig_idx = (reg_offset::SPG_TRIGGER_POS as usize) >> 2;
+    if gun.on_screen && !gun.reload {
+        let vo_startx_raw = pvr.regs[(reg_offset::VO_STARTX as usize) >> 2] & 0x3FF;
+        let vo_startx = if vo_startx_raw != 0 { vo_startx_raw } else { 168 };
+        let vo_starty_raw = pvr.regs[(reg_offset::VO_STARTY as usize) >> 2];
+        let f1 = vo_starty_raw & 0x3FF;
+        let f2 = (vo_starty_raw >> 16) & 0x3FF;
+        let vo_starty = if pvr.field_num && f2 != 0 {
+            f2
+        } else if f1 != 0 {
+            f1
+        } else {
+            40
+        };
+        let spg_control = pvr.regs[(reg_offset::SPG_CONTROL as usize) >> 2];
+        let spg_load = pvr.regs[(reg_offset::SPG_LOAD as usize) >> 2];
+        let interlace = (spg_control & (1 << 4)) != 0;
+        let vcount = (spg_load >> 16) & 0x3FF;
+        let active_w = 640.0f32;
+        let active_h = if !interlace && vcount >= 480 { 480.0f32 } else { 240.0f32 };
+        let h = (vo_startx + (gun.x.clamp(0.0, 1.0) * active_w).round() as u32).min(0x3FF);
+        let v = (vo_starty + (gun.y.clamp(0.0, 1.0) * active_h).round() as u32).min(0x3FF);
+        pvr.regs[trig_idx] = (v << 16) | h;
+
+        let spg_hblank_int = pvr.regs[(reg_offset::SPG_HBLANK_INT as usize) >> 2];
+        if ((spg_hblank_int >> 12) & 0x3) == 1 {
+            irq.raise_normal(istnrm::HBLANK_IN);
+        }
+    } else {
+        pvr.regs[trig_idx] = 0;
+    }
+}
+
+fn record_maple_recv_buffers(ram: &[u8], mdstar: u32, dirty: &mut Vec<(u32, u32)>) {
+    let ram_mask = MAIN_RAM_SIZE - 1;
+    let mut cursor = (mdstar as usize) & ram_mask;
+    for _ in 0..64 {
+        let desc = read_slice_le(ram, cursor, 4);
+        let end_of_list = (desc & 0x8000_0000) != 0;
+        let pattern = (desc >> 8) & 0x07;
+        let extra_words = (desc & 0xFF) as usize;
+        if pattern == 0 {
+            let recv_addr = read_slice_le(ram, (cursor + 4) & ram_mask, 4) & 0x1FFF_FFE0;
+            dirty.push((MAIN_RAM_BASE | (recv_addr & (ram_mask as u32)), 1024));
+            cursor = (cursor + (extra_words + 3) * 4) & ram_mask;
+        } else {
+            cursor = (cursor + 4) & ram_mask;
+        }
+        if end_of_list {
+            break;
+        }
+    }
+}
+
 #[inline]
 fn read_slice_le(slice: &[u8], off: usize, size: u32) -> u32 {
     match size {
@@ -2084,6 +2195,7 @@ mod tests {
                 holly: &mut machine.holly,
                 pvr: &mut machine.pvr,
                 aica: &mut machine.aica,
+                maple: &mut machine.maple,
                 gdrom: &mut machine.gdrom,
                 bios: &mut machine.bios,
                 extras: &mut machine.extras,
@@ -2097,6 +2209,8 @@ mod tests {
                 ch2_irq_nrm: &mut machine.ch2_irq_nrm,
                 ch2_irq_err: &mut machine.ch2_irq_err,
                 ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                maple_irq_pending: &mut machine.maple_irq_pending,
+                maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
                 watch: None,
             };
             bus.write_u32(0x005F_6800, 0x1000_0000, 0); // SB_C2DSTAT = TA_FIFO_POLY
@@ -2286,6 +2400,7 @@ mod tests {
                 holly: &mut machine.holly,
                 pvr: &mut machine.pvr,
                 aica: &mut machine.aica,
+                maple: &mut machine.maple,
                 gdrom: &mut machine.gdrom,
                 bios: &mut machine.bios,
                 extras: &mut machine.extras,
@@ -2299,6 +2414,8 @@ mod tests {
                 ch2_irq_nrm: &mut machine.ch2_irq_nrm,
                 ch2_irq_err: &mut machine.ch2_irq_err,
                 ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                maple_irq_pending: &mut machine.maple_irq_pending,
+                maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
                 watch: None,
             };
             machine.cpu.run(&mut bus, 32);
@@ -2313,5 +2430,65 @@ mod tests {
             0,
             "previous completion TE flag must have been flushed before guest SAR2 write"
         );
+    }
+
+    #[test]
+    fn maple_dma_defers_sb_mdst_clear_and_irq_until_target_cycle() {
+        use forge_sh4::Bus;
+
+        let mut machine = Machine::new_software(PowerOn::default());
+        // Enable Maple DMA (SB_MDEN = 1) and point SB_MDSTAR at 0x0C02_0000.
+        machine.holly.write_u32(0x005F_6C14, 1);
+        machine.holly.write_u32(0x005F_6C04, 0x0C02_0000);
+        // Single end-of-list DEVINFO descriptor on Port A writing response to 0x0C02_0400.
+        write_slice_le(&mut machine.ram, 0x2_0000, 4, 0x8000_0000);
+        write_slice_le(&mut machine.ram, 0x2_0004, 4, 0x0C02_0400);
+        write_slice_le(&mut machine.ram, 0x2_0008, 4, (0x20 << 8) | 0x01); // DEVINFO
+        machine.holly.irq.iml6nrm = istnrm::MAPLE_DMA_DONE;
+
+        {
+            let mut bus = SystemBus {
+                ram: &mut machine.ram,
+                holly: &mut machine.holly,
+                pvr: &mut machine.pvr,
+                aica: &mut machine.aica,
+                maple: &mut machine.maple,
+                gdrom: &mut machine.gdrom,
+                bios: &mut machine.bios,
+                extras: &mut machine.extras,
+                external_bios: None,
+                telemetry: &mut machine.telemetry,
+                ta_word_buf: &mut machine.ta_word_buf,
+                ta_word_len: &mut machine.ta_word_len,
+                dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+                dmac2_sar: &mut machine.dmac2_sar,
+                dmac2_completed: &mut machine.dmac2_completed,
+                ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+                ch2_irq_err: &mut machine.ch2_irq_err,
+                ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                maple_irq_pending: &mut machine.maple_irq_pending,
+                maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                watch: None,
+            };
+            bus.write_u32(0x005F_6C18, 1, 100); // SB_MDST = 1 at cycle 100
+            // Immediately after SB_MDST = 1: busy, IRQ deferred until cycle 100_100.
+            assert_eq!(bus.read_u32(0x005F_6C18, 150), 1);
+            assert_eq!(bus.next_event_cycle(), 100_100);
+            assert_eq!(bus.irl_level_at(150), 15);
+            assert_eq!(bus.irl_level_at(100_100), 9); // IRL6 -> 15 - 6 = 9
+            // At target cycle 100_100, reading SB_MDST flushes completion -> 0 + MAPLE_DMA_DONE.
+            assert_eq!(bus.read_u32(0x005F_6C18, 100_100), 0);
+        }
+        assert_ne!(machine.holly.irq.istnrm & istnrm::MAPLE_DMA_DONE, 0);
+        assert!(!machine.maple_irq_pending);
+
+        // Verify savestate v5 roundtrips pending Maple DMA completion.
+        machine.maple_irq_pending = true;
+        machine.maple_irq_deliver_at = 54321;
+        let saved = machine.save_state();
+        let mut restored = Machine::new_software(PowerOn::default());
+        restored.load_state(&saved).expect("load_state");
+        assert!(restored.maple_irq_pending);
+        assert_eq!(restored.maple_irq_deliver_at, 54321);
     }
 }

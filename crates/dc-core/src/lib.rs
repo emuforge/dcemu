@@ -1664,6 +1664,7 @@ impl SystemBus<'_> {
                 *self.maple_irq_deliver_at = 0;
             }
             if (0x005F_7800..=0x005F_787C).contains(&reg) {
+                self.flush_ch2_irqs_if_due(at);
                 let ch = ((reg - 0x005F_7800) >> 5) as usize;
                 let sub = (reg - 0x005F_7800) & 0x1F;
                 if sub == 0x18 {
@@ -1705,23 +1706,21 @@ impl SystemBus<'_> {
                                 }
                             }
                         }
-                        // Realistic G2 bus bandwidth (~25 MB/s = 8 SH-4 cycles/byte at 200 MHz,
-                        // with a 4,096-cycle floor) keeps SB_ADST busy and defers completion IRQ
+                        // Realistic G2 bus bandwidth (~20 MB/s = 10 SH-4 cycles/byte at 200 MHz,
+                        // with a 2,048-cycle floor) keeps SB_ADST busy and defers completion IRQ
                         // so sound drivers finish post-SB_ADST state updates before ISR preemption.
-                        let latency = u64::from(req.len).saturating_mul(8).max(4_096);
+                        let latency = u64::from(req.len).saturating_mul(10).max(2_048);
                         self.g2_irq_pending[ch] = true;
                         self.g2_irq_deliver_at[ch] = at.saturating_add(latency);
                         self.g2_pending_len[ch] = req.len;
                         self.telemetry.g2_dmas += 1;
-                    } else {
-                        self.holly.g2_dma[ch].st = u32::from(start);
+                    } else if !start {
+                        self.holly.g2_dma[ch].st = 0;
+                        self.g2_irq_pending[ch] = false;
+                        self.g2_irq_deliver_at[ch] = 0;
+                        self.g2_pending_len[ch] = 0;
                     }
                     return;
-                }
-                if sub == 0x14 && (val & 1) == 0 {
-                    self.g2_irq_pending[ch] = false;
-                    self.g2_irq_deliver_at[ch] = 0;
-                    self.g2_pending_len[ch] = 0;
                 }
             }
             self.holly.write_u32(reg, val);
@@ -2744,14 +2743,14 @@ mod tests {
             bus.write_u32(0x005F_7808, 0x8000_0400, 100); // SB_ADLEN (1024B + auto-disable)
             bus.write_u32(0x005F_780C, 0, 100); // SB_ADDIR (RAM -> AICA)
             bus.write_u32(0x005F_7814, 1, 100); // SB_ADEN = 1
-            bus.write_u32(0x005F_7818, 1, 200); // SB_ADST = 1 at cycle 200 -> due at 200 + 8192 = 8392
+            bus.write_u32(0x005F_7818, 1, 200); // SB_ADST = 1 at cycle 200 -> due at 200 + 10240 = 10440
 
             assert_eq!(bus.read_u32(0x005F_7818, 300), 1);
-            assert_eq!(bus.next_event_cycle(), 8_392);
+            assert_eq!(bus.next_event_cycle(), 10_440);
             assert_eq!(bus.irl_level_at(300), 15);
-            assert_eq!(bus.irl_level_at(8_392), 9); // IRL6 -> 15 - 6 = 9
+            assert_eq!(bus.irl_level_at(10_440), 9); // IRL6 -> 15 - 6 = 9
             // Reading SB_ADST at/after due cycle flushes completion -> 0 + AICA_DMA_DONE.
-            assert_eq!(bus.read_u32(0x005F_7818, 8_392), 0);
+            assert_eq!(bus.read_u32(0x005F_7818, 10_440), 0);
         }
 
         assert_ne!(machine.holly.irq.istnrm & istnrm::AICA_DMA_DONE, 0);
@@ -2818,5 +2817,67 @@ mod tests {
         assert!(!bus.needs_jit_invalidation());
         bus.dirty_ram_ranges.push((MAIN_RAM_BASE + 0x14_0000, 2048));
         assert!(bus.needs_jit_invalidation());
+    }
+
+    #[test]
+    fn g2_dma_aden_clear_preserves_inflight_completion_and_blocks_disabled_start() {
+        use forge_sh4::Bus;
+
+        let mut machine = Machine::new_software(PowerOn::default());
+        machine.holly.irq.iml6nrm = istnrm::AICA_DMA_DONE;
+        {
+            let mut bus = SystemBus {
+                ram: &mut machine.ram,
+                holly: &mut machine.holly,
+                pvr: &mut machine.pvr,
+                aica: &mut machine.aica,
+                maple: &mut machine.maple,
+                gdrom: &mut machine.gdrom,
+                bios: &mut machine.bios,
+                extras: &mut machine.extras,
+                external_bios: None,
+                telemetry: &mut machine.telemetry,
+                ta_word_buf: &mut machine.ta_word_buf,
+                ta_word_len: &mut machine.ta_word_len,
+                dirty_ram_ranges: &mut machine.dirty_ram_ranges,
+                dmac2_sar: &mut machine.dmac2_sar,
+                dmac2_completed: &mut machine.dmac2_completed,
+                ch2_irq_nrm: &mut machine.ch2_irq_nrm,
+                ch2_irq_err: &mut machine.ch2_irq_err,
+                ch2_irq_deliver_at: &mut machine.ch2_irq_deliver_at,
+                maple_irq_pending: &mut machine.maple_irq_pending,
+                maple_irq_deliver_at: &mut machine.maple_irq_deliver_at,
+                g2_irq_pending: &mut machine.g2_irq_pending,
+                g2_irq_deliver_at: &mut machine.g2_irq_deliver_at,
+                g2_pending_len: &mut machine.g2_pending_len,
+                watch: None,
+            };
+
+            // 1. Writing SB_ADST = 1 while SB_ADEN == 0 must be ignored (never wedge st = 1).
+            bus.write_u32(0x005F_7814, 0, 50); // SB_ADEN = 0
+            bus.write_u32(0x005F_7818, 1, 50); // SB_ADST = 1
+            assert_eq!(bus.read_u32(0x005F_7818, 60), 0);
+            assert_eq!(bus.next_event_cycle(), u64::MAX);
+
+            // 2. Start a 2048-byte G2 DMA with bit 31 = 0, then immediately clear SB_ADEN = 0
+            // (matching audio64.drv in THPS / NBA Hoopz). Transfer must still finish at due cycle.
+            bus.write_u32(0x005F_7800, 0x0080_2000, 100); // SB_ADSTAG
+            bus.write_u32(0x005F_7804, 0x0C04_0000, 100); // SB_ADSTAR
+            bus.write_u32(0x005F_7808, 0x0000_0800, 100); // SB_ADLEN (2048B, bit 31 = 0)
+            bus.write_u32(0x005F_780C, 0, 100); // SB_ADDIR
+            bus.write_u32(0x005F_7814, 1, 100); // SB_ADEN = 1
+            bus.write_u32(0x005F_7818, 1, 100); // SB_ADST = 1 -> due at 100 + 20480 = 20580
+            bus.write_u32(0x005F_7814, 0, 150); // SB_ADEN = 0 while in flight
+
+            assert_eq!(bus.read_u32(0x005F_7814, 200), 0);
+            assert_eq!(bus.read_u32(0x005F_7818, 200), 1);
+            assert_eq!(bus.next_event_cycle(), 20_580);
+            assert_eq!(bus.irl_level_at(20_580), 9); // IRL6 asserted at due cycle
+            assert_eq!(bus.read_u32(0x005F_7818, 20_580), 0);
+        }
+        assert_ne!(machine.holly.irq.istnrm & istnrm::AICA_DMA_DONE, 0);
+        assert_eq!(machine.holly.g2_dma[0].lend, 2048);
+        assert_eq!(machine.holly.g2_dma[0].st, 0);
+        assert!(!machine.g2_irq_pending[0]);
     }
 }

@@ -286,6 +286,21 @@ impl PvrBackend for SoftwarePvrBackend {
     }
 }
 
+/// Snapshot of canonical Tile Accelerator parser and binned scenes handed to
+/// hardware [`PvrBackend`] implementations via [`PvrBackend::restore_ta_state`]
+/// after a savestate load.
+#[derive(Clone, Debug)]
+pub struct PvrTaSnapshot {
+    /// Restored Tile Accelerator FIFO parser state.
+    pub ta: TaParser,
+    /// Restored active [`PvrScene`] currently being binned.
+    pub scene: PvrScene,
+    /// `TA_ISP_BASE` associated with `scene`.
+    pub active_ta_isp_base: u32,
+    /// Double-buffered completed scenes keyed by `TA_ISP_BASE`.
+    pub stashed_scenes: Vec<(u32, PvrScene)>,
+}
+
 /// PowerVR2 CLX2 register file, SPG timing, TA parser, YUV converter, palette
 /// RAM, Fog Table, and 8 MiB VRAM state.
 pub struct Pvr {
@@ -913,7 +928,7 @@ impl Pvr {
 
 impl Stateful for Pvr {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"PVR2", 3, |io, version| {
+        io.section(*b"PVR2", 4, |io, version| {
             self.vram.state(io);
             for p in &mut self.palette {
                 p.state(io);
@@ -946,13 +961,53 @@ impl Stateful for Pvr {
                 self.last_step_cycle = self.line_start_cycle;
                 self.pending_render_done_at = None;
             }
+            if version >= 4 {
+                self.ta.state_global_and_strip(io);
+                self.scene.state(io);
+                self.active_ta_isp_base.state(io);
+                let mut stash_len = self.stashed_scenes.len() as u32;
+                stash_len.state(io);
+                if io.loading() {
+                    let count = (stash_len as usize).min(8);
+                    self.stashed_scenes.clear();
+                    self.stashed_scenes.reserve(count);
+                    for _ in 0..count {
+                        let mut base = 0u32;
+                        let mut scene = PvrScene::new();
+                        base.state(io);
+                        scene.state(io);
+                        self.stashed_scenes.push((base, scene));
+                    }
+                } else {
+                    for (base, scene) in &mut self.stashed_scenes {
+                        base.state(io);
+                        scene.state(io);
+                    }
+                }
+            } else if io.loading() {
+                self.ta.reset_global_and_strip();
+                self.scene.clear();
+                self.active_ta_isp_base =
+                    self.regs[(reg_offset::TA_ISP_BASE as usize) >> 2] & 0x007F_FFFC;
+                self.stashed_scenes.clear();
+            }
         });
         if io.loading() {
             self.dirty.invalidate_all();
-            self.scene.clear();
+            let regs_snap = self.pvr_regs();
+            self.scene.populate_render_state(&regs_snap, &self.vram);
             self.backend.sync_regs(&self.regs, &self.fog_table);
             self.backend_regs_dirty = false;
             self.backend.invalidate_caches();
+            if !self.is_software_backend {
+                let snap = PvrTaSnapshot {
+                    ta: self.ta.clone(),
+                    scene: self.scene.clone(),
+                    active_ta_isp_base: self.active_ta_isp_base,
+                    stashed_scenes: self.stashed_scenes.clone(),
+                };
+                self.backend.restore_ta_state(&snap);
+            }
         }
     }
 }
@@ -1504,6 +1559,114 @@ mod tests {
         assert_eq!(restored.field_num, pvr.field_num);
         assert_eq!(restored.read_reg(reg_offset::FOG_TABLE_START + 4), 0x0000_8040);
         assert_eq!(restored.read_palette(17), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn savestate_preserves_mid_strip_scene_and_stashed_double_buffer() {
+        let mut a = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs_a = MockIrq::default();
+        setup_64x64_rgb565_pvr(&mut a, &mut irqs_a, 0x0010_0000);
+
+        // Buffer A (TA_ISP_BASE = 0x0020_0000): complete opaque triangle with PCW.Texture=1
+        // while ISP raw word leaves bit 25 cleared (verifies PCW-overridden IspWord flags
+        // survive savestate roundtrip).
+        let tex_addr = 0x0008_0000u32;
+        for i in 0..64u32 {
+            vram_write_u16_64(&mut a.vram, tex_addr + i * 2, 0x07E0); // RGB565 green
+        }
+        a.write_reg(reg_offset::TA_ISP_BASE, 0x0020_0000, &mut irqs_a);
+        a.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs_a);
+        let isp_opaque = 6u32 << 29; // GreaterOrEqual, bit 25 (texture) intentionally 0
+        let tsp_opaque = (1u32 << 29) | (2u32 << 22) | (3u32 << 6); // One/Zero, no fog, ModulateAlpha
+        let tcw_opaque = (1u32 << 27) | (1u32 << 26) | (tex_addr >> 3); // RGB565, non-twiddled
+        a.submit_ta_packet(
+            &make_poly_global_32(ListType::Opaque, 1 << 3, isp_opaque, tsp_opaque, tcw_opaque),
+            &mut irqs_a,
+        );
+        a.submit_ta_packet(
+            &make_vertex_type3(4.0, 4.0, 0.5, 0.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs_a,
+        );
+        a.submit_ta_packet(
+            &make_vertex_type3(60.0, 4.0, 0.5, 1.0, 0.0, 0xFFFF_FFFF, 0, false),
+            &mut irqs_a,
+        );
+        a.submit_ta_packet(
+            &make_vertex_type3(4.0, 60.0, 0.5, 0.0, 1.0, 0xFFFF_FFFF, 0, true),
+            &mut irqs_a,
+        );
+        a.submit_ta_packet(&make_eol(), &mut irqs_a);
+
+        // Buffer B (TA_ISP_BASE = 0x0030_0000): stashes buffer A, starts a Translucent strip
+        // with 2 vertices submitted (mid-strip, mid-list) before taking a savestate!
+        a.write_reg(reg_offset::TA_ISP_BASE, 0x0030_0000, &mut irqs_a);
+        a.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs_a);
+        let tsp_trans = (4u32 << 29) | (5u32 << 26) | (2u32 << 22) | (1u32 << 20) | (3u32 << 6);
+        a.submit_ta_packet(
+            &make_poly_global_32(ListType::Translucent, 0, isp_opaque, tsp_trans, 0),
+            &mut irqs_a,
+        );
+        a.submit_ta_packet(&make_vertex_type0(16.0, 16.0, 0.8, 0x80FF_0000, false), &mut irqs_a);
+        a.submit_ta_packet(&make_vertex_type0(48.0, 16.0, 0.8, 0x80FF_0000, false), &mut irqs_a);
+
+        let saved = save_bytes(&mut a);
+
+        // Dirty machine B with unrelated geometry & stashed scene before reloading.
+        let mut b = Pvr::new(Box::new(SoftwarePvrBackend::new()));
+        let mut irqs_b = MockIrq::default();
+        setup_64x64_rgb565_pvr(&mut b, &mut irqs_b, 0x0010_0000);
+        b.write_reg(reg_offset::TA_ISP_BASE, 0x0040_0000, &mut irqs_b);
+        b.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs_b);
+        b.submit_ta_packet(
+            &make_poly_global_32(ListType::Opaque, 0, isp_opaque, tsp_opaque, 0),
+            &mut irqs_b,
+        );
+        b.submit_ta_packet(&make_vertex_type0(0.0, 0.0, 0.2, 0xFFFF_FFFF, false), &mut irqs_b);
+        b.submit_ta_packet(&make_vertex_type0(63.0, 0.0, 0.2, 0xFFFF_FFFF, false), &mut irqs_b);
+        b.submit_ta_packet(&make_vertex_type0(0.0, 63.0, 0.2, 0xFFFF_FFFF, true), &mut irqs_b);
+        b.write_reg(reg_offset::TA_ISP_BASE, 0x0050_0000, &mut irqs_b);
+        b.write_reg(reg_offset::TA_LIST_INIT, 0x8000_0000, &mut irqs_b);
+
+        load_bytes(&mut b, saved).expect("savestate load");
+        let stashed_a = b
+            .stashed_scenes
+            .iter()
+            .find(|(base, _)| *base == 0x0020_0000)
+            .map(|(_, s)| s)
+            .expect("stashed scene 0x0020_0000 must be restored");
+        assert!(
+            stashed_a.opaque[0].params.isp.texture,
+            "PCW-overridden isp.texture flag must survive savestate load"
+        );
+        irqs_a.normal = 0;
+        irqs_b.normal = 0;
+
+        // Finish the Translucent strip + EndOfList on both A and B.
+        let v3 = make_vertex_type0(32.0, 48.0, 0.8, 0x80FF_0000, true);
+        let eol = make_eol();
+        a.submit_ta_packet(&v3, &mut irqs_a);
+        b.submit_ta_packet(&v3, &mut irqs_b);
+        a.submit_ta_packet(&eol, &mut irqs_a);
+        b.submit_ta_packet(&eol, &mut irqs_b);
+
+        assert_ne!(irqs_b.normal & istnrm::TA_TRANS_DONE, 0, "EndOfList must raise TA_TRANS_DONE");
+        assert_eq!(irqs_a.normal, irqs_b.normal);
+
+        // Render stashed Buffer A (PARAM_BASE = 0x0020_0000) first, then active Buffer B.
+        for param_base in [0x0020_0000u32, 0x0030_0000u32] {
+            a.write_reg(reg_offset::PARAM_BASE, param_base, &mut irqs_a);
+            b.write_reg(reg_offset::PARAM_BASE, param_base, &mut irqs_b);
+            a.write_reg(reg_offset::STARTRENDER, 1, &mut irqs_a);
+            b.write_reg(reg_offset::STARTRENDER, 1, &mut irqs_b);
+            let mut fa = PvrFrame::default();
+            let mut fb = PvrFrame::default();
+            a.read_display_rgba(&mut fa);
+            b.read_display_rgba(&mut fb);
+            assert_eq!(
+                fa.rgba, fb.rgba,
+                "rendered frame must match for PARAM_BASE={param_base:#X}"
+            );
+        }
     }
 
     #[test]

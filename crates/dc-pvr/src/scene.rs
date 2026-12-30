@@ -4,6 +4,8 @@
 //! Accelerator FIFO packets and consumed identically by both
 //! [`crate::SoftwarePvrBackend`] and the Vulkan hardware backend (`dc-pvr-vk`).
 
+use forge_state::{StateIo, Stateful};
+
 use crate::regs::{FbWriteCtrl, PaletteFormat, PvrRegs, fog_table_lookup_raw, unpack_argb8888_f32};
 use crate::vram::{vram_read_f32_32, vram_read_u32_32};
 
@@ -1060,4 +1062,131 @@ fn parse_background_plane(regs: &PvrRegs, vram: &[u8]) -> BackgroundPlane {
     }
 
     BackgroundPlane { present: true, isp, tsp, tcw, depth, vertices, clear_color }
+}
+
+#[inline]
+fn state_f32_bits(val: &mut f32, io: &mut StateIo) {
+    let mut bits = val.to_bits();
+    bits.state(io);
+    if io.loading() {
+        *val = f32::from_bits(bits);
+    }
+}
+
+impl Stateful for SceneVertex {
+    fn state(&mut self, io: &mut StateIo) {
+        state_f32_bits(&mut self.x, io);
+        state_f32_bits(&mut self.y, io);
+        state_f32_bits(&mut self.inv_w, io);
+        state_f32_bits(&mut self.u, io);
+        state_f32_bits(&mut self.v, io);
+        for c in &mut self.base_color {
+            state_f32_bits(c, io);
+        }
+        for c in &mut self.offset_color {
+            state_f32_bits(c, io);
+        }
+        state_f32_bits(&mut self.u1, io);
+        state_f32_bits(&mut self.v1, io);
+        for c in &mut self.base_color1 {
+            state_f32_bits(c, io);
+        }
+        for c in &mut self.offset_color1 {
+            state_f32_bits(c, io);
+        }
+    }
+}
+
+impl Stateful for PolygonParams {
+    fn state(&mut self, io: &mut StateIo) {
+        let mut list_u8 = self.list_type as u8;
+        list_u8.state(io);
+        if io.loading() {
+            self.list_type = ListType::from_bits(u32::from(list_u8)).unwrap_or(ListType::Opaque);
+        }
+        let mut isp_raw = self.isp.raw;
+        let mut tsp_raw = self.tsp.raw;
+        let mut tcw_raw = self.tcw.raw;
+        isp_raw.state(io);
+        tsp_raw.state(io);
+        tcw_raw.state(io);
+        if io.loading() {
+            self.isp = IspWord::from_raw(isp_raw);
+            self.tsp = TspWord::from_raw(tsp_raw);
+            self.tcw = TcwWord::from_raw(tcw_raw);
+        }
+        // Preserve PCW ObjControl overrides (ta.rs overwrites these after IspWord::from_raw).
+        self.isp.texture.state(io);
+        self.isp.offset.state(io);
+        self.isp.gouraud.state(io);
+        self.isp.uv16.state(io);
+        self.two_volume.state(io);
+        self.shadow_affected.state(io);
+        let mut tsp1_raw = self.tsp1.raw;
+        let mut tcw1_raw = self.tcw1.raw;
+        tsp1_raw.state(io);
+        tcw1_raw.state(io);
+        if io.loading() {
+            self.tsp1 = TspWord::from_raw(tsp1_raw);
+            self.tcw1 = TcwWord::from_raw(tcw1_raw);
+        }
+        let mut clip_u8 = self.user_clip_mode as u8;
+        clip_u8.state(io);
+        if io.loading() {
+            self.user_clip_mode = UserClipMode::from_bits(u32::from(clip_u8));
+        }
+        self.user_clip_rect.min_x.state(io);
+        self.user_clip_rect.min_y.state(io);
+        self.user_clip_rect.max_x.state(io);
+        self.user_clip_rect.max_y.state(io);
+        self.is_sprite.state(io);
+    }
+}
+
+impl Stateful for SceneDrawGroup {
+    fn state(&mut self, io: &mut StateIo) {
+        self.params.state(io);
+        self.index_start.state(io);
+        self.index_count.state(io);
+    }
+}
+
+impl Stateful for ModifierTriangle {
+    fn state(&mut self, io: &mut StateIo) {
+        for v in &mut self.verts {
+            for coord in v {
+                state_f32_bits(coord, io);
+            }
+        }
+    }
+}
+
+impl Stateful for ModifierVolumeDraw {
+    fn state(&mut self, io: &mut StateIo) {
+        let mut mode_u8 = self.mode as u8;
+        let mut cull_u8 = self.culling_mode as u8;
+        mode_u8.state(io);
+        cull_u8.state(io);
+        if io.loading() {
+            self.mode = ModifierVolumeMode::from_bits(u32::from(mode_u8));
+            self.culling_mode = CullingMode::from_bits(u32::from(cull_u8));
+        }
+        self.first_tri.state(io);
+        self.tri_count.state(io);
+    }
+}
+
+impl Stateful for PvrScene {
+    fn state(&mut self, io: &mut StateIo) {
+        self.vertices.state(io);
+        self.indices.state(io);
+        self.opaque.state(io);
+        self.translucent.state(io);
+        self.punch_through.state(io);
+        self.opaque_mod_triangles.state(io);
+        self.opaque_modifiers.state(io);
+        self.trans_mod_triangles.state(io);
+        self.trans_modifiers.state(io);
+        self.list_completed.state(io);
+    }
 }

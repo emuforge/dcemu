@@ -941,6 +941,63 @@ fn scale_intensity(face: [f32; 4], intensity: f32) -> [f32; 4] {
     ]
 }
 
+impl TaParser {
+    /// Resets the active global parameter and triangle-strip cursor (used when
+    /// loading legacy pre-v4 `PVR2` savestates that omitted these fields).
+    pub fn reset_global_and_strip(&mut self) {
+        self.global = ActiveGlobal::default();
+        self.strip_prev = [0; 2];
+        self.strip_count = 0;
+    }
+
+    /// Serializes or restores the active global parameter state and triangle-strip
+    /// accumulator (`PVR2` v4+).
+    pub fn state_global_and_strip(&mut self, io: &mut StateIo) {
+        let mut list_u8 = self.global.list_type.map_or(0xFF, |l| l as u8);
+        list_u8.state(io);
+        if io.loading() {
+            self.global.list_type =
+                if list_u8 == 0xFF { None } else { ListType::from_bits(u32::from(list_u8)) };
+        }
+        self.global.is_sprite.state(io);
+        self.global.volume.state(io);
+        self.global.col_type.state(io);
+        self.global.texture.state(io);
+        self.global.offset.state(io);
+        self.global.uv16.state(io);
+        for c in &mut self.global.sprite_base_color {
+            let mut bits = c.to_bits();
+            bits.state(io);
+            if io.loading() {
+                *c = f32::from_bits(bits);
+            }
+        }
+        for c in &mut self.global.sprite_offset_color {
+            let mut bits = c.to_bits();
+            bits.state(io);
+            if io.loading() {
+                *c = f32::from_bits(bits);
+            }
+        }
+        let mut has_group = self.global.active_group_idx.is_some();
+        let mut group_idx = self.global.active_group_idx.unwrap_or(0) as u32;
+        has_group.state(io);
+        group_idx.state(io);
+        if io.loading() {
+            self.global.active_group_idx = if has_group { Some(group_idx as usize) } else { None };
+        }
+        let mut has_mod = self.global.active_mod_idx.is_some();
+        let mut mod_idx = self.global.active_mod_idx.unwrap_or(0) as u32;
+        has_mod.state(io);
+        mod_idx.state(io);
+        if io.loading() {
+            self.global.active_mod_idx = if has_mod { Some(mod_idx as usize) } else { None };
+        }
+        self.strip_prev.state(io);
+        self.strip_count.state(io);
+    }
+}
+
 impl Stateful for TaParser {
     fn state(&mut self, io: &mut StateIo) {
         self.pending_first_half.state(io);

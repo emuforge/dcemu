@@ -32,8 +32,8 @@ use dc_bus::config::PvrRenderConfig;
 use dc_bus::extras::ExtraHooks;
 use dc_bus::traits::{PvrBackend, PvrFrame};
 use dc_pvr::{
-    PvrRegs, PvrScene, RenderExtras, TaParser, TextureCache, VramDirtyTracker, reg_offset,
-    scanout_display_rgba,
+    PvrRegs, PvrScene, PvrTaSnapshot, RenderExtras, TaParser, TextureCache, VramDirtyTracker,
+    reg_offset, scanout_display_rgba,
 };
 
 use crate::renderer::{PendingVramWriteback, VkPvrRenderer};
@@ -291,6 +291,8 @@ impl VulkanPvrBackend {
 
     /// Invalidates decoded CPU and GPU texture caches (e.g., on savestate restore).
     pub fn invalidate_caches(&mut self) {
+        self.ta.list_init(&mut self.scene);
+        self.active_ta_isp_base = 0;
         self.stashed_scenes.clear();
         self.dirty.invalidate_all();
         self.tex_cache.clear();
@@ -643,6 +645,15 @@ impl PvrBackend for VulkanPvrBackend {
 
     fn invalidate_caches(&mut self) {
         VulkanPvrBackend::invalidate_caches(self);
+    }
+
+    fn restore_ta_state(&mut self, snapshot: &dyn Any) {
+        if let Some(snap) = snapshot.downcast_ref::<PvrTaSnapshot>() {
+            self.ta = snap.ta.clone();
+            self.scene = snap.scene.clone();
+            self.active_ta_isp_base = snap.active_ta_isp_base;
+            self.stashed_scenes = snap.stashed_scenes.clone();
+        }
     }
 
     fn flush_vram_writeback(&mut self, vram: &mut [u8]) {

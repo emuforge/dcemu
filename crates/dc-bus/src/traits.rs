@@ -79,6 +79,10 @@ pub trait PvrBackend: Send {
     /// Invalidates cached textures and transient render targets (reset / savestate load).
     fn invalidate_caches(&mut self) {}
 
+    /// Restores backend-owned TA parser, active scene, and double-buffered stashed scenes
+    /// from a `dc-pvr` snapshot after a savestate load.
+    fn restore_ta_state(&mut self, _snapshot: &dyn Any) {}
+
     /// Flushes any deferred GPU-to-VRAM framebuffer writeback into 32-bit `vram`.
     fn flush_vram_writeback(&mut self, _vram: &mut [u8]) {}
 

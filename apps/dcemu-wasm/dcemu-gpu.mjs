@@ -2687,8 +2687,15 @@ export class WebGl2Pvr2Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this._vmuTexW = 0;
 
-    // Reusable index scratch buffer for un-rotating flat provoking vertices on WebGL2.
+    // Reusable index scratch buffers for flat-vertex un-rotation and per-triangle
+    // translucent autosort painter's ordering on WebGL2.
     this._idxScratch = new Uint32Array(0);
+    this._transIdxBuf = gl.createBuffer();
+    this._transIdxScratch = new Uint32Array(0);
+    this._transZ = new Float32Array(0);
+    this._transOp = new Int32Array(0);
+    this._transStart = new Int32Array(0);
+    this._transOrder = new Int32Array(0);
 
     // 1x1 white dummy texture.
     this._dummyTex = gl.createTexture();
@@ -2965,10 +2972,10 @@ export class WebGl2Pvr2Renderer {
       }
     };
 
-    const drawOneOp = (i, mode) => {
+    const drawOneOp = (i, mode, overrideFirst = -1, overrideCount = -1) => {
       const base = i * 9;
-      const firstIdx = ops[base + 1];
-      const idxCount = ops[base + 2];
+      const firstIdx = overrideFirst >= 0 ? overrideFirst : ops[base + 1];
+      const idxCount = overrideCount >= 0 ? overrideCount : ops[base + 2];
       if (idxCount === 0) return;
       const texSlot = ops[base + 3];
       let flagsX = ops[base + 4];
@@ -3047,31 +3054,97 @@ export class WebGl2Pvr2Renderer {
       gl.bindVertexArray(this._pvrVao);
       gl.colorMask(true, true, true, true);
       if (mode === "blend" && p.autosort && p.verts) {
-        // Painter's back-to-front sort by ascending representative 1/W (stable on ties).
+        // Per-triangle back-to-front painter's sort by ascending centroid 1/W
+        // (stable on ties, preserving submission order). Consecutive sorted
+        // triangles belonging to the same draw op are coalesced into one draw call.
         const vertsF32 = new Float32Array(p.verts.buffer, p.verts.byteOffset, p.vertCount * 24);
-        const transList = [];
+        let triTotal = 0;
         for (let i = 0; i < p.drawOpCount; i++) {
           const base = i * 9;
           if (ops[base] !== targetPass) continue;
+          if ((ops[base + 7] & 7) === 0) continue;
+          triTotal += (ops[base + 2] / 3) | 0;
+        }
+        if (triTotal === 0) return;
+        if (this._transZ.length < triTotal) {
+          const cap = nextPow2(triTotal);
+          this._transZ = new Float32Array(cap);
+          this._transOp = new Int32Array(cap);
+          this._transStart = new Int32Array(cap);
+          this._transOrder = new Int32Array(cap);
+        }
+        const tZ = this._transZ;
+        const tOp = this._transOp;
+        const tStart = this._transStart;
+        const tOrder = this._transOrder;
+        let tCount = 0;
+        let prevZ = -Infinity;
+        let alreadySorted = true;
+        for (let i = 0; i < p.drawOpCount; i++) {
+          const base = i * 9;
+          if (ops[base] !== targetPass) continue;
+          if ((ops[base + 7] & 7) === 0) continue;
           const firstIdx = ops[base + 1];
           const idxCount = ops[base + 2];
-          if (idxCount === 0) continue;
-          let zSum = 0;
-          const step = Math.max(1, (idxCount / 12) | 0);
-          let samples = 0;
-          for (let k = 0; k < idxCount; k += step) {
-            const vi = this._idxScratch[firstIdx + k];
-            if (vi < p.vertCount) {
-              zSum += vertsF32[vi * 24 + 2];
-              samples++;
-            }
+          const end = Math.min(firstIdx + idxCount, p.indexCount);
+          for (let k = firstIdx; k + 2 < end; k += 3) {
+            const i0 = this._idxScratch[k];
+            const i1 = this._idxScratch[k + 1];
+            const i2 = this._idxScratch[k + 2];
+            const z0 = i0 < p.vertCount ? Math.max(vertsF32[i0 * 24 + 2], 1e-7) : 1e-7;
+            const z1 = i1 < p.vertCount ? Math.max(vertsF32[i1 * 24 + 2], 1e-7) : 1e-7;
+            const z2 = i2 < p.vertCount ? Math.max(vertsF32[i2 * 24 + 2], 1e-7) : 1e-7;
+            // Harmonic mean of 1/W == reciprocal of true 3D view-space centroid W,
+            // preventing a single near/off-screen vertex from pulling a perspective
+            // triangle in front of closer scene layers.
+            const z = 3.0 / (1.0 / z0 + 1.0 / z1 + 1.0 / z2);
+            if (z < prevZ) alreadySorted = false;
+            prevZ = z;
+            tZ[tCount] = z;
+            tOp[tCount] = i;
+            tStart[tCount] = k;
+            tOrder[tCount] = tCount;
+            tCount++;
           }
-          transList.push({ i, z: samples > 0 ? zSum / samples : 0 });
         }
-        transList.sort((a, b) => (a.z !== b.z ? a.z - b.z : a.i - b.i));
-        for (let t = 0; t < transList.length; t++) {
-          drawOneOp(transList[t].i, mode);
+        if (alreadySorted) {
+          for (let i = 0; i < p.drawOpCount; i++) {
+            if (ops[i * 9] !== targetPass) continue;
+            drawOneOp(i, mode);
+          }
+          return;
         }
+        const orderView = tOrder.subarray(0, tCount);
+        orderView.sort((a, b) => {
+          const da = tZ[a];
+          const db = tZ[b];
+          return da !== db ? da - db : a - b;
+        });
+        const sortedIdxCount = tCount * 3;
+        if (this._transIdxScratch.length < sortedIdxCount) {
+          this._transIdxScratch = new Uint32Array(nextPow2(sortedIdxCount));
+        }
+        const dstIdx = this._transIdxScratch;
+        for (let s = 0; s < tCount; s++) {
+          const srcK = tStart[orderView[s]];
+          const dstK = s * 3;
+          dstIdx[dstK] = this._idxScratch[srcK];
+          dstIdx[dstK + 1] = this._idxScratch[srcK + 1];
+          dstIdx[dstK + 2] = this._idxScratch[srcK + 2];
+        }
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this._transIdxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, dstIdx.subarray(0, sortedIdxCount), gl.STREAM_DRAW);
+        let runStart = 0;
+        while (runStart < tCount) {
+          const opIdx = tOp[orderView[runStart]];
+          let runEnd = runStart + 1;
+          while (runEnd < tCount && tOp[orderView[runEnd]] === opIdx) {
+            runEnd++;
+          }
+          drawOneOp(opIdx, mode, runStart * 3, (runEnd - runStart) * 3);
+          runStart = runEnd;
+        }
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this._idxBuf);
         return;
       }
       for (let i = 0; i < p.drawOpCount; i++) {
@@ -3215,6 +3288,7 @@ export class WebGl2Pvr2Renderer {
     gl.deleteBuffer(this._fogUbo);
     gl.deleteBuffer(this._vtxBuf);
     gl.deleteBuffer(this._idxBuf);
+    gl.deleteBuffer(this._transIdxBuf);
     gl.deleteBuffer(this._modVtxBuf);
     gl.deleteBuffer(this._vmuVtxBuf);
     gl.deleteTexture(this._dummyTex);

@@ -51,6 +51,7 @@ pub struct Gl2Pvr2Runner {
     fog_ubo: glow::Buffer,
     vtx_buf: glow::Buffer,
     idx_buf: glow::Buffer,
+    trans_idx_buf: glow::Buffer,
     mod_vtx_buf: glow::Buffer,
     pvr_vao: glow::VertexArray,
     mod_vao: glow::VertexArray,
@@ -263,6 +264,8 @@ impl Gl2Pvr2Runner {
 
             let vtx_buf = gl.create_buffer().map_err(|e| format!("create vtx_buf: {e}"))?;
             let idx_buf = gl.create_buffer().map_err(|e| format!("create idx_buf: {e}"))?;
+            let trans_idx_buf =
+                gl.create_buffer().map_err(|e| format!("create trans_idx_buf: {e}"))?;
             let mod_vtx_buf = gl.create_buffer().map_err(|e| format!("create mod_vtx_buf: {e}"))?;
 
             let pvr_vao = gl.create_vertex_array().map_err(|e| format!("create pvr_vao: {e}"))?;
@@ -335,6 +338,7 @@ impl Gl2Pvr2Runner {
                 fog_ubo,
                 vtx_buf,
                 idx_buf,
+                trans_idx_buf,
                 mod_vtx_buf,
                 pvr_vao,
                 mod_vao,
@@ -418,7 +422,7 @@ impl Gl2Pvr2Runner {
             self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
             self.gl.renderbuffer_storage(
                 glow::RENDERBUFFER,
-                glow::DEPTH24_STENCIL8,
+                glow::DEPTH32F_STENCIL8,
                 w as i32,
                 h as i32,
             );
@@ -680,13 +684,14 @@ impl Gl2Pvr2Runner {
 
             let has_geom = p.vert_count > 0 && p.index_count > 0;
 
-            let draw_one_op = |i: usize, mode: u8| {
-                let b = i * 9;
-                let first_idx = p.draw_ops[b + 1];
-                let idx_count = p.draw_ops[b + 2];
-                if idx_count == 0 {
-                    return;
-                }
+            let draw_one_op =
+                |i: usize, mode: u8, override_range: Option<(u32, u32)>| {
+                    let b = i * 9;
+                    let (first_idx, idx_count) = override_range
+                        .unwrap_or((p.draw_ops[b + 1], p.draw_ops[b + 2]));
+                    if idx_count == 0 {
+                        return;
+                    }
                 let tex_slot = p.draw_ops[b + 3];
                 let mut flags_x = p.draw_ops[b + 4];
                 let user_clip = p.draw_ops[b + 5];
@@ -796,53 +801,100 @@ impl Gl2Pvr2Runner {
                 self.gl.bind_vertex_array(Some(self.pvr_vao));
                 self.gl.color_mask(true, true, true, true);
                 if mode == 3 && p.autosort && !p.verts.is_empty() {
-                    let mut trans_list: Vec<(usize, f32)> = Vec::new();
+                    // Per-triangle back-to-front painter's sort by ascending centroid 1/W,
+                    // matching `WebGl2Pvr2Renderer.present()` in `dcemu-gpu.mjs`.
+                    let mut tris: Vec<(f32, usize, usize, usize)> = Vec::new();
+                    let mut prev_z = f32::NEG_INFINITY;
+                    let mut already_sorted = true;
+                    let idx_len = self.idx_scratch.len();
                     for i in 0..op_limit {
                         let b = i * 9;
                         if p.draw_ops[b] != target_pass {
                             continue;
                         }
-                        let first_idx = p.draw_ops[b + 1] as usize;
-                        let idx_count = p.draw_ops[b + 2] as usize;
-                        if idx_count == 0 {
+                        if (p.draw_ops[b + 7] & 7) == 0 {
                             continue;
                         }
-                        let mut z_sum = 0.0f32;
-                        let step = (idx_count / 12).max(1);
-                        let mut samples = 0u32;
-                        let mut k = 0usize;
-                        while k < idx_count {
-                            if let Some(&vi) = self.idx_scratch.get(first_idx + k)
-                                && vi < p.vert_count
-                            {
-                                let off = (vi as usize) * 96 + 8;
-                                if off + 4 <= p.verts.len() {
-                                    let inv_w = f32::from_le_bytes([
-                                        p.verts[off],
-                                        p.verts[off + 1],
-                                        p.verts[off + 2],
-                                        p.verts[off + 3],
-                                    ]);
-                                    z_sum += inv_w;
-                                    samples += 1;
+                        let first_idx = p.draw_ops[b + 1] as usize;
+                        let idx_count = p.draw_ops[b + 2] as usize;
+                        let end = (first_idx + idx_count).min(idx_len);
+                        let mut k = first_idx;
+                        while k + 2 < end {
+                            let read_w = |vi: u32| -> f32 {
+                                if vi < p.vert_count {
+                                    let off = (vi as usize) * 96 + 8;
+                                    if off + 4 <= p.verts.len() {
+                                        let inv_w = f32::from_le_bytes([
+                                            p.verts[off],
+                                            p.verts[off + 1],
+                                            p.verts[off + 2],
+                                            p.verts[off + 3],
+                                        ]);
+                                        return 1.0 / inv_w.max(1e-7);
+                                    }
                                 }
+                                1e7
+                            };
+                            let z = 3.0
+                                / (read_w(self.idx_scratch[k])
+                                    + read_w(self.idx_scratch[k + 1])
+                                    + read_w(self.idx_scratch[k + 2]));
+                            if z < prev_z {
+                                already_sorted = false;
                             }
-                            k += step;
+                            prev_z = z;
+                            let ord = tris.len();
+                            tris.push((z, ord, i, k));
+                            k += 3;
                         }
-                        let z = if samples > 0 { z_sum / samples as f32 } else { 0.0 };
-                        trans_list.push((i, z));
                     }
-                    trans_list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    for (i, _) in trans_list {
-                        draw_one_op(i, mode);
+                    if tris.is_empty() {
+                        return;
                     }
+                    if already_sorted {
+                        for i in 0..op_limit {
+                            if p.draw_ops[i * 9] != target_pass {
+                                continue;
+                            }
+                            draw_one_op(i, mode, None);
+                        }
+                        return;
+                    }
+                    tris.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut sorted_bytes = Vec::with_capacity(tris.len() * 12);
+                    for &(_, _, _, k) in &tris {
+                        sorted_bytes.extend_from_slice(&self.idx_scratch[k].to_le_bytes());
+                        sorted_bytes.extend_from_slice(&self.idx_scratch[k + 1].to_le_bytes());
+                        sorted_bytes.extend_from_slice(&self.idx_scratch[k + 2].to_le_bytes());
+                    }
+                    self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.trans_idx_buf));
+                    self.gl.buffer_data_u8_slice(
+                        glow::ELEMENT_ARRAY_BUFFER,
+                        &sorted_bytes,
+                        glow::STREAM_DRAW,
+                    );
+                    let mut run_start = 0usize;
+                    while run_start < tris.len() {
+                        let op_idx = tris[run_start].2;
+                        let mut run_end = run_start + 1;
+                        while run_end < tris.len() && tris[run_end].2 == op_idx {
+                            run_end += 1;
+                        }
+                        draw_one_op(
+                            op_idx,
+                            mode,
+                            Some(((run_start * 3) as u32, ((run_end - run_start) * 3) as u32)),
+                        );
+                        run_start = run_end;
+                    }
+                    self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.idx_buf));
                     return;
                 }
                 for i in 0..op_limit {
                     if p.draw_ops[i * 9] != target_pass {
                         continue;
                     }
-                    draw_one_op(i, mode);
+                    draw_one_op(i, mode, None);
                 }
             };
 
@@ -970,8 +1022,13 @@ impl Gl2Pvr2Runner {
             let mut out = vec![0u8; raw.len()];
             for y in 0..out_h as usize {
                 let src_y = (out_h as usize - 1) - y;
-                out[y * row_bytes..(y + 1) * row_bytes]
-                    .copy_from_slice(&raw[src_y * row_bytes..(src_y + 1) * row_bytes]);
+                let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                dst_row.copy_from_slice(&raw[src_y * row_bytes..(src_y + 1) * row_bytes]);
+                // Match `GLSL_PRESENT_FRAG` (`out_color = vec4(rgb, 1.0)`) so alpha-blended
+                // FBO pixels present opaque just like the WebGL2 canvas blit.
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
             }
             Ok((out_w, out_h, out))
         }
@@ -999,6 +1056,7 @@ impl Drop for Gl2Pvr2Runner {
             self.gl.delete_buffer(self.fog_ubo);
             self.gl.delete_buffer(self.vtx_buf);
             self.gl.delete_buffer(self.idx_buf);
+            self.gl.delete_buffer(self.trans_idx_buf);
             self.gl.delete_buffer(self.mod_vtx_buf);
             self.gl.delete_program(self.pvr_prog);
             self.gl.delete_program(self.mod_prog);

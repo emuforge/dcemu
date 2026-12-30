@@ -189,7 +189,6 @@ impl ForgeDiscSource {
             && let Some(last) = tracks.last().copied()
             && let Some(prev) = tracks.get(tracks.len() - 2).copied()
             && last.is_data
-            && !prev.is_data
             && last.start_fad.saturating_sub(prev.end_fad) < 1000
             && let Some(raw_lba) = last.start_fad.checked_sub(150)
             && let Some(gap) = detect_milcd_session_gap(&mut disc, raw_lba)
@@ -2602,5 +2601,71 @@ mod tests {
         assert_eq!(pcm_a, pcm_b, "mid-sector CD-DA audio must match identically after reload");
         assert_eq!(a.current_fad, b.current_fad);
         assert_eq!(a.cdda_sector_frame, b.cdda_sector_frame);
+    }
+
+    #[test]
+    fn data_data_multisession_milcd_restores_omitted_session_gap() {
+        use std::io::Cursor;
+
+        // Build a 2-track Data/Data CUE image (no Orange Book 11400-sector gap
+        // between Session 1 Track 1 and Session 2 Track 2, matching CHT2 CHDs
+        // of unlicensed FCD MIL-CD discs).
+        const GAP: u32 = 11_400;
+        const T1_SECTORS: usize = 100;
+        const T2_RAW_LBA: u32 = T1_SECTORS as u32;
+        const ROOT_DELTA: u32 = 23;
+        const ROOT_LBA: u32 = T2_RAW_LBA + GAP + ROOT_DELTA;
+
+        let t1 = vec![0u8; T1_SECTORS * 2048];
+        let mut t2 = vec![0u8; 32 * 2048];
+        // Track 2 +0: IP.BIN header
+        t2[0..15].copy_from_slice(b"SEGA SEGAKATANA");
+        // Track 2 +16: ISO 9660 PVD pointing root_lba to T2_RAW_LBA + GAP + 23
+        let pvd = &mut t2[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[158..162].copy_from_slice(&ROOT_LBA.to_le_bytes());
+        pvd[162..166].copy_from_slice(&ROOT_LBA.to_be_bytes());
+        // Track 2 +23: Root directory sector with '.' self-entry pointing at ROOT_LBA
+        let root = &mut t2[(ROOT_DELTA as usize) * 2048..(ROOT_DELTA as usize + 1) * 2048];
+        root[0] = 34;
+        root[2..6].copy_from_slice(&ROOT_LBA.to_le_bytes());
+        root[6..10].copy_from_slice(&ROOT_LBA.to_be_bytes());
+        root[25] = 0x02; // directory
+        root[32] = 1;
+        root[33] = 0x00; // '.' self-entry
+        // Track 2 +24: Boot payload sentinel
+        t2[24 * 2048..24 * 2048 + 8].copy_from_slice(b"FCD_BOOT");
+
+        let cue = "\
+FILE \"track01.bin\" BINARY
+  TRACK 01 MODE1/2048
+    INDEX 01 00:00:00
+FILE \"track02.bin\" BINARY
+  TRACK 02 MODE1/2048
+    INDEX 01 00:00:00
+";
+        let disc = Disc::from_cue(cue, |name| match name {
+            "track01.bin" => Ok(Box::new(Cursor::new(t1.clone())) as Box<dyn Source>),
+            "track02.bin" => Ok(Box::new(Cursor::new(t2.clone())) as Box<dyn Source>),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        })
+        .expect("parse data/data cue");
+
+        let mut src = ForgeDiscSource::new(disc);
+        assert_eq!(src.tracks().len(), 2);
+        assert!(src.tracks()[0].is_data);
+        assert!(src.tracks()[1].is_data);
+        assert_eq!(src.tracks()[1].start_fad, T2_RAW_LBA + GAP + 150);
+        assert_eq!(src.sessions().len(), 2);
+        assert_eq!(src.sessions()[1].start, T2_RAW_LBA + GAP);
+
+        let mut sec = [0u8; 2048];
+        src.read_sector_data(ROOT_LBA + 150, &mut sec).expect("read shifted root dir");
+        assert_eq!(sec[0], 34);
+        assert_eq!(u32::from_le_bytes([sec[2], sec[3], sec[4], sec[5]]), ROOT_LBA);
+
+        src.read_sector_data(ROOT_LBA + 1 + 150, &mut sec).expect("read shifted boot file");
+        assert_eq!(&sec[0..8], b"FCD_BOOT");
     }
 }

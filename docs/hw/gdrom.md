@@ -54,7 +54,7 @@ Android SAF grants seamlessly via `forge_disc::opened`):
 | `0x14` | `GET_TOC` | Byte 1 bit 0 selects `area` (`0` SD, `1` HD); returns 408-byte big-endian Dreamcast TOC (99 track entries + start/end/lead-out) |
 | `0x15` | `REQ_SES` | Byte 1 selects session (`0` = total sessions + lead-out; `1..N` = session start track & FAD); returns 6 bytes |
 | `0x20` / `0x21` / `0x22` | `CD_PLAY` / `CD_SEEK` / `CD_SCAN` | Plays/seeks/scans CD-DA audio tracks (588 stereo 16-bit PCM frames/sector at 44.1 kHz, loop repeat count) |
-| `0x30` | `CD_READ` | Byte 1 `[7:4]` `DataSelect` (`Sync`/`Header`/`Subheader`/`UserData`), `[3:1]` `ExpectedSecType`, `[0]` `FAD/MSF`; bytes `2..4` start FAD; bytes `8..10` sector count. Transfers via PIO or G1 GD-DMA |
+| `0x30` | `CD_READ` | Byte 1 `[7:4]` `DataSelect` (`0x8` Header, `0x4` Subheader, `0x2` User Data `CDROM_READ_DATA_AREA`, `0x1` Whole 2352B raw `CDROM_READ_WHOLE_SECTOR`), `[3:1]` `ExpectedSecType`, `[0]` `FAD/MSF`; bytes `2..4` start FAD; bytes `8..10` sector count. Transfers via PIO or G1 GD-DMA |
 | `0x40` | `GET_SCD` | Subcode readout: raw 100-byte, Q-subchannel 14-byte, or MCN/ISRC 24-byte |
 | `0x70` / `0x71` | `CHK_SECU` / `READ_SECU` | Clean security handshake |
 
@@ -66,10 +66,10 @@ Android SAF grants seamlessly via `forge_disc::opened`):
    `CD_READ 0x30` packet with start `FAD` and sector count) to `DATA` (`0x005F_7080`).
 3. Software programs HOLLY G1 DMA: `SB_GDSTAR` (Main RAM physical destination), `SB_GDLEN` (byte
    count), `SB_GDDIR = 1` (device -> RAM), `SB_GDEN = 1`, and writes `SB_GDST = 1`.
-4. `dc-core` drains `HollyEvent::G1DmaStart`, pulls requested sectors from `dc-gdrom` (which
+4. `dc-core` drains `HollyEvent::G1GdromDma`, pulls requested sectors from `dc-gdrom` (which
    reads raw sectors from `forge-disc` and extracts the requested `DataSelect` fields, typically
-   2,048-byte Mode 1 user data), copies them into Main RAM, and invalidates any overlapping
-   SH-4 decoded/JIT code pages.
+   2,048-byte Mode 1 user data), copies them into physical Main RAM, 64/32-bit VRAM, or AICA
+   Wave RAM, and invalidates any overlapping SH-4 decoded/JIT code pages.
 5. `dc-holly` updates `SB_GDSTARD`/`SB_GDLEND`, clears `SB_GDST`, and latches
    `ISTNRM::GDROM_DMA_DONE` (bit 14), while `dc-gdrom` asserts `ISTEXT[0]` (`GDROM`) until
    software reads `STATUS` (`0x005F_709C`).

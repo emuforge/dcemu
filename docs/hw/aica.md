@@ -29,7 +29,8 @@ Registers are 16-bit wide internally on 32-bit boundaries; `dc-aica` supports 8-
 - **Audio output:** `44,100 Hz` interleaved 16-bit stereo PCM, paced accurately against the
   `200 MHz` SH-4 master cycle counter via exact rational accumulation.
 - **ARM7DI core (`ArmArch::Armv3`):** Runs at `22.5792 MHz` (**512 ARM7 cycles per 44.1 kHz
-  sample**):
+  sample**), stepped sample-by-sample in lockstep with the 44.1 kHz synthesizer so SH-4 / ARM7
+  command ring buffers stay tightly synchronized without multi-sample batching lag:
   - Resets to Supervisor mode (`CPSR = 0xD3`, `I=1`, `F=1`, `PC = 0`) when `ARMRST` (`0x2C00`
     bit 0) transitions from `1` to `0`.
   - Runs strictly in 32-bit ARM mode (Thumb bit masked off; ARMv4T-only opcodes trap as

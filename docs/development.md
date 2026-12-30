@@ -79,6 +79,7 @@ Supported `dcemu-dev run` flags:
 - `--dump-wav PATH`
 - `--trace-audio`
 - `--trace-syscalls`
+- `--trace-pvr`
 - `--load-state PATH` (loads an `EMUFORG` `.state` file or raw `DCEM` savestate before stepping)
 - `--save-state PATH` (writes a raw `DCEM` savestate after running `--frames N`)
 - `--firmware PATH` (only when built with `--features firmware`; loads an owner's local 2 MiB Boot ROM dump for local comparison)

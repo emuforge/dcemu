@@ -15,13 +15,23 @@ two crates:
 
 ## Step-by-step: From TA submission to display scanout
 
-1. **List initialization:** Software writes `TA_LIST_INIT` (`0x005F_8144`, bit 31 = 1) to begin a
-   frame (or `TA_LIST_CONT` at `0x005F_8160` to append additional polygon lists).
+1. **List initialization and double-buffered TA scenes:** Software writes `TA_LIST_INIT`
+   (`0x005F_8144`, bit 31 = 1) to begin a frame (or `TA_LIST_CONT` at `0x005F_8160` to append
+   additional polygon lists). `TA_LIST_INIT`, `TA_LIST_CONT`, and `STARTRENDER` are write-only
+   trigger strobes that always read back `0`. When double-buffered Kamui games switch
+   `TA_ISP_BASE` or assert `SOFTRESET` bit 0 (TA reset) before `STARTRENDER`, completed scenes
+   are stashed keyed by `TA_ISP_BASE` and looked up by `PARAM_BASE`; `SOFTRESET` bit 1
+   (Core/ISP reset) resets only the rendering pipeline without discarding binned TA scenes.
 2. **TA FIFO streaming (`0x1000_0000`):** 32-byte bursts (from SH-4 Store Queues `PREF @Rn`,
-   Ch2 DMA, or Sort-DMA) enter `TaParser`. The first Global Parameter packet after `TA_LIST_INIT`
-   or `EndOfList` latches the active list type (`0..=4`); 64-byte packets are reassembled across
-   two consecutive 32-byte bursts. End-of-List (`ParaType = 0`) latches the corresponding
-   `SB_ISTNRM` completion bit:
+   Ch2 DMA, or Sort-DMA) enter `TaParser`. Ch2 DMA bursts triggered via `SB_C2DST = 1` execute
+   immediately in strict FIFO order relative to Store Queue bursts, while `PVR_CH2_DMA_DONE`
+   and any resulting TA End-of-List IRQs are delivered after `256 + min(byte_len / 2, 8192)` SH-4
+   cycles (modeling the 100 MHz 32-bit HOLLY root bus and clamping CPU slices via
+   `Bus::next_event_cycle`) so Kamui2 finishes post-`SB_C2DST` queue bookkeeping before IRL6
+   preempts while queued CH2 chains finish well before later Store Queue TA writes. The first
+   Global Parameter packet after `TA_LIST_INIT` or `EndOfList` latches the active list type
+   (`0..=4`); 64-byte packets are reassembled across two consecutive 32-byte bursts. End-of-List
+   (`ParaType = 0`) latches the corresponding `SB_ISTNRM` completion bit:
    - List 0: Opaque (`ISTNRM[7]`)
    - List 1: Opaque Modifier Volume (`ISTNRM[8]`)
    - List 2: Translucent (`ISTNRM[9]`)
@@ -47,10 +57,11 @@ two crates:
    flushes it automatically whenever a render-to-texture read, CPU VRAM read, or savestate occurs.
    Completion raises `ISTNRM` bits `0`, `1`, and `2` (`END_OF_RENDER_VIDEO`/`ISP`/`TSP`).
 6. **SPG scanout:** `Pvr::step_to` advances scanlines against the 200 MHz SH-4 clock, emitting
-   `VBLANK_IN` (`ISTNRM[3]`), `VBLANK_OUT` (`ISTNRM[4]`), and `HBLANK_IN` (`ISTNRM[5]`). Display
-   scanout reads 32-bit VRAM at `FB_R_SOF1`/`FB_R_SOF2` per `FB_R_CTRL`, `FB_R_SIZE`,
-   `VO_CONTROL`, and `VO_BORDER_COL` (supporting direct 2D CPU writes to `0x0500_0000` even when
-   `STARTRENDER` is never called).
+   `VBLANK_IN` (`ISTNRM[3]`), `VBLANK_OUT` (`ISTNRM[4]`), and `HBLANK_IN` (`ISTNRM[5]`, including
+   `SPG_HBLANK_INT = 0` mode-0 line-0 interrupts). `ISP_BACKGND_D` latches only the top 28 bits
+   (`val & 0xFFFF_FFF0`) matching hardware. Display scanout reads 32-bit VRAM at
+   `FB_R_SOF1`/`FB_R_SOF2` per `FB_R_CTRL`, `FB_R_SIZE`, `VO_CONTROL`, and `VO_BORDER_COL`
+   (supporting direct 2D CPU writes to `0x0500_0000` even when `STARTRENDER` is never called).
 
 ## Dual-path 8 MiB VRAM
 
@@ -170,10 +181,11 @@ pending lazy GPU-to-VRAM writeback so the saved VRAM matches rendered state iden
 - **Verified:**
   - Dual-path 32/64-bit VRAM translation, Morton twiddling, VQ/paletted/YUV422/mipmap texture
     decoding, YUV420/422 macroblock conversion, TA packet parsing (Vertex Types `0..=16`),
-    top-left fill rule, `FB_X_CLIP`/`TA_GLOB_TILE_CLIP` clamping, `PT_ALPHA_REF=0xFF`, and
-    `dc-pvr-vk` OIT / DMA-BUF / MoltenVK / Mali-G715 pipelines are verified by 21 `dc-pvr` unit
-    tests, 6 `dc-pvr-vk` Vulkan tests (with Khronos validation layers), and live cross-platform
-    rendering.
+    top-left fill rule, `FB_X_CLIP`/`TA_GLOB_TILE_CLIP` clamping, `PT_ALPHA_REF=0xFF`,
+    28-bit `ISP_BACKGND_D`, `SPG_HBLANK_INT=0`, double-buffered `TA_ISP_BASE` / `SOFTRESET` bit 1
+    preservation, write-only trigger strobe readback (`0`), and `dc-pvr-vk` OIT / DMA-BUF /
+    MoltenVK / Mali-G715 pipelines are verified by 30 `dc-pvr` unit tests, 6 `dc-pvr-vk` Vulkan
+    tests (with Khronos validation layers), and live cross-platform rendering.
 - **Estimates and unmodeled details:**
   - **Two-volume modifier shading and normal bump maps:** Cheap-shadow modifier volumes are
     implemented; full two-volume inside/outside alternate-TSP shading and bump-map specular

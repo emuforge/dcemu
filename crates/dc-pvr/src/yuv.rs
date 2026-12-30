@@ -10,18 +10,69 @@ use forge_state::{StateIo, Stateful};
 use crate::regs::YuvTexCtrl;
 use crate::vram::{VramDirtyTracker, vram_write_u32_64};
 
+/// Precomputed 16.16 fixed-point BT.601 chroma-to-RGB offset tables (`(c - 128) * coeff * 65536`).
+const fn make_chroma_table(scale: i32) -> [i32; 256] {
+    let mut t = [0i32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as i32 - 128) * scale;
+        i += 1;
+    }
+    t
+}
+
+/// Fixed-point `1.370_705 * 65536` (`V -> R`) table.
+pub const YUV_VR: [i32; 256] = make_chroma_table(89_831);
+/// Fixed-point `-0.698_001 * 65536` (`V -> G`) table.
+pub const YUV_VG: [i32; 256] = make_chroma_table(-45_744);
+/// Fixed-point `-0.337_633 * 65536` (`U -> G`) table.
+pub const YUV_UG: [i32; 256] = make_chroma_table(-22_127);
+/// Fixed-point `1.732_446 * 65536` (`U -> B`) table.
+pub const YUV_UB: [i32; 256] = make_chroma_table(113_538);
+
 /// Converts one ITU-R BT.601 YUV pixel (`Y`, `U`, `V` in `0..=255`, chroma
-/// centered at 128) to clamped RGB888 `[r, g, b]`.
-#[inline]
+/// centered at 128) to clamped RGB888 `[r, g, b]` using 16.16 fixed-point LUTs.
+#[inline(always)]
 #[must_use]
-pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let yf = f32::from(y);
-    let uf = f32::from(u) - 128.0;
-    let vf = f32::from(v) - 128.0;
-    let r = (yf + 1.370_705 * vf).round().clamp(0.0, 255.0) as u8;
-    let g = (yf - 0.698_001 * vf - 0.337_633 * uf).round().clamp(0.0, 255.0) as u8;
-    let b = (yf + 1.732_446 * uf).round().clamp(0.0, 255.0) as u8;
-    [r, g, b]
+pub const fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let ys = ((y as i32) << 16) + 32_768;
+    let r = (ys + YUV_VR[v as usize]) >> 16;
+    let g = (ys + YUV_VG[v as usize] + YUV_UG[u as usize]) >> 16;
+    let b = (ys + YUV_UB[u as usize]) >> 16;
+    [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
+}
+
+/// Converts a shared-chroma YUV422 pixel pair `(y0, y1, u, v)` directly into
+/// 8 RGBA8888 bytes `[r0, g0, b0, 255, r1, g1, b1, 255]`.
+#[inline(always)]
+#[must_use]
+pub const fn yuv_to_rgba_pair(y0: u8, y1: u8, u: u8, v: u8) -> [u8; 8] {
+    let dr = YUV_VR[v as usize];
+    let dg = YUV_VG[v as usize] + YUV_UG[u as usize];
+    let db = YUV_UB[u as usize];
+    let y0s = ((y0 as i32) << 16) + 32_768;
+    let y1s = ((y1 as i32) << 16) + 32_768;
+    [
+        clamp_u8((y0s + dr) >> 16),
+        clamp_u8((y0s + dg) >> 16),
+        clamp_u8((y0s + db) >> 16),
+        255,
+        clamp_u8((y1s + dr) >> 16),
+        clamp_u8((y1s + dg) >> 16),
+        clamp_u8((y1s + db) >> 16),
+        255,
+    ]
+}
+
+#[inline(always)]
+const fn clamp_u8(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
 }
 
 /// Hardware TA YUV420 / YUV422 -> YUV422 macroblock streaming converter.

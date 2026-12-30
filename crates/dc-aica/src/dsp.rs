@@ -415,7 +415,7 @@ impl Dsp {
         let ram_mask = AICA_RAM_SIZE - 1;
         let mdec = self.mdec_ct as usize;
 
-        let mut acc: i64 = 0;
+        let mut acc: i32 = 0;
         let mut shifted: i32 = 0;
         let mut y_reg: i32 = 0;
         let mut frc_reg: i32 = 0;
@@ -437,8 +437,7 @@ impl Dsp {
         };
 
         let compiled_len = usize::from(self.compiled_len).min(128);
-        for idx in 0..compiled_len {
-            let op = self.compiled[idx];
+        for &op in &self.compiled[..compiled_len] {
             let d = match op {
                 CompiledDspOp::SkipNops(n) => {
                     if n >= 2 {
@@ -498,25 +497,24 @@ impl Dsp {
             }
 
             // 5. Select MAC operands X (24-bit), Y (13-bit signed), B (24-bit)
-            let x_op: i64 =
-                i64::from(if (flags & step_flags::XSEL) != 0 { inputs } else { temp_val });
+            let x_op: i32 = if (flags & step_flags::XSEL) != 0 { inputs } else { temp_val };
             let y_raw: i32 = match d.ysel {
                 0 => (frc_reg << 19) >> 19,
                 1 => (self.coef[usize::from(d.step_idx) & 0x7F] as i16 as i32) >> 3,
                 2 => (y_reg >> 11) & 0x1FFF,
                 _ => (y_reg >> 4) & 0x0FFF,
             };
-            let y_op: i64 = i64::from((y_raw << 19) >> 19);
+            let y_op: i32 = (y_raw << 19) >> 19;
 
-            let mut b_op: i64 = if (flags & step_flags::ZERO) != 0 {
+            let mut b_op: i32 = if (flags & step_flags::ZERO) != 0 {
                 0
             } else if (flags & step_flags::BSEL) != 0 {
                 acc
             } else {
-                i64::from(temp_val)
+                temp_val
             };
             if (flags & step_flags::NEGB) != 0 {
-                b_op = -b_op;
+                b_op = b_op.wrapping_neg();
             }
 
             // 6. Latch `Y_REG` / `ADRS_REG` / `FRC_REG` for subsequent steps.
@@ -539,15 +537,15 @@ impl Dsp {
             }
 
             // 7. Multiply-Accumulate: `acc = ((x * y) >> 12) + b`
-            let prod = (x_op * y_op) >> 12;
-            acc = prod + b_op;
+            let prod = ((i64::from(x_op) * i64::from(y_op)) >> 12) as i32;
+            acc = prod.wrapping_add(b_op);
 
             // 8. Barrel shifter + 24-bit saturation (`SHIFT`) latched for next step's `TWT`/`EWT`/`MWT`.
             shifted = match d.shift_mode {
-                0 => acc.clamp(-0x0080_0000, 0x007F_FFFF) as i32,
-                1 => (acc << 1).clamp(-0x0080_0000, 0x007F_FFFF) as i32,
-                2 => sext24((acc << 1) as i32),
-                _ => sext24(acc as i32),
+                0 => acc.clamp(-0x0080_0000, 0x007F_FFFF),
+                1 => (acc.wrapping_shl(1)).clamp(-0x0080_0000, 0x007F_FFFF),
+                2 => sext24(acc.wrapping_shl(1)),
+                _ => sext24(acc),
             };
             activity |= shifted;
 
@@ -566,12 +564,12 @@ impl Dsp {
                 } else {
                     addr &= 0xFFFF;
                 }
-                let byte_addr = (rbp_base.wrapping_add(addr << 1) as usize) & ram_mask;
+                // `addr << 1` is always even, so `byte_addr + 1` never crosses `ram_mask`.
+                let byte_addr = (rbp_base.wrapping_add(addr << 1) as usize) & (ram_mask & !1);
                 let nofl = (flags & step_flags::NOFL) != 0;
 
                 if (flags & step_flags::MRD) != 0 {
-                    let raw16 =
-                        u16::from_le_bytes([ram[byte_addr], ram[(byte_addr + 1) & ram_mask]]);
+                    let raw16 = u16::from_le_bytes([ram[byte_addr], ram[byte_addr + 1]]);
                     let unpacked =
                         if nofl { i32::from(raw16 as i16) << 8 } else { dsp_unpack_float16(raw16) };
                     mem_rd_pipe[0] = unpacked;
@@ -585,7 +583,7 @@ impl Dsp {
                     };
                     let bytes = out16.to_le_bytes();
                     ram[byte_addr] = bytes[0];
-                    ram[(byte_addr + 1) & ram_mask] = bytes[1];
+                    ram[byte_addr + 1] = bytes[1];
                 }
             }
         }

@@ -15,8 +15,10 @@ use dc_bus::extras::{ExtraHooks, HdPackHook, TexUpscaleHook, TextureKey, Widescr
 
 use crate::regs::PaletteFormat;
 use crate::scene::{PixelFormat, TcwWord, TspWord};
-use crate::vram::{VramDirtyTracker, vram_read_u8_64, vram_read_u16_64};
-use crate::yuv::yuv_to_rgb;
+use crate::vram::{
+    VRAM_MASK, VramDirtyTracker, vram_read_u8_64, vram_read_u16_64, vram_read_u32_64,
+};
+use crate::yuv::{yuv_to_rgb, yuv_to_rgba_pair};
 
 /// Size in bytes of a PowerVR2 VQ codebook (256 entries x 2x2 16-bit texels).
 pub const VQ_CODEBOOK_BYTES: u32 = 2048;
@@ -183,6 +185,28 @@ pub fn fnv1a_hash64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Fast 8-byte-at-a-time 64-bit content hash for internal GPU texture cache
+/// deduplication when external HD texture packs (which key on [`fnv1a_hash64`])
+/// are disabled.
+#[inline]
+#[must_use]
+fn fast_hash64(bytes: &[u8]) -> u64 {
+    let mut h0 = 0x9E37_79B9_7F4A_7C15u64 ^ (bytes.len() as u64);
+    let mut h1 = 0xBF58_476D_1CE4_E5B9u64;
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for c in chunks {
+        let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        h0 = (h0 ^ w0).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h1 = (h1 ^ w1).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    }
+    for &b in rem {
+        h0 = (h0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let h = h0 ^ h1.rotate_left(31);
+    h ^ (h >> 33)
+}
+
 /// Computes the approximate byte span occupied by a texture in 64-bit VRAM
 /// (including VQ codebook and mipmap pyramid if enabled).
 #[must_use]
@@ -261,6 +285,36 @@ impl TextureCacheKey {
     }
 }
 
+/// Decodes a PowerVR2 texture into a caller-supplied RGBA8888 buffer (resized as needed).
+fn decode_texture_into(
+    tcw: TcwWord,
+    w: u32,
+    h: u32,
+    stride_pixels: u32,
+    pal_fmt: PaletteFormat,
+    vram: &[u8],
+    palette: &[u32; 1024],
+    rgba: &mut Vec<u8>,
+) -> u32 {
+    let needed = (w * h * 4) as usize;
+    if rgba.len() != needed {
+        rgba.resize(needed, 0);
+    }
+    let byte_len = texture_byte_size(tcw, w, h, stride_pixels);
+
+    if tcw.vq_compressed {
+        decode_vq(tcw, w, h, vram, rgba);
+    } else {
+        match tcw.pixel_format {
+            PixelFormat::Pal4 => decode_pal4(tcw, w, h, pal_fmt, vram, palette, rgba),
+            PixelFormat::Pal8 => decode_pal8(tcw, w, h, pal_fmt, vram, palette, rgba),
+            PixelFormat::Yuv422 => decode_yuv422(tcw, w, h, stride_pixels, vram, rgba),
+            _ => decode_16bit(tcw, w, h, stride_pixels, vram, rgba),
+        }
+    }
+    byte_len
+}
+
 /// Decodes a PowerVR2 texture directly from 64-bit VRAM and Palette RAM into
 /// tightly packed RGBA8888 pixels.
 #[must_use]
@@ -275,20 +329,8 @@ pub fn decode_texture(
 ) -> DecodedTexture {
     let w = width.clamp(8, 1024);
     let h = height.clamp(8, 1024);
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    let byte_len = texture_byte_size(tcw, w, h, stride_pixels);
-
-    if tcw.vq_compressed {
-        decode_vq(tcw, w, h, vram, &mut rgba);
-    } else {
-        match tcw.pixel_format {
-            PixelFormat::Pal4 => decode_pal4(tcw, w, h, pal_fmt, vram, palette, &mut rgba),
-            PixelFormat::Pal8 => decode_pal8(tcw, w, h, pal_fmt, vram, palette, &mut rgba),
-            PixelFormat::Yuv422 => decode_yuv422(tcw, w, h, stride_pixels, vram, &mut rgba),
-            _ => decode_16bit(tcw, w, h, stride_pixels, vram, &mut rgba),
-        }
-    }
-
+    let mut rgba = Vec::new();
+    let byte_len = decode_texture_into(tcw, w, h, stride_pixels, pal_fmt, vram, palette, &mut rgba);
     let content_hash = fnv1a_hash64(&rgba);
     DecodedTexture {
         width: w,
@@ -352,22 +394,55 @@ fn decode_yuv422(tcw: TcwWord, w: u32, h: u32, stride_pixels: u32, vram: &[u8], 
 
     if tcw.non_twiddled && !tcw.mipmapped {
         let row_px = if tcw.stride_select && stride_pixels > 0 { stride_pixels } else { w };
-        for y in 0..h {
-            let row_addr = base.wrapping_add(y * row_px * 2);
-            let dst_row = (y * w * 4) as usize;
-            for pair in 0..(w / 2) {
-                let x = pair * 2;
-                let p0 = vram_read_u16_64(vram, row_addr.wrapping_add(x * 2));
-                let p1 = vram_read_u16_64(vram, row_addr.wrapping_add((x + 1) * 2));
-                let u = (p0 & 0xFF) as u8;
-                let y0 = (p0 >> 8) as u8;
-                let v = (p1 & 0xFF) as u8;
-                let y1 = (p1 >> 8) as u8;
-                let [r0, g0, b0] = yuv_to_rgb(y0, u, v);
-                let [r1, g1, b1] = yuv_to_rgb(y1, u, v);
-                let dst = dst_row + (x * 4) as usize;
-                out[dst..dst + 4].copy_from_slice(&[r0, g0, b0, 255]);
-                out[dst + 4..dst + 8].copy_from_slice(&[r1, g1, b1, 255]);
+        let row_bytes64 = row_px * 2;
+        let can_bank_fast =
+            vram.len() >= 0x0080_0000 && (base & 7) == 0 && (row_bytes64 & 7) == 0 && (w & 3) == 0;
+        if can_bank_fast {
+            let quads = (w / 4) as usize;
+            for y in 0..h {
+                let row_addr = base.wrapping_add(y * row_bytes64) & VRAM_MASK;
+                let bank_off = (row_addr >> 1) as usize;
+                let bank_end = bank_off + quads * 4;
+                let dst_row = (y * w * 4) as usize;
+                if bank_end <= 0x0040_0000 {
+                    let b0 = &vram[bank_off..bank_end];
+                    let b1 = &vram[0x0040_0000 + bank_off..0x0040_0000 + bank_end];
+                    let dst_slice = &mut out[dst_row..dst_row + (w * 4) as usize];
+                    for q in 0..quads {
+                        let s = q * 4;
+                        let d = q * 16;
+                        let p0 = yuv_to_rgba_pair(b0[s + 1], b0[s + 3], b0[s], b0[s + 2]);
+                        let p1 = yuv_to_rgba_pair(b1[s + 1], b1[s + 3], b1[s], b1[s + 2]);
+                        dst_slice[d..d + 8].copy_from_slice(&p0);
+                        dst_slice[d + 8..d + 16].copy_from_slice(&p1);
+                    }
+                    continue;
+                }
+                for pair in 0..(w / 2) {
+                    let x = pair * 2;
+                    let word = vram_read_u32_64(vram, row_addr.wrapping_add(x * 2)).to_le_bytes();
+                    let rgba8 = yuv_to_rgba_pair(word[1], word[3], word[0], word[2]);
+                    let dst = dst_row + (x * 4) as usize;
+                    out[dst..dst + 8].copy_from_slice(&rgba8);
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row_addr = base.wrapping_add(y * row_bytes64);
+                let dst_row = (y * w * 4) as usize;
+                for pair in 0..(w / 2) {
+                    let x = pair * 2;
+                    let p0 = vram_read_u16_64(vram, row_addr.wrapping_add(x * 2));
+                    let p1 = vram_read_u16_64(vram, row_addr.wrapping_add((x + 1) * 2));
+                    let rgba8 = yuv_to_rgba_pair(
+                        (p0 >> 8) as u8,
+                        (p1 >> 8) as u8,
+                        (p0 & 0xFF) as u8,
+                        (p1 & 0xFF) as u8,
+                    );
+                    let dst = dst_row + (x * 4) as usize;
+                    out[dst..dst + 8].copy_from_slice(&rgba8);
+                }
             }
         }
     } else {
@@ -379,15 +454,14 @@ fn decode_yuv422(tcw: TcwWord, w: u32, h: u32, stride_pixels: u32, vram: &[u8], 
                 let i1 = twiddle_index(x + 1, y, w, h);
                 let p0 = vram_read_u16_64(vram, base.wrapping_add(i0 * 2));
                 let p1 = vram_read_u16_64(vram, base.wrapping_add(i1 * 2));
-                let u = (p0 & 0xFF) as u8;
-                let y0 = (p0 >> 8) as u8;
-                let v = (p1 & 0xFF) as u8;
-                let y1 = (p1 >> 8) as u8;
-                let [r0, g0, b0] = yuv_to_rgb(y0, u, v);
-                let [r1, g1, b1] = yuv_to_rgb(y1, u, v);
+                let rgba8 = yuv_to_rgba_pair(
+                    (p0 >> 8) as u8,
+                    (p1 >> 8) as u8,
+                    (p0 & 0xFF) as u8,
+                    (p1 & 0xFF) as u8,
+                );
                 let dst = dst_row + (x * 4) as usize;
-                out[dst..dst + 4].copy_from_slice(&[r0, g0, b0, 255]);
-                out[dst + 4..dst + 8].copy_from_slice(&[r1, g1, b1, 255]);
+                out[dst..dst + 8].copy_from_slice(&rgba8);
             }
         }
     }
@@ -694,22 +768,32 @@ impl TextureCache {
         }
 
         self.misses = self.misses.wrapping_add(1);
-        if self.entries.len() >= MAX_CACHE_ENTRIES && !self.entries.contains_key(&key) {
-            // Evict least-recently-used entry.
-            if let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used) {
+        let w = u32::from(tsp.tex_width).clamp(8, 1024);
+        let h = u32::from(tsp.tex_height).clamp(8, 1024);
+
+        // Reuse existing allocation in-place on dirty re-decodes (crucial for 30fps FMV textures).
+        let mut rgba = if let Some(prev) = self.entries.remove(&key) {
+            prev.tex.rgba
+        } else {
+            if self.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+            {
                 self.entries.remove(&evict_key);
             }
-        }
+            Vec::new()
+        };
 
-        let mut tex = decode_texture(
-            tcw,
-            u32::from(tsp.tex_width),
-            u32::from(tsp.tex_height),
-            stride_pixels,
-            pal_fmt,
-            vram,
-            palette,
-        );
+        let byte_len =
+            decode_texture_into(tcw, w, h, stride_pixels, pal_fmt, vram, palette, &mut rgba);
+        let content_hash = if extras_mode != 0 { fnv1a_hash64(&rgba) } else { fast_hash64(&rgba) };
+        let mut tex = DecodedTexture {
+            width: w,
+            height: h,
+            rgba,
+            vram_addr_64: tcw.tex_addr_64,
+            byte_len,
+            content_hash,
+        };
 
         // Zero-cost fast path: skip hook checks completely when no texture extras are active.
         if extras_mode != 0 {

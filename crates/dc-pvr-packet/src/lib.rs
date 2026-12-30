@@ -146,6 +146,8 @@ pub struct PacketPvrBackend {
     mod_ops: Vec<PacketModOp>,
     /// Slot-deduplicated texture uploads queued for the next `write_gpu_packet`.
     pending_tex_uploads: HashMap<u32, PendingTexUpload>,
+    /// Recycled RGBA buffers from drained texture uploads to avoid repeated 1 MiB FMV allocs.
+    upload_buf_pool: Vec<Vec<u8>>,
     scanout_2d: PvrFrame,
     ta_packets: u64,
     renders: u64,
@@ -185,6 +187,7 @@ impl PacketPvrBackend {
             draw_ops: Vec::new(),
             mod_ops: Vec::new(),
             pending_tex_uploads: HashMap::new(),
+            upload_buf_pool: Vec::new(),
             scanout_2d: PvrFrame::default(),
             ta_packets: 0,
             renders: 0,
@@ -278,10 +281,16 @@ impl PacketPvrBackend {
             entry.width = w;
             entry.height = h;
             let slot = entry.slot;
-            self.pending_tex_uploads.insert(
-                slot,
-                PendingTexUpload { slot, width: w, height: h, rgba: decoded.rgba.clone() },
-            );
+            let mut rgba = self.upload_buf_pool.pop().unwrap_or_default();
+            rgba.clear();
+            rgba.extend_from_slice(&decoded.rgba);
+            if let Some(old) = self
+                .pending_tex_uploads
+                .insert(slot, PendingTexUpload { slot, width: w, height: h, rgba })
+                && self.upload_buf_pool.len() < 8
+            {
+                self.upload_buf_pool.push(old.rgba);
+            }
             return slot;
         }
 
@@ -309,10 +318,16 @@ impl PacketPvrBackend {
 
         self.gpu_textures
             .insert(key, TexSlot { slot, content_hash: hash, width: w, height: h, last_used: now });
-        self.pending_tex_uploads.insert(
-            slot,
-            PendingTexUpload { slot, width: w, height: h, rgba: decoded.rgba.clone() },
-        );
+        let mut rgba = self.upload_buf_pool.pop().unwrap_or_default();
+        rgba.clear();
+        rgba.extend_from_slice(&decoded.rgba);
+        if let Some(old) = self
+            .pending_tex_uploads
+            .insert(slot, PendingTexUpload { slot, width: w, height: h, rgba })
+            && self.upload_buf_pool.len() < 8
+        {
+            self.upload_buf_pool.push(old.rgba);
+        }
         slot
     }
 
@@ -891,6 +906,9 @@ impl PacketPvrBackend {
                 push_u32(out, u.height);
                 push_u32(out, u.rgba.len() as u32);
                 out.extend_from_slice(&u.rgba);
+                if self.upload_buf_pool.len() < 8 {
+                    self.upload_buf_pool.push(u.rgba);
+                }
             }
             out.extend_from_slice(&self.last_3d_body);
             if vmu_count > 0 {

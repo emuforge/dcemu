@@ -28,11 +28,15 @@ Registers are 16-bit wide internally on 32-bit boundaries; `dc-aica` supports 8-
 - **Crystal:** `45.1584 MHz` (`44,100 Hz * 1024`).
 - **Audio output:** `44,100 Hz` interleaved 16-bit stereo PCM, paced accurately against the
   `200 MHz` SH-4 master cycle counter via exact rational accumulation.
-- **ARM7DI core (`ArmArch::Armv3`):** Runs at `22.5792 MHz` (**512 ARM7 cycles per 44.1 kHz
-  sample**), stepped sample-by-sample in lockstep with the 44.1 kHz synthesizer so SH-4 / ARM7
-  command ring buffers stay tightly synchronized without multi-sample batching lag:
+- **ARM7DI core (`ArmArch::Armv3`):** Runs at an effective `2.8224 MHz` (**64 ARM7 cycles per
+  44.1 kHz sample**, matching real Wave RAM bus-arbitrated ARM7DI throughput where instruction
+  fetches compete with 64-channel audio and DSP DMA), stepped sample-by-sample in lockstep with
+  the 44.1 kHz synthesizer so SH-4 / ARM7 command ring buffers and `CA` monitor polling loops
+  stay tightly synchronized without multi-sample batching lag or overly fast ARM7 spin loops:
   - Resets to Supervisor mode (`CPSR = 0xD3`, `I=1`, `F=1`, `PC = 0`) when `ARMRST` (`0x2C00`
-    bit 0) transitions from `1` to `0`.
+    bit 0) transitions from `1` to `0`. Bits `[9:8]` of `0x2C00` expose the read/write `VREG`
+    video cable strap latch initialized from SH-4 `PDTRA[9:8]` on HLE boot (read by Katana /
+    Shinobi `syCblCheck`).
   - Runs strictly in 32-bit ARM mode (Thumb bit masked off; ARMv4T-only opcodes trap as
     undefined).
   - Unaligned 32-bit loads rotate right by `(addr & 3) * 8`.
@@ -118,10 +122,11 @@ into compact non-NOP op runs and skipped in O(1) when `MPRO` is empty):
 
 ## Savestates
 
-Serialized under section tag `AICA` (version 2, backward-compatible with version 1) in
+Serialized under section tag `AICA` (version 4, backward-compatible with versions 1..3) in
 `forge-state`, capturing 2 MiB Wave RAM, ARM7DI (`ARM7` v1 with `ArmArch::Armv3`), all 64
-channels, full 128-step DSP memories and pipeline latches, timers, interrupt registers, RTC,
-CD-DA queue, and sample pacing accumulators.
+channels and latched `keyed_on` states (`v2`), full 128-step DSP memories and pipeline latches,
+timers, interrupt registers, `VREG` (`0x2C00[9:8]`, `v4`), RTC, queued CD-DA stereo samples
+(`v3`), and sample pacing accumulators.
 
 ## Sources
 
@@ -137,9 +142,10 @@ CD-DA queue, and sample pacing accumulators.
   - ARM7DI ARMv3 interpreter and both `x86_64` and `aarch64` JIT backends pass 11/11 lockstep
     tests (`forge-arm7tdmi`) including FIQ banking, shifts/overflows, `LDM`/`STM`, unaligned
     `LDR` rotation, SMC invalidation, and MMIO fallback.
-  - 15 `dc-aica` unit tests verify `KYONEX` edge-latching, PCM/ADPCM decoding, ADSR `DL=0`
-    clamping, `ISEL`/`IMXL` routing, 1-step/2-step DSP latencies, timers/IRQs, RTC write-enable,
-    and savestate round-trip equivalence.
+  - 19 `dc-aica` unit tests verify `KYONEX` edge-latching, PCM/ADPCM decoding, ADSR `DL=0`
+    clamping, `ISEL`/`IMXL` routing, 1-step/2-step DSP latencies, timers/IRQs, `0x2C00` `VREG`
+    bits, per-sample `CA` visibility at 64 cycles/sample, RTC write-enable, and savestate
+    round-trip equivalence.
 - **Estimates and unmodeled details:**
   - **Envelope attenuation & LPF curves:** Total level, pan attenuation, and resonant filter
     coefficients use standard logarithmic approximations rather than bit-exact Yamaha silicon ROM

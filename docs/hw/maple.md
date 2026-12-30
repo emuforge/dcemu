@@ -68,8 +68,11 @@ When software writes `1` to `SB_MDST` (`0x005F_6C18`) with `SB_MDEN` (`0x005F_6C
    a main device (`0x20`), the response's `SenderAddr` sets bits `[4:0]` to advertise every
    populated expansion sub-slot (e.g. `0x23` when both VMU sub-slot 1 and Puru Puru sub-slot 2
    are present). Unpopulated addresses receive `0xFFFF_FFFF` at the receive buffer address.
-5. `dc-holly` clears `SB_MDST` and latches `ISTNRM::MAPLE_DMA_DONE` (bit 12), waking the game's
-   Maple interrupt handler.
+5. `dc-core` keeps `SB_MDST = 1` busy and defers `SB_MDST = 0` + `ISTNRM::MAPLE_DMA_DONE`
+   (bit 12) by `100,000` SH-4 cycles (~0.5 ms at 2 Mbps serial bus speed, scheduled via
+   `Bus::next_event_cycle` and persisted in `DCEM` savestate v5) so Shinobi's `mdStartMapleDma`
+   always finishes its post-`SB_MDST` epilogue before the completion ISR fires and games polling
+   Maple cannot trigger tight DMA storms.
 
 ## Implemented Peripherals
 
@@ -86,8 +89,10 @@ When software writes `1` to `SB_MDST` (`0x005F_6C18`) with `SB_MDEN` (`0x005F_6C
       size `13` blocks, user blocks `200`).
     - FAT block `254` (`0xFFFA` for system/FAT, `0xFFFC` unused, directory chain `253 -> 241`).
     - Directory blocks `253..=241` and 200 user save blocks (`0..=199`).
-  - Handles 4-phase 128-byte `BWRITE` + `BSYNC` commits, 512-byte `BREAD`, and 192-byte 48x32
-    monochrome LCD `BWRITE` updates exposed to `dc-vmu-overlay`.
+  - Handles `GETMINFO` for LCD (`0x04`) returning the standard `0x0210_1F2F` 48x32 monochrome
+    descriptor (48-dot width, 32-dot height, 1-bit pixel depth, 192-byte frame), 4-phase 128-byte
+    `BWRITE` + `BSYNC` commits, 512-byte `BREAD`, and 192-byte 48x32 monochrome LCD `BWRITE`
+    updates exposed to `dc-vmu-overlay`.
   - Persistent 128 KiB VMU flash is stored outside `forge-state` savestates (`MAPL` section) so
     loading a savestate never overwrites player saves (Commandment 6).
 - **Puru Puru / Jump Pack (Sub-Slot 2, `0x02`):** Decodes `SETCOND` vibration packets (motor
@@ -96,9 +101,10 @@ When software writes `1` to `SB_MDST` (`0x005F_6C18`) with `SB_MDEN` (`0x005F_6C
 
 ## Savestates
 
-`MapleBus` serializes transient device configuration, LCD framebuffers, active rumble state, and
-in-progress `BWRITE` phase buffers under section tag `MAPL` (version 1) in `forge-state`,
-explicitly excluding the 128 KiB persistent VMU flash images.
+`MapleBus` serializes transient device configuration, LCD framebuffers, active rumble state,
+light gun latch, and in-progress `BWRITE` phase buffers under section tag `MAPL` (version 2,
+backward-compatible with version 1) in `forge-state`, explicitly excluding the 128 KiB
+persistent VMU flash images.
 
 ## Sources
 
@@ -121,5 +127,6 @@ explicitly excluding the 128 KiB persistent VMU flash images.
   - **Light gun / Keyboard / Mouse host input wiring:** Protocol descriptors and `GETCOND`
     responses are implemented in `dc-maple`, while desktop mouse / mobile touch light gun aiming
     and host keyboard/mouse passthrough into `apps/dcemu` are tracked on the roadmap.
-  - **Maple serial timing:** DMA completes immediately on `SB_MDST` write without modeling 2 Mbps
-    wire framing time or `SB_MSYS` timeout errors.
+  - **Maple serial timing:** Software-triggered Maple DMA defers `SB_MDST` clear and
+    `MAPLE_DMA_DONE` by a fixed 100,000-cycle (~0.5 ms) 2 Mbps bus latency without modeling
+    per-frame bit-level wire framing or `SB_MSYS` timeout errors.

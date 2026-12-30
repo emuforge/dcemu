@@ -56,9 +56,13 @@ two crates:
    `dc-pvr-vk` defers this 1x GPU-to-VRAM writeback lazily on steady display-only frames and
    flushes it automatically whenever a render-to-texture read, CPU VRAM read, or savestate occurs.
    Completion raises `ISTNRM` bits `0`, `1`, and `2` (`END_OF_RENDER_VIDEO`/`ISP`/`TSP`).
-6. **SPG scanout:** `Pvr::step_to` advances scanlines against the 200 MHz SH-4 clock, emitting
-   `VBLANK_IN` (`ISTNRM[3]`), `VBLANK_OUT` (`ISTNRM[4]`), and `HBLANK_IN` (`ISTNRM[5]`, including
-   `SPG_HBLANK_INT = 0` mode-0 line-0 interrupts). `ISP_BACKGND_D` latches only the top 28 bits
+6. **SPG scanout and exact IRQ deadline clamping:** `Pvr::step_to` advances scanlines against
+   the 200 MHz SH-4 clock, emitting `VBLANK_IN` (`ISTNRM[3]`), `VBLANK_OUT` (`ISTNRM[4]`), and
+   `HBLANK_IN` (`ISTNRM[5]`, including `SPG_HBLANK_INT = 0` mode-0 line-0 interrupts).
+   `Pvr::next_irq_cycle` computes the exact SH-4 cycle of the next SPG interrupt or deferred
+   `STARTRENDER` completion so `Machine::run_frame` clamps CPU slices to exact SPG deadlines
+   instead of delivering `VBLANK_IN` on a floating fixed-slice grid (preventing spinlock
+   phase-locking attractors on `tas.b` loops). `ISP_BACKGND_D` latches only the top 28 bits
    (`val & 0xFFFF_FFF0`) matching hardware. Display scanout reads 32-bit VRAM at
    `FB_R_SOF1`/`FB_R_SOF2` per `FB_R_CTRL`, `FB_R_SIZE`, `VO_CONTROL`, and `VO_BORDER_COL`
    (supporting direct 2D CPU writes to `0x0500_0000` even when `STARTRENDER` is never called).
@@ -149,9 +153,12 @@ when their own backing pages or sub-palette slice changes.
   A-buffer (`oit_capture.frag`), and sorts/blends per pixel in `oit_resolve.comp` matching
   PowerVR2 hardware autosorting, with a fast pre-sorted hardware-blended path when autosort is
   disabled.
-- **2-in-flight async pipelining & lazy VRAM writeback:** Alternates two command-buffer/fence
-  slots so SH-4 emulation overlaps GPU execution, and skips 1x GPU-to-VRAM readback on steady
-  display frames unless a game reads back VRAM or triggers a savestate.
+- **2-in-flight async pipelining, lazy VRAM writeback & 2D-over-3D presentation:** Alternates
+  two command-buffer/fence slots so SH-4 emulation overlaps GPU execution, skips 1x GPU-to-VRAM
+  readback on steady display frames unless a game reads back VRAM or triggers a savestate, and
+  tracks CPU 2D writes overlapping any VRAM buffer so double-buffered titles that draw 2D menus
+  into a back buffer before flipping `FB_R_SOF1` switch cleanly from 3D surface presentation back
+  to 2D VRAM scanout.
 - **Cross-platform Vulkan presentation:**
   - **Linux:** Zero-copy `VK_EXT_external_memory_dma_buf` linear `ABGR8888` buffers with 256-byte
     row alignment (`DmabufRing`, 3 non-blocking slots) or opaque-FD Vulkan-to-OpenGL sharing
@@ -163,10 +170,13 @@ when their own backing pages or sub-palette slice changes.
 
 ## Savestates
 
-`Pvr` serializes under section tag `PVR2` (version 2) in `forge-state`, capturing 8 MiB VRAM,
-1,024 palette entries, 128 core registers, 128 fog table entries, SPG scanline/field/cycle
-counters, `TaParser` state, and `YuvConverter` state. Before saving, `dc-pvr-vk` flushes any
-pending lazy GPU-to-VRAM writeback so the saved VRAM matches rendered state identically.
+`Pvr` serializes under section tag `PVR2` (version 4, backward-compatible with versions 1..3)
+in `forge-state`, capturing 8 MiB VRAM, 1,024 palette entries, 128 core registers, 128 fog table
+entries, SPG scanline/field/cycle counters, deferred render-done cycle, full `TaParser` active
+global/strip state, the active binned `PvrScene`, `active_ta_isp_base`, double-buffered
+`stashed_scenes`, and `YuvConverter` state. Before saving, `dc-pvr-vk` flushes any pending lazy
+GPU-to-VRAM writeback so the saved VRAM matches rendered state identically, and on load resyncs
+its TA/scene state from the restored `PvrTaSnapshot`.
 
 ## Sources
 
@@ -183,9 +193,11 @@ pending lazy GPU-to-VRAM writeback so the saved VRAM matches rendered state iden
     decoding, YUV420/422 macroblock conversion, TA packet parsing (Vertex Types `0..=16`),
     top-left fill rule, `FB_X_CLIP`/`TA_GLOB_TILE_CLIP` clamping, `PT_ALPHA_REF=0xFF`,
     28-bit `ISP_BACKGND_D`, `SPG_HBLANK_INT=0`, double-buffered `TA_ISP_BASE` / `SOFTRESET` bit 1
-    preservation, write-only trigger strobe readback (`0`), and `dc-pvr-vk` OIT / DMA-BUF /
-    MoltenVK / Mali-G715 pipelines are verified by 30 `dc-pvr` unit tests, 6 `dc-pvr-vk` Vulkan
-    tests (with Khronos validation layers), and live cross-platform rendering.
+    preservation, write-only trigger strobe readback (`0`), exact `Pvr::next_irq_cycle` SPG
+    deadline clamping, `PVR2` v4 TA/scene/stash savestate roundtrip, and `dc-pvr-vk` OIT /
+    2D-over-3D presentation / DMA-BUF / MoltenVK / Mali-G715 pipelines are verified by 32
+    `dc-pvr` unit tests, 9 `dc-pvr-vk` Vulkan tests (with Khronos validation layers), and live
+    cross-platform rendering.
 - **Estimates and unmodeled details:**
   - **Two-volume modifier shading and normal bump maps:** Cheap-shadow modifier volumes are
     implemented; full two-volume inside/outside alternate-TSP shading and bump-map specular

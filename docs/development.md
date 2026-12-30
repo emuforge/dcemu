@@ -86,7 +86,19 @@ Supported `dcemu-dev run` flags:
 
 ## Troubleshooting tools (`tools/`)
 
-Three zero-dependency Python 3 utilities live in `tools/` for offline triage and regression checks:
+Four zero-dependency Python 3 utilities live in `tools/` for offline triage, large-library sweep
+bucketing, and regression checks:
+
+- `tools/bucket_sweep.py`: cluster `dcemu-lab sweep` results (`<id>-<release>/sweep.json`) by
+  telemetry signature (WinCE pre-MMU / MMU-idle / rendered-black, Kamui2/PVR2/TA, GD-ROM/BIOS,
+  unlicensed/Datel/browser/homebrew, `boot-error`, early vs late-fade `went_black`, silent
+  patterns, and regional sibling splits), diff against a baseline sweep (`--compare`), print a
+  Markdown summary table + regression list, and optionally emit structured JSON (`--out`):
+
+  ```
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tools/bucket_sweep.py \
+    /tmp/dcemu-sweep/v2 --compare /tmp/dcemu-sweep/v1 --out /tmp/dcemu-sweep/v2/buckets.json
+  ```
 
 - `tools/inspect_state.py`: inspect an `EMUFORG` `.state` file or raw `DCEM` savestate without
   needing a disc image. Verifies the FNV-1a checksum, lists every `forge-state` section, decodes
@@ -136,11 +148,26 @@ hardware-accelerated local sweeps, and opens all game files strictly read-only:
 
 ```
 cargo run --release -p dcemu-lab -- identify path/to/games/ [--count 40]
-cargo run --release -p dcemu-lab -- sweep path/to/games/ --jobs 6 --seconds 30 --gpu vulkan --out /tmp/dcemu-sweep
+cargo run --release -p dcemu-lab -- sweep path/to/games/ --jobs 16 --seconds 20 --gpu vulkan --out /tmp/dcemu-sweep
 cargo run --release -p dcemu-lab -- summary --out /tmp/dcemu-sweep
-cargo run --release -p dcemu-lab -- reload path/to/game.chd --frames 60
+cargo run --release -p dcemu-lab -- reload path/to/game.chd --frames 240
 cargo run --release -p dcemu-lab -- pack /tmp/dcemu-pack --database ../dcemu-compatibility --out /tmp/dcemu-sweep
 ```
+
+### High-lane Vulkan sweeping and regression workflow
+
+When sweeping a full Dreamcast library (`1,500+` discs) locally on a discrete GPU, benchmark lane
+counts (`--jobs`) against VRAM and GPU saturation first rather than assuming the default lane
+count is optimal. On a 12 GiB NVIDIA RTX 3060 with `--gpu vulkan --seconds 20`, raising `--jobs`
+from `6` to `16` cut a full 1,583-title sweep from ~25 minutes to ~11 minutes with identical
+results.
+
+After a sweep finishes, run `tools/bucket_sweep.py` to cluster failures by telemetry signature
+(MMU state, stuck PC, renders, DMA/syscall counts, early `went_black` vs late fades) so one root
+cause can fix an entire bucket, and always re-run a full-library verification sweep with
+`--compare` after core timing, DMA, HLE BIOS, or JIT changes to catch rare cross-title
+regressions (such as intra-slice JIT overlay invalidation or G2 DMA register edge cases) that
+targeted spot checks miss.
 
 ## Verifying `dcemu-libretro` with `forge-libretro-check`
 

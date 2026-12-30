@@ -25,7 +25,7 @@ Android SAF grants seamlessly via `forge_disc::opened`):
 |---|---|
 | Redump `.cue` + `.bin` | Recognizes `REM SINGLE-DENSITY AREA` and `REM HIGH-DENSITY AREA`, anchoring Track 3+ at `LBA 45,000` (`FAD 45,150`) and supporting multi-track audio/data pregaps up to `LBA 549,150`. |
 | `.gdi` | Standard Dreamcast GD-ROM descriptor sheet supporting 2048/2336/2352-byte tracks, quoted filenames, per-file byte offsets, and Single-Density / High-Density sessions. |
-| `.chd` | MAME CHD v5 with `CHGD` and `CHGT` GD-ROM track metadata (anchoring Track 3 at `LBA 45,000` while reading contiguous 4-sector-padded CHD hunks without shifting across the unstored session gap), plus standard CD `CHTR`/`CHT2` CHDs. |
+| `.chd` | MAME CHD v5 with `CHGD` and `CHGT` GD-ROM track metadata (anchoring Track 3 at `LBA 45,000` while reading contiguous 4-sector-padded CHD hunks without shifting across the unstored session gap), plus standard CD `CHTR`/`CHT2` CHDs. For both Audio/Data and Data/Data multi-session MIL-CD `CHT2` CHDs where `chdman createcd` omits the 11,400-sector Orange Book Session 1->2 gap, `ForgeDiscSource` inspects Session 2 `IP.BIN` + ISO 9660 PVD + root `.` self-entry to restore the exact physical FAD shift. |
 | `.cdi` | Padus DiscJuggler v2.0 (`0x80000004`), v3.0 (`0x80000005`), and v3.5 (`0x80000006`) multi-session MIL-CD images with 2048, 2336 (`Mode2_2336`), 2352, and 2448-byte sectors. |
 | `.iso` | Raw 2048-byte data image. |
 

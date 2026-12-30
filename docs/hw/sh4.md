@@ -72,8 +72,16 @@ dual-mapped `memfd_create` + `CTR_EL0` cache sync on Linux/Android):
 - **Native MMU (`MMUCR.AT == 1`) & inline 4 KiB soft-TLB:** P1/P2 kernel accesses stay on the
   1-cycle flat RAM fast path, while P0/P3 virtual accesses hit an inline direct-mapped 4 KiB
   soft-TLB (populated on miss and selectively invalidated on `LDTLB` and UTLB array writes).
-- **Inline L1+L2 SMC check:** Main RAM stores test the coarse 32-byte line bitmap (L1) and exact
-  16-bit halfword bitmap (L2) inline, taking an invalidation exit only on genuine code overlap.
+- **Inline L1+L2 SMC check and immediate HLE/DMA invalidation:** Main RAM stores test the coarse
+  32-byte line bitmap (L1) and exact 16-bit halfword bitmap (L2) inline, taking an invalidation
+  exit only on genuine code overlap. Board-side writes into code RAM (such as HLE BIOS overlay
+  loads in `Bus::on_pc_hook` or immediate DMA transfers) assert `Bus::needs_jit_invalidation()`,
+  which exits `Sh4Jit::run` and `Sh4::run` immediately before executing another guest instruction
+  so the host flushes stale overlay blocks within the same slice.
+- **Deferred IRQ limit reload:** When an I/O write narrows `Bus::next_event_cycle()`, both
+  `x86_64` and `aarch64` backends reload the pinned host cycle-limit register from `ctx.limit`
+  on return from I/O helpers so warm chained loops deliver deferred DMA IRQs on their exact
+  target cycle.
 - **Inline OCRAM, FPU, and ISR sysregs:** `0x7C00_0000` 8 KiB OCRAM accesses, `FRCHG` (8-insn
   `LDP Q`/`STP Q` on AArch64), `FTRV`/`FIPR` (native NEON `f64x2` / SSE2 packed math), `XTRCT`
   (`EXTR` on AArch64), `FPSCR`, `LDC SR`, `TAS.B`, and common ISR register saves execute inline.
@@ -107,7 +115,9 @@ The SH-4 FPU provides two 16x32-bit banks (`FR0..FR15` and `XF0..XF15`, swapped 
 
 - **Single and double precision:** `FADD`, `FSUB`, `FMUL`, `FDIV`, `FSQRT`, `FMAC` (single),
   `FNEG`, `FABS`, `FCMP/EQ`, `FCMP/GT`, `FLOAT`, `FTRC` (with SH-4 overflow/NaN saturation),
-  `FCNVDS`, `FCNVSD`, `FLDI0`, `FLDI1`, `FLDS`, `FSTS`.
+  `FCNVDS`, `FCNVSD`, `FLDI0`, `FLDI1` (architecturally valid even when `FPSCR.PR == 1`, loading
+  single-precision `0.0` / `1.0` into `FRn` without raising an illegal instruction trap), `FLDS`,
+  `FSTS`.
 - **Little-endian 64-bit `FMOV` (`FPSCR.SZ == 1`):** Double register `DR(2k)` always places the
   high 32 bits (sign/exponent/upper mantissa) in `FR(2k)` and the low 32 bits in `FR(2k + 1)`
   (`DRn = (FRn << 32) | FR(n + 1)`). In little-endian mode, 64-bit `FMOV` transfers `FR(2k)`
@@ -178,8 +188,8 @@ Accessible at both `0xFF00_0000..=0xFFFF_FFFF` (P4) and `0x1F00_0000..=0x1FFF_FF
 | CCN | `0xFF00_0000` | `PTEH`, `PTEL`, `TTB`, `TEA`, `MMUCR`, `CCR`, `TRA`, `EXPEVT`, `INTEVT`, `PVR` (`0x0402_05C1`), `PTEA`, `QACR0`, `QACR1`, `PRR` |
 | UBC | `0xFF20_0000` | `BARA`/`BAMRA`/`BBRA`, `BARB`/`BAMRB`/`BBRB`/`BDRB`/`BDMRB`, `BRCR` register backing |
 | BSC | `0xFF80_0000` | `BCR1`/`BCR2`, `WCR1..3`, `MCR`, `PCR`, `RTCSR`/`RTCNT`/`RTCOR`, `RFCR`, `PCTRA`/`PDTRA` (Dreamcast cable detect bits), `PCTRB`/`PDTRB`, `GPIOIC`, `SDMR2`/`SDMR3` |
-| DMAC | `0xFFA0_0000` | 4 channels (`SAR`/`DAR`/`DMATCR`/`CHCR`) + `DMAOR`; auto-request memory-to-memory transfers (1/2/4/8/32-byte units) and external DDT trigger (`Bus::on_dmac_trigger`, used for Dreamcast CH2 TA/PVR DMA) |
-| CPG | `0xFFC0_0000` | `FRQCR` (default `0x0E1A`, `PCLK = CPU / 4`), `STBCR`, `WTCNT`, `WTCSR`, `STBCR2` |
+| DMAC | `0xFFA0_0000` | 4 channels (`SAR`/`DAR`/`DMATCR`/`CHCR`) + `DMAOR`; auto-request memory-to-memory transfers (`RS = 4`, including when `DMAOR.DDT = 1` is active for Dreamcast CH2, with 1/2/4/8/32-byte units), slice-safe `Bus::sync_dmac` flush before guest DMAC reads/writes, and external DDT trigger (`Bus::on_dmac_trigger`, used for Dreamcast CH2 TA/PVR DMA) |
+| CPG | `0xFFC0_0000` | `FRQCR` (default `0x0E1A`, SH7750 Table 10.3 `PFC` divider table `[2, 3, 4, 6, 8]` for `PCLK = CPU / 4`), `STBCR`, `WTCNT`, `WTCSR`, `STBCR2` |
 | RTC | `0xFFC8_0000` | Register backing (Dreamcast wall clock uses AICA RTC at `0x0071_0000`) |
 | INTC | `0xFFD0_0000` | `ICR` (`IRLM` 15-level encoded and 4-pin modes), `IPRA`/`IPRB`/`IPRC`; HOLLY `IML6` (`IRL 9`, prio 6, `0x320`), `IML4` (`IRL 11`, prio 4, `0x360`), `IML2` (`IRL 13`, prio 2, `0x3A0`) |
 | TMU | `0xFFD8_0000` | 3 countdown timers (`TOCR`, `TSTR`, `TCOR0..2`, `TCNT0..2`, `TCR0..2`, `TCPR2`), prescalers `PCLK/4` through `PCLK/1024`, lazy exact event scheduling, underflow IRQs (`0x400`/`0x420`/`0x440`) |
@@ -188,9 +198,11 @@ Accessible at both `0xFF00_0000..=0xFFFF_FFFF` (P4) and `0x1F00_0000..=0x1FFF_FF
 ## Savestates (`forge-sh4/src/state.rs`)
 
 `Sh4` serializes all architectural state in a versioned `forge-state` section (`SH4\0`, version
-2 with version 1 backward-compatible load). Before saving, TMU counters are synchronized to the
-current cycle counter. On load, derived interpreter and JIT caches (`Code`, `code_lines`,
-soft-TLB, `Spin`, and `next_event`) are cleanly cleared and recomputed.
+3 with version 1 and 2 backward-compatible load, including `rte_delay_slot` and `FRQCR` clock
+dividers). Before saving, TMU counters are synchronized to the current cycle counter. On load,
+`FRQCR` re-derives the `PCLK` divider, `mmu.epoch` bumps to invalidate soft-TLB entries, and
+derived interpreter and JIT caches (`Code`, `code_lines`, soft-TLB, `Spin`, and `next_event`)
+are cleanly cleared and recomputed.
 
 ## Sources
 

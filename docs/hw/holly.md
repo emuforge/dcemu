@@ -148,9 +148,12 @@ partitions (mirrored across `0x0020_0000..=0x0023_FFFF`):
     Partition 0/2 `SYSCONFIG` offsets and CRC-16-CCITT checksums are verified by unit tests in
     `dc-holly` and `dc-bios` and live Katana / Windows CE software boots.
 - **Estimates and unmodeled details:**
-  - **DMA transfer timing and bus contention:** Ch2, Sort-DMA, Maple, G1, G2, and PVR Texture DMAs
-    complete immediately on trigger rather than pacing across 100 MHz HOLLY bus cycles or stalling
-    SH-4 G2 accesses (`SB_FFST` always reads `0` ready).
+  - **DMA transfer timing and bus contention:** Ch2 (`256 + min(len / 2, 8192)` cycles), Maple
+    (`100,000` cycles), and G2 4-channel DMAs (`max(len * 10, 2048)` cycles, modeling ~20 MB/s G2
+    throughput and preserving in-flight transfers when `SB_ADEN` is cleared to `0` while ignoring
+    `SB_ADST = 1` when `SB_ADEN == 0`) defer `ST` clear and completion IRQs via
+    `Bus::next_event_cycle`. Sort-DMA, G1, and PVR Texture DMAs still complete immediately without
+    stalling SH-4 bus accesses (`SB_FFST` always reads `0` ready).
   - **DMA address protection (`SB_*APRO`):** Protection key writes (`0x6155`, `0x8843`, `0x6702`)
     are stored and readable, but out-of-range DMA bounds checks do not yet raise `SB_ISTERR`
     protection faults.

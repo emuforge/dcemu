@@ -363,8 +363,7 @@ impl RttTargets {
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::HostReadback,
         )?;
-        let oit_max_nodes =
-            (base_w * base_h).saturating_mul(OIT_AVG_LAYERS).min(OIT_MAX_NODES_CAP);
+        let oit_max_nodes = (base_w * base_h).saturating_mul(OIT_AVG_LAYERS).min(OIT_MAX_NODES_CAP);
         let oit_heads = vk.create_buffer(
             u64::from(base_w) * u64::from(base_h) * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,

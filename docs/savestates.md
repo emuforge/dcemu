@@ -46,5 +46,5 @@ cargo run --release -p dcemu-dev -- reload path/to/game.cue --frames 60 --cpu ji
 - **Vulkan GPU texture cache:** `dc-pvr-vk` rebuilds GPU textures lazily from the restored 8 MiB
   VRAM after a savestate load; if a game expects the previous rendered 3D framebuffer before its
   next `STARTRENDER`, the restored 2D VRAM scanout displays until the next scene submission.
-- **Format stability:** `dcemu` is pre-`0.1.0`; savestate section versions may continue to evolve
-  during alpha development.
+- **Format stability:** `dcemu` is in `0.1.x` alpha; savestate section versions may continue to
+  evolve while retaining backwards-compatible decoders for earlier section versions.

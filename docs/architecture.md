@@ -8,10 +8,10 @@ contract layer, and one versioned `forge-state` savestate format.
 
 | Crate / App | Role | Dependencies |
 |---|---|---|
-| `../forge/crates/forge-sh4` | Reusable Hitachi SH-4 CPU interpreter (integer ISA, FPU, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, TMU, DMAC, INTC, SCIF) | `forge-state` |
-| `../forge/crates/forge-sh4-jit` | Pure-Rust `x86_64` SSE2 and `aarch64` NEON SH-4 dynamic recompiler with native MMU inline 4 KiB soft-TLB, inline OCRAM, L1+L2 SMC invalidation, and exact idle spin-skip | `forge-sh4`, `forge-jit-memory` |
-| `../forge/crates/forge-arm7tdmi` | Reusable ARM7DI (ARMv3) sound CPU with FIQ support and native `x86_64` + 1:1 `aarch64` ARMv3 JIT backends for Yamaha AICA | `forge-state`, `forge-jit-memory` |
-| `../forge/crates/forge-disc` | Shared streaming CD-ROM / GD-ROM image readers (`opened`/`open_with`, Redump `.cue`, `.gdi`, `.cdi`, `.chd` `CHGD`/`CHGT`/`CHT2`, `.iso`, `.zip`, `.m3u`) | `chd`, `forge-zip` |
+| `forge-sh4` (`emuforge/forge`) | Reusable Hitachi SH-4 CPU interpreter (integer ISA, FPU, MMU UTLB/ITLB, Store Queues, 8 KiB OCRAM, TMU, DMAC, INTC, SCIF) | `forge-state` |
+| `forge-sh4-jit` (`emuforge/forge`) | Pure-Rust `x86_64` SSE2 and `aarch64` NEON SH-4 dynamic recompiler with native MMU inline 4 KiB soft-TLB, inline OCRAM, L1+L2 SMC invalidation, and exact idle spin-skip | `forge-sh4`, `forge-jit-memory` |
+| `forge-arm7tdmi` (`emuforge/forge`) | Reusable ARM7DI (ARMv3) sound CPU with FIQ support and native `x86_64` + 1:1 `aarch64` ARMv3 JIT backends for Yamaha AICA | `forge-state`, `forge-jit-memory` |
+| `forge-disc` (`emuforge/forge`) | Shared streaming CD-ROM / GD-ROM image readers (`opened`/`open_with`, Redump `.cue`, `.gdi`, `.cdi`, `.chd` `CHGD`/`CHGT`/`CHT2`, `.iso`, `.zip`, `.m3u`) | `chd`, `forge-zip` |
 | `crates/dc-bus` | Frozen hardware contracts: memory map, clocks, IRQs, DMA, traits, config, extra plug points | `forge-state` |
 | `crates/dc-holly` | HOLLY ASIC, IRQ priority matrix, Maple/G1/G2/PVR/Sort-DMA registers, 128 KiB FlashROM | `dc-bus`, `forge-state` |
 | `crates/dc-pvr` | PowerVR2 CLX2 registers, 8 MiB VRAM (64/32-bit), YUV converter, SPG timing, TA parser, texture decoders, 1x software TBDR | `dc-bus`, `forge-state` |
@@ -27,7 +27,7 @@ contract layer, and one versioned `forge-state` savestate format.
 | `apps/dcemu-core` | `forge-c` v0.2/v0.5 shared library (`emuforge_*`) with embedded controller SVG, layout TOML, and icon PNG | `dcemu`, `forge-c` |
 | `apps/dcemu-libretro` | Dual-export `forge-libretro` (`retro_*`) + `forge-c` (`emuforge_*`) live core with `LiveFrameGate` pacing | `dcemu`, `forge-libretro`, `forge-c` |
 | `apps/dcemu-dev` | Headless developer CLI (`info`, `run`, `reload`) + opt-in `firmware` feature (`forge-firmware`) | `dc-core`, `dc-pvr-vk`, `extras/*`, optional `forge-firmware` |
-| `apps/dcemu-lab` | Unattended compatibility sweep and identification CLI (runs pure core with zero extras) | `dc-core`, `forge-lab`, `forge-sweep` |
+| `apps/dcemu-lab` | Unattended compatibility sweep and identification CLI (runs pure core with zero extras) | `dc-core`, `dc-pvr`, `dc-pvr-vk`, `forge-lab` |
 | `apps/dcemu-wasm` | Zero-import `wasm32-unknown-unknown` (`+simd128`) core (`dcemu.wasm`) and WebGPU / WebGL2 `"PVR2"` hardware renderer (`dcemu-gpu.mjs`) | `dcemu`, `forge-wasm` |
 | `apps/dcemu-wasm-compare` | Headless programmatic WASM-path visual & performance compare lab (`VulkanPvrBackend` vs `"PVR2"` + literal `dcemu-gpu.mjs` WGSL shaders on `wgpu`) | `dc-core`, `dc-pvr-vk`, `dc-pvr-packet`, `forge-wasm-compare`, `wgpu` |
 
@@ -97,6 +97,6 @@ console contract. The worker thread owns the Vulkan context and SH-4 JIT state, 
 
 ## Savestate sections
 
-See [Savestates](savestates.md) for the exact ordered `DCEM` container, section tags, versions
-(`SH4\0` v2, `HLLY` v2, `PVR2` v2, `AICA` v2, `MAPL` v1, `GDRM` v1, `BIOS` v3), and Commandment 6
+See [Savestates](savestates.md) for the exact ordered `DCEM` v6 container, section tags, versions
+(`SH4\0` v3, `HLLY` v2, `PVR2` v4, `AICA` v4, `MAPL` v2, `GDRM` v1, `BIOS` v4), and Commandment 6
 VMU flash separation rules.

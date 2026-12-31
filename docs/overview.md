@@ -1,8 +1,8 @@
 # Sega Dreamcast games, with a BIOS of our own
 
 dcemu emulates the Sega Dreamcast from disc images (Redump `.cue`, `.gdi`, `.cdi`, `.chd`, `.iso`,
-`.zip`) and standalone executables (`.elf`, `.bin`). It is a work in progress and is not considered
-stable yet: [Status](status.md) says what is implemented and what is still in progress.
+`.zip`, `.m3u`) and standalone executables (`.elf`, `.bin`). [Status](status.md) says what is
+implemented and what is still in progress.
 
 **There is no console BIOS to supply.** Most emulators of this console ask the player for a Sega
 Dreamcast BIOS and FlashROM dump. dcemu includes its own MPL-2.0 replacement, `dc-bios`, built
@@ -21,8 +21,8 @@ Marcus Comstedt (`mc.pp.se/dc`), KallistiOS (Modified BSD hardware notes, facts 
 Dreamcast.wiki (facts only), ANSI ATA/ATAPI-4, ECMA-119/130, public TBDR patents, external
 `SingleStepTests/sh4` vectors (MIT, with hardware-manual precedence), and emuforge's shared MPL-2.0
 crates in `forge` (`forge-sh4`, `forge-sh4-jit`, `forge-arm7tdmi`, `forge-disc`, `forge-app`,
-`forge-c`, `forge-libretro`, `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-lab`, and
-`forge-sweep`).
+`forge-c`, `forge-libretro`, `forge-wasm`, `forge-wasm-compare`, `forge-state`, `forge-firmware`,
+`forge-gpu-picture`, `forge-jit-memory`, and `forge-lab`).
 
 If somebody is missing or something is wrong, please say so: that comes first.
 
@@ -34,19 +34,25 @@ If somebody is missing or something is wrong, please say so: that comes first.
   future NAOMI and Atomiswave cores, verified against 228/228 `SingleStepTests/sh4` instruction
   groups (`110,470` cases) on both `x86_64` and Apple Silicon `aarch64`
   ([Performance](performance.md), [Architecture](architecture.md)).
-- **Vulkan 1.1 OIT and 1x software PowerVR2 CLX2 renderers:** `dc-pvr-vk` implements per-pixel
-  order-independent translucency sorting, `1x..=8x` internal resolution, FXAA, anisotropic
-  filtering, 2-in-flight async frame submission, lazy VRAM writeback, MoltenVK on macOS, Android
-  Vulkan, and zero-copy DMA-BUF / external-memory presentation alongside the exact 1x software
-  reference renderer in `dc-pvr` ([PowerVR2 CLX2](hw/pvr2.md)).
+- **Vulkan 1.1 OIT, WebGPU/WebGL2 browser, and 1x software PowerVR2 CLX2 renderers:** `dc-pvr-vk`
+  implements per-pixel order-independent translucency sorting, `1x..=8x` internal resolution, FXAA,
+  anisotropic filtering, 2-in-flight async frame submission, lazy VRAM writeback, MoltenVK on macOS
+  and iOS, Android Vulkan, and zero-copy DMA-BUF / `forge-gpu-picture` presentation; `dc-pvr-packet`
+  and `apps/dcemu-wasm/dcemu-gpu.mjs` bring hardware-accelerated WebGPU/WebGL2 PVR2 rendering to
+  browsers; and `dc-pvr` provides the exact 1x software reference renderer
+  ([PowerVR2 CLX2](hw/pvr2.md)).
 - **Built-in HLE BIOS, JIS X 0208 ROMFONT, AICA with ARMv3 JIT, Maple, and GD-ROM:** complete
   `dc-bios` direct disc boot (MIL-CD descrambling, FlashROM `0x0005` system settings,
   virtual-address-aware GDC streaming syscalls, and a reproducible SIL OFL-1.1 24x24 JIS X 0208
   ROMFONT), Yamaha AICA 64-channel audio + 128-step DSP + `forge-arm7tdmi` ARM7DI with `x86_64`
   and 1:1 `aarch64` JITs, 4-port Maple Bus with persistent 128 KiB VMU flash separated from
-  savestates, and `forge-disc` GD-ROM readers ([The hardware](hw/README.md)).
-- **One live core across all front ends, plus zero-cost extras:** one `Pace::Own` core powering
-  standalone (`apps/dcemu`), `forge-c` (`apps/dcemu-core`), dual-export libretro
-  (`apps/dcemu-libretro`), developer CLI (`apps/dcemu-dev`), and unattended lab (`apps/dcemu-lab`),
-  with four default-built extras (`dc-widescreen`, `dc-vmu-overlay`, `dc-texupscale`, `dc-hdpacks`)
-  that default to Off with zero overhead ([Features](features.md)).
+  savestates, and `forge-disc` GD-ROM streaming with live multi-disc swap
+  ([The hardware](hw/README.md)).
+- **One core across standalone, emuforge ecosystem, browser, and libretro, plus zero-cost extras:**
+  one core powering standalone (`apps/dcemu`, using `forge-app`'s 16-language mini-frontend menu),
+  `forge-c` (`apps/dcemu-core`, downloaded on demand by the
+  [emuforge frontend](https://emuforge.org/frontend/) and [emuserver](https://emuforge.org/server/)),
+  dual-export libretro (`apps/dcemu-libretro`), WebAssembly (`apps/dcemu-wasm`, published to
+  [wasmemu](https://emuforge.org/web/)), developer CLI (`apps/dcemu-dev`), and unattended lab
+  (`apps/dcemu-lab`), with four default-built extras (`dc-widescreen`, `dc-vmu-overlay`,
+  `dc-texupscale`, `dc-hdpacks`) that default to Off with zero overhead ([Features](features.md)).

@@ -2,31 +2,40 @@
 
 ## Building and checks
 
-During local bring-up, `dcemu` points its `forge-*` workspace dependencies at the isolated sibling
-checkout `../forge`. Run the full workspace check suite with:
+`dcemu` pins its shared `forge-*` workspace dependencies to a single commit of
+`https://github.com/emuforge/forge` in `Cargo.toml`. Run the full workspace check suite with:
 
-```
+```sh
 ./tools/check.sh
 ```
 
-`tools/check.sh` accepts individual step names (`format`, `clippy`, `tests`, `licenses`,
+`tools/check.sh` accepts individual step names (`format`, `clippy`, `tests`, `bins`, `licenses`,
 `markdown`) and runs:
 
 - `cargo fmt --all --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --locked`
+- `cargo build --workspace --locked` followed by CLI smoke checks (`--version`, `--help`, and
+  `--install-libretro` for `dcemu`; `--help` for `dcemu-dev`; `help` / `--help` for `dcemu-lab`;
+  `--version` / `--help` for `dcemu-wasm-compare`)
 - `cargo deny check`
 - `forge-docs check .`
 
-To build release binaries for standalone, `forge-c`, libretro, dev, and lab targets:
+To verify the WebAssembly core target as well:
 
+```sh
+cargo check --target wasm32-unknown-unknown -p dcemu-wasm --locked
 ```
-cargo build --release -p dcemu -p dcemu-core -p dcemu-libretro -p dcemu-dev -p dcemu-lab
+
+To build release binaries for standalone, `forge-c`, libretro, dev, lab, and WASM compare targets:
+
+```sh
+cargo build --release -p dcemu -p dcemu-core -p dcemu-libretro -p dcemu-dev -p dcemu-lab -p dcemu-wasm-compare
 ```
 
 To build Rust API documentation locally (not published on `emuforge.org`):
 
-```
+```sh
 cargo doc --workspace --no-deps
 ```
 
@@ -35,7 +44,7 @@ cargo doc --workspace --no-deps
 `dcemu-dev` provides headless inspection, frame stepping, screenshots, savestate reload checks,
 and extra/renderer overrides:
 
-```
+```sh
 # Print canonical SHA-1 game ID and IP.BIN header fields
 cargo run --release -p dcemu-dev -- info path/to/game.cue
 
@@ -86,16 +95,16 @@ Supported `dcemu-dev run` flags:
 
 ## Troubleshooting tools (`tools/`)
 
-Four zero-dependency Python 3 utilities live in `tools/` for offline triage, large-library sweep
+Zero-dependency Python 3 utilities live in `tools/` for offline triage, large-library sweep
 bucketing, and regression checks:
 
 - `tools/bucket_sweep.py`: cluster `dcemu-lab sweep` results (`<id>-<release>/sweep.json`) by
   telemetry signature (WinCE pre-MMU / MMU-idle / rendered-black, Kamui2/PVR2/TA, GD-ROM/BIOS,
-  unlicensed/Datel/browser/homebrew, `boot-error`, early vs late-fade `went_black`, silent
-  patterns, and regional sibling splits), diff against a baseline sweep (`--compare`), print a
-  Markdown summary table + regression list, and optionally emit structured JSON (`--out`):
+  `boot-error`, early vs late-fade `went_black`, silent patterns, and regional sibling splits),
+  diff against a baseline sweep (`--compare`), print a Markdown summary table + regression list,
+  and optionally emit structured JSON (`--out`):
 
-  ```
+  ```sh
   PYTHONDONTWRITEBYTECODE=1 python3 -B tools/bucket_sweep.py \
     /tmp/dcemu-sweep/v2 --compare /tmp/dcemu-sweep/v1 --out /tmp/dcemu-sweep/v2/buckets.json
   ```
@@ -106,7 +115,7 @@ bucketing, and regression checks:
   BIOS/GDC fields, and can extract RAM/VRAM/Wave RAM blobs (`--dump-ram`, `--dump-vram`,
   `--dump-wave-ram`, `--json`):
 
-  ```
+  ```sh
   python3 tools/inspect_state.py path/to/slot0.state --regs
   ```
 
@@ -115,7 +124,7 @@ bucketing, and regression checks:
   telemetry and captured PNG screenshots (SHA-256, non-black %, changed pixel %, max/mean RGB
   diff, PSNR, and optional `--diff-dir` heatmaps):
 
-  ```
+  ```sh
   python3 tools/compare_backends.py path/to/game.cue \
     --mode gpu --frames 180 --screenshot-at 60,120,180 --diff-dir /tmp/dcemu-diff
   ```
@@ -124,7 +133,7 @@ bucketing, and regression checks:
   dBFS, peak, clipping, DC offset, max sample jump, silence gaps) or compare two WAV dumps
   sample-by-sample with windowed RMS deltas:
 
-  ```
+  ```sh
   python3 tools/diff_audio.py /tmp/a.wav /tmp/b.wav --window-ms 500
   ```
 
@@ -134,7 +143,7 @@ bucketing, and regression checks:
 > boundary comparison using a dump of the developer's own console. The `firmware` feature is
 > never enabled in standard builds, CI artifacts, releases, or published compatibility results.
 
-```
+```sh
 cargo run -p dcemu-dev --features firmware -- firmware /path/to/local/dump.bin
 cargo run --release --target-dir target/firmware -p dcemu-dev --features firmware -- \
   compare path/to/game.chd --firmware /path/to/local/dump.bin --frames 120 --detail 4
@@ -146,7 +155,7 @@ cargo run --release --target-dir target/firmware -p dcemu-dev --features firmwar
 defaults to `--cpu auto --gpu software` for portable CI safety, supports `--gpu vulkan` for
 hardware-accelerated local sweeps, and opens all game files strictly read-only:
 
-```
+```sh
 cargo run --release -p dcemu-lab -- identify path/to/games/ [--count 40]
 cargo run --release -p dcemu-lab -- sweep path/to/games/ --jobs 16 --seconds 20 --gpu vulkan --out /tmp/dcemu-sweep
 cargo run --release -p dcemu-lab -- summary --out /tmp/dcemu-sweep
@@ -156,26 +165,22 @@ cargo run --release -p dcemu-lab -- pack /tmp/dcemu-pack --database ../dcemu-com
 
 ### High-lane Vulkan sweeping and regression workflow
 
-When sweeping a full Dreamcast library (`1,500+` discs) locally on a discrete GPU, benchmark lane
-counts (`--jobs`) against VRAM and GPU saturation first rather than assuming the default lane
-count is optimal. On a 12 GiB NVIDIA RTX 3060 with `--gpu vulkan --seconds 20`, raising `--jobs`
-from `6` to `16` cut a full 1,583-title sweep from ~25 minutes to ~11 minutes with identical
-results.
+When sweeping a large Dreamcast library locally on a discrete GPU, benchmark lane counts (`--jobs`)
+against VRAM and GPU saturation first rather than assuming the default lane count is optimal.
 
 After a sweep finishes, run `tools/bucket_sweep.py` to cluster failures by telemetry signature
 (MMU state, stuck PC, renders, DMA/syscall counts, early `went_black` vs late fades) so one root
-cause can fix an entire bucket, and always re-run a full-library verification sweep with
-`--compare` after core timing, DMA, HLE BIOS, or JIT changes to catch rare cross-title
-regressions (such as intra-slice JIT overlay invalidation or G2 DMA register edge cases) that
-targeted spot checks miss.
+cause can fix an entire bucket, and re-run a verification sweep with `--compare` after core timing,
+DMA, HLE BIOS, or JIT changes to catch rare cross-title regressions (such as intra-slice JIT
+overlay invalidation or G2 DMA register edge cases) that targeted spot checks miss.
 
 ## Verifying `dcemu-libretro` with `forge-libretro-check`
 
 Because `dcemu` is a live (`Pace::Own`) core, pass `--live` to `forge-libretro-check` (built from
-`../forge`) with `dcemu_libretro.so` and `packaging/libretro/dcemu_libretro.info` staged
-together:
+a sibling checkout of `emuforge/forge`) with `dcemu_libretro.so` and
+`packaging/libretro/dcemu_libretro.info` staged together:
 
-```
+```sh
 forge-libretro-check /path/to/staged/dcemu_libretro.so path/to/game.cue \
   --frames 240 --picture /tmp/libretro.png --live
 ```
@@ -183,15 +188,15 @@ forge-libretro-check /path/to/staged/dcemu_libretro.so path/to/game.cue \
 ## WebAssembly build and compare lab (`dcemu-wasm` / `dcemu-wasm-compare`)
 
 Build and smoke-test the zero-import `wasm32-unknown-unknown` (`+simd128`) core and `dcemu-gpu.mjs`
-WebGPU/WebGL2 renderer bundle:
+WebGPU/WebGL2 renderer bundle (requires a sibling checkout of `emuforge/forge`):
 
-```
+```sh
 ../forge/release/build-wasm.sh .
 ```
 
 To drive the staged browser build locally over HTTP:
 
-```
+```sh
 ../forge/tools/wasm-gpu-demo.sh . 8088
 ```
 
@@ -200,7 +205,7 @@ shaders from `apps/dcemu-wasm/dcemu-gpu.mjs` programmatically against desktop `V
 (using the 3x3 edge-jitter-filtered interior-pixel oracle from `forge-wasm-compare`, optional
 `O(log2(N))` draw-op bisection, parallel multi-disc directory sweeps, and 3-panel diff triptychs):
 
-```
+```sh
 cargo run --release -p dcemu-wasm-compare -- \
   --backend both --bisect --dedupe-region --limit 80 --threads 6 \
   --frames 720 --sample-from 240 --sample-every 120 path/to/games/
@@ -209,9 +214,10 @@ cargo run --release -p dcemu-wasm-compare -- \
 ## External SH-4 instruction tests (`SingleStepTests/sh4`)
 
 `forge-sh4` and `forge-sh4-jit` include ignored integration tests that run external
-`SingleStepTests/sh4` JSON/gzip vectors (MIT license; kept outside the repository):
+`SingleStepTests/sh4` JSON/gzip vectors (MIT license; kept outside the repository; run from a
+sibling checkout of `emuforge/forge`):
 
-```
+```sh
 SH4_TESTS=/path/to/SingleStepTests/sh4/v1 \
   cargo test --manifest-path ../forge/Cargo.toml -p forge-sh4 -- --ignored
 
@@ -223,7 +229,7 @@ SH4_TESTS=/path/to/SingleStepTests/sh4/v1 \
 
 To run `dc-pvr` and `dc-pvr-vk` tests with Khronos Vulkan validation enabled:
 
-```
+```sh
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
   cargo test -p dc-pvr -p dc-pvr-vk -- --test-threads=1
 ```

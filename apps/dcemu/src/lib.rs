@@ -1299,7 +1299,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut used_shared = false;
         #[cfg(any(target_os = "android", target_os = "macos"))]
-        let mut staged_picture: Option<forge_gpu_picture::Frame> = None;
+        let mut staged_picture: Option<forge_app::gpu_picture::Frame> = None;
         #[cfg(unix)]
         let mut staged_dmabuf: Option<dc_pvr_vk::DmabufFrame> = None;
         #[cfg(unix)]

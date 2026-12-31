@@ -308,6 +308,117 @@ impl FrameScratch {
     }
 }
 
+/// Dedicated off-screen render target set for 64-bit VRAM Render-To-Texture passes
+/// (`FB_W_SOF1` bit 24), isolated from the display target set so RTT passes never
+/// clobber or reallocate the presented 3D framebuffer.
+struct RttTargets {
+    base_w: u32,
+    base_h: u32,
+    scaled_w: u32,
+    scaled_h: u32,
+    color_img: Image2D,
+    post_img: Image2D,
+    depth_stencil_img: Image2D,
+    framebuffer: vk::Framebuffer,
+    readback_1x_img: Image2D,
+    readback_1x_buf: Buffer,
+    readback_full_buf: Buffer,
+    oit_heads: Buffer,
+    oit_nodes: Buffer,
+    oit_max_nodes: u32,
+    oit_capture_set: vk::DescriptorSet,
+    oit_resolve_set: vk::DescriptorSet,
+    fxaa_set: vk::DescriptorSet,
+    final_in_post: bool,
+}
+
+impl RttTargets {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        vk: &VkContext,
+        render_pass: vk::RenderPass,
+        oit_capture_set_layout: vk::DescriptorSetLayout,
+        oit_resolve_pipe: &ComputePipeline,
+        fxaa_pipe: &ComputePipeline,
+        oit_counter: &Buffer,
+        base_w: u32,
+        base_h: u32,
+    ) -> Result<Self, String> {
+        let base_w = base_w.clamp(1, 1024);
+        let base_h = base_h.clamp(1, 1024);
+        let color_img = create_color_target(vk, base_w, base_h)?;
+        let post_img = create_color_target(vk, base_w, base_h)?;
+        let depth_stencil_img = create_depth_target(vk, base_w, base_h)?;
+        let framebuffer = vk.create_framebuffer(render_pass, &color_img, &depth_stencil_img)?;
+        let readback_1x_img = create_color_target(vk, base_w, base_h)?;
+        let readback_1x_buf = vk.create_buffer(
+            u64::from(base_w) * u64::from(base_h) * 4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::HostReadback,
+        )?;
+        let readback_full_buf = vk.create_buffer(
+            u64::from(base_w) * u64::from(base_h) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::HostReadback,
+        )?;
+        let oit_max_nodes =
+            (base_w * base_h).saturating_mul(OIT_AVG_LAYERS).min(OIT_MAX_NODES_CAP);
+        let oit_heads = vk.create_buffer(
+            u64::from(base_w) * u64::from(base_h) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::DeviceLocal,
+        )?;
+        let oit_nodes = vk.create_buffer(
+            u64::from(oit_max_nodes) * 16,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferMem::DeviceLocal,
+        )?;
+        let oit_capture_set = vk.alloc_descriptor_set(oit_capture_set_layout)?;
+        vk.update_oit_capture_set(oit_capture_set, oit_counter, &oit_heads, &oit_nodes);
+        let oit_resolve_set = vk.alloc_descriptor_set(oit_resolve_pipe.desc_layout)?;
+        vk.update_oit_resolve_set(oit_resolve_set, &color_img, &oit_heads, &oit_nodes);
+        let fxaa_set = vk.alloc_descriptor_set(fxaa_pipe.desc_layout)?;
+        vk.update_fxaa_set(fxaa_set, &color_img, &post_img);
+        Ok(Self {
+            base_w,
+            base_h,
+            scaled_w: base_w,
+            scaled_h: base_h,
+            color_img,
+            post_img,
+            depth_stencil_img,
+            framebuffer,
+            readback_1x_img,
+            readback_1x_buf,
+            readback_full_buf,
+            oit_heads,
+            oit_nodes,
+            oit_max_nodes,
+            oit_capture_set,
+            oit_resolve_set,
+            fxaa_set,
+            final_in_post: false,
+        })
+    }
+
+    fn destroy(mut self, vk: &VkContext) {
+        vk.destroy_framebuffer(self.framebuffer);
+        vk.destroy_image(self.color_img);
+        vk.destroy_image(self.post_img);
+        vk.destroy_image(self.depth_stencil_img);
+        vk.destroy_image(self.readback_1x_img);
+        destroy_buf_in_place(vk, &mut self.readback_1x_buf);
+        destroy_buf_in_place(vk, &mut self.readback_full_buf);
+        destroy_buf_in_place(vk, &mut self.oit_heads);
+        destroy_buf_in_place(vk, &mut self.oit_nodes);
+        vk.free_descriptor_set(self.oit_capture_set);
+        vk.free_descriptor_set(self.oit_resolve_set);
+        vk.free_descriptor_set(self.fxaa_set);
+    }
+}
+
 /// Complete Vulkan 1.1 PowerVR2 hardware rendering engine.
 pub(crate) struct VkPvrRenderer {
     pub(crate) vk: VkContext,
@@ -364,6 +475,10 @@ pub(crate) struct VkPvrRenderer {
     present_readback_set: vk::DescriptorSet,
     /// True when `post_img` holds the latest output (FXAA enabled); false = `color_img`.
     final_in_post: bool,
+    /// True when active target fields point to the display targets rather than `rtt_targets`.
+    active_is_display: bool,
+    /// Lazily allocated off-screen render targets for 64-bit RTT passes.
+    rtt_targets: Option<RttTargets>,
     #[cfg(unix)]
     shared_ring: SharedRing,
     #[cfg(unix)]
@@ -657,6 +772,8 @@ impl VkPvrRenderer {
             fxaa_set,
             present_readback_set,
             final_in_post: false,
+            active_is_display: true,
+            rtt_targets: None,
             #[cfg(unix)]
             shared_ring: SharedRing::new(),
             #[cfg(unix)]
@@ -801,8 +918,71 @@ impl VkPvrRenderer {
             &self.oit_nodes,
         );
         self.vk.update_fxaa_set(self.fxaa_set, &self.color_img, &self.post_img);
-        self.rebind_present_descriptors();
+        if self.active_is_display {
+            self.rebind_present_descriptors();
+        }
         Ok(())
+    }
+
+    fn swap_active_with_rtt(&mut self, rtt: &mut RttTargets) {
+        std::mem::swap(&mut self.base_w, &mut rtt.base_w);
+        std::mem::swap(&mut self.base_h, &mut rtt.base_h);
+        std::mem::swap(&mut self.scaled_w, &mut rtt.scaled_w);
+        std::mem::swap(&mut self.scaled_h, &mut rtt.scaled_h);
+        std::mem::swap(&mut self.color_img, &mut rtt.color_img);
+        std::mem::swap(&mut self.post_img, &mut rtt.post_img);
+        std::mem::swap(&mut self.depth_stencil_img, &mut rtt.depth_stencil_img);
+        std::mem::swap(&mut self.framebuffer, &mut rtt.framebuffer);
+        std::mem::swap(&mut self.readback_1x_img, &mut rtt.readback_1x_img);
+        std::mem::swap(&mut self.readback_1x_buf, &mut rtt.readback_1x_buf);
+        std::mem::swap(&mut self.readback_full_buf, &mut rtt.readback_full_buf);
+        std::mem::swap(&mut self.oit_heads, &mut rtt.oit_heads);
+        std::mem::swap(&mut self.oit_nodes, &mut rtt.oit_nodes);
+        std::mem::swap(&mut self.oit_max_nodes, &mut rtt.oit_max_nodes);
+        std::mem::swap(&mut self.oit_capture_set, &mut rtt.oit_capture_set);
+        std::mem::swap(&mut self.oit_resolve_set, &mut rtt.oit_resolve_set);
+        std::mem::swap(&mut self.fxaa_set, &mut rtt.fxaa_set);
+        std::mem::swap(&mut self.final_in_post, &mut rtt.final_in_post);
+    }
+
+    /// Renders an off-screen 64-bit RTT pass (`FB_W_SOF1` bit 24) at 1x resolution into
+    /// dedicated RTT targets and flushes the result into 64-bit VRAM without disturbing or
+    /// reallocating the presented 3D display targets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_and_writeback_rtt(
+        &mut self,
+        scene: &PvrScene,
+        config: PvrRenderConfig,
+        vram: &mut [u8],
+        palette: &[u32; 1024],
+        tex_cache: &mut TextureCache,
+        dirty: &mut VramDirtyTracker,
+        extras: &mut RenderExtras<'_>,
+    ) -> Result<(), String> {
+        let (_, _, _, _, base_w, base_h) = resolve_render_bounds(scene, None);
+        let mut rtt = match self.rtt_targets.take() {
+            Some(existing) => existing,
+            None => RttTargets::new(
+                &self.vk,
+                self.render_pass,
+                self.oit_capture_set_layout,
+                &self.oit_resolve_pipe,
+                &self.fxaa_pipe,
+                &self.oit_counter,
+                base_w,
+                base_h,
+            )?,
+        };
+        let rtt_cfg = PvrRenderConfig { render_scale: 1, fxaa: false, ..config };
+        self.swap_active_with_rtt(&mut rtt);
+        self.active_is_display = false;
+        let res = self
+            .render_scene_with_extras(scene, rtt_cfg, vram, palette, tex_cache, dirty, extras)
+            .and_then(|pending| self.execute_vram_writeback(&pending, vram, dirty));
+        self.active_is_display = true;
+        self.swap_active_with_rtt(&mut rtt);
+        self.rtt_targets = Some(rtt);
+        res
     }
 
     fn rebind_present_descriptors(&self) {
@@ -1092,7 +1272,9 @@ impl VkPvrRenderer {
         if self.final_in_post != config.fxaa {
             self.wait_all_idle();
             self.final_in_post = config.fxaa;
-            self.rebind_present_descriptors();
+            if self.active_is_display {
+                self.rebind_present_descriptors();
+            }
         }
 
         // Acquire the next in-flight render slot (`0` or `1`), waiting ONLY if the
@@ -2363,6 +2545,9 @@ impl VkPvrRenderer {
 impl Drop for VkPvrRenderer {
     fn drop(&mut self) {
         self.wait_all_idle();
+        if let Some(rtt) = self.rtt_targets.take() {
+            rtt.destroy(&self.vk);
+        }
         #[cfg(unix)]
         {
             self.shared_ring.destroy_all(&self.vk);

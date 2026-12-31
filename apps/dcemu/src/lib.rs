@@ -888,7 +888,7 @@ pub struct DcConsole {
     #[cfg(unix)]
     held_shared_id: Option<u32>,
     #[cfg(unix)]
-    dmabuf_in_flight: VecDeque<(u32, std::os::fd::OwnedFd)>,
+    dmabuf_in_flight: VecDeque<(u32, Arc<std::os::fd::OwnedFd>)>,
     #[cfg(any(target_os = "android", target_os = "macos"))]
     pictures: forge_app::gpu_picture::GpuPictures,
     shared: Arc<SharedState>,
@@ -1290,12 +1290,21 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             feed.push(&audio_buf);
         }
 
-        // Publish display frame (DMA-BUF / SharedBuffer on Unix when enabled and
-        // no CPU-side VMU LCD overlay needs compositing; else RGBA CPU copy).
+        // Render/stage display frame (DMA-BUF / SharedBuffer on Unix when enabled and
+        // no CPU-side VMU LCD overlay needs compositing; else RGBA CPU copy). Publication
+        // into `shared.frame` waits until after `clock.show_after` so polling hosts cannot
+        // observe frames ahead of the smoothed presentation schedule.
         let needs_cpu_overlay =
             machine.extras.vmu_overlay.as_ref().is_some_and(|overlay| overlay.enabled());
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut used_shared = false;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let mut staged_picture: Option<forge_gpu_picture::Frame> = None;
+        #[cfg(unix)]
+        let mut staged_dmabuf: Option<dc_pvr_vk::DmabufFrame> = None;
+        #[cfg(unix)]
+        let mut staged_shared: Option<dc_pvr_vk::SharedPresent> = None;
+        let mut staged_cpu = false;
         #[cfg(any(target_os = "android", target_os = "macos"))]
         if !needs_cpu_overlay
             && shared.pictures_wanted.load(Ordering::Acquire)
@@ -1307,10 +1316,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             match vk.present_picture() {
                 Ok(picture) => {
                     used_shared = true;
-                    if picture.is_some() {
-                        shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture =
-                            picture;
-                    }
+                    staged_picture = picture;
                 }
                 Err(e) => {
                     log::warn!("pictures are copied from now on: {e}");
@@ -1337,11 +1343,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                             // `Ok(None)` means all ring slots are still held by the host;
                             // skip presenting this frame without flipping to CPU pixels.
                             used_shared = true;
-                            if let Some(dmabuf) = opt {
-                                let mut f =
-                                    shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                                f.pending_dmabuf.push(dmabuf);
-                            }
+                            staged_dmabuf = opt;
                         }
                         Err(e) => {
                             log::warn!(
@@ -1365,16 +1367,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
                     match vk.present_shared(released) {
                         Ok(opt) => {
                             used_shared = true;
-                            if let Some(present) = opt {
-                                let mut f =
-                                    shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                                if !present.new_buffers.is_empty() {
-                                    f.new_buffers = present.new_buffers;
-                                    f.pending_shared.clear();
-                                    f.released_ids.clear();
-                                }
-                                f.pending_shared.push(present.frame);
-                            }
+                            staged_shared = opt;
                         }
                         Err(e) => {
                             log::warn!(
@@ -1413,11 +1406,7 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
             if !direct_vk {
                 machine.capture_frame(&mut frame_buf);
             }
-            let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            f.width = frame_buf.width;
-            f.height = frame_buf.height;
-            std::mem::swap(&mut f.rgba, &mut frame_buf.rgba);
-            f.ready = true;
+            staged_cpu = true;
         }
 
         let frame_rate = machine.frame_rate().max(1.0);
@@ -1430,6 +1419,32 @@ fn worker_loop(mut machine: Machine, shared: Arc<SharedState>) {
         if !cfg!(target_os = "android") && cached_feed.is_some() {
             let show = frame_began + clock.show_after(frame_began.elapsed(), frame_dur);
             wait_until(&shared, show);
+        }
+
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if staged_picture.is_some() {
+            shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture = staged_picture;
+        }
+        #[cfg(unix)]
+        if let Some(dmabuf) = staged_dmabuf {
+            shared.frame.lock().unwrap_or_else(PoisonError::into_inner).pending_dmabuf.push(dmabuf);
+        }
+        #[cfg(unix)]
+        if let Some(present) = staged_shared {
+            let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            if !present.new_buffers.is_empty() {
+                f.new_buffers = present.new_buffers;
+                f.pending_shared.clear();
+                f.released_ids.clear();
+            }
+            f.pending_shared.push(present.frame);
+        }
+        if staged_cpu {
+            let mut f = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            f.width = frame_buf.width;
+            f.height = frame_buf.height;
+            std::mem::swap(&mut f.rgba, &mut frame_buf.rgba);
+            f.ready = true;
         }
         shared.waker.wake();
 

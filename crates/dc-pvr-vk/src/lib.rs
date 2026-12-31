@@ -344,6 +344,20 @@ impl VulkanPvrBackend {
         self.check_palette_hash(palette);
         self.palette_dirty = false;
         self.flush_if_needed_before_scene(scene, vram);
+        if scene.fb_w_64bit {
+            self.renderer.render_and_writeback_rtt(
+                scene,
+                self.config,
+                vram,
+                palette,
+                &mut self.tex_cache,
+                &mut self.dirty,
+                extras,
+            )?;
+            self.vram_writeback_flushes = self.vram_writeback_flushes.wrapping_add(1);
+            self.renders = self.renders.wrapping_add(1);
+            return Ok(());
+        }
         let pending = self.renderer.render_scene_with_extras(
             scene,
             self.config,
@@ -353,14 +367,8 @@ impl VulkanPvrBackend {
             &self.dirty,
             extras,
         )?;
-        let is_rtt_64 = pending.fb_w_64bit;
         self.pending_writeback = Some(pending);
-        if is_rtt_64 {
-            self.flush_vram_writeback(vram);
-            self.has_3d_frame = false;
-        } else {
-            self.has_3d_frame = true;
-        }
+        self.has_3d_frame = true;
         self.renders = self.renders.wrapping_add(1);
         Ok(())
     }
@@ -603,6 +611,25 @@ impl PvrBackend for VulkanPvrBackend {
         } else {
             &self.scene
         };
+        if target_fb_w_64bit {
+            if self
+                .renderer
+                .render_and_writeback_rtt(
+                    render_scene_ref,
+                    self.config,
+                    vram,
+                    palette,
+                    &mut self.tex_cache,
+                    &mut self.dirty,
+                    &mut render_extras,
+                )
+                .is_ok()
+            {
+                self.vram_writeback_flushes = self.vram_writeback_flushes.wrapping_add(1);
+                self.renders = self.renders.wrapping_add(1);
+            }
+            return;
+        }
         if let Ok(pending) = self.renderer.render_scene_with_extras(
             render_scene_ref,
             self.config,
@@ -612,17 +639,8 @@ impl PvrBackend for VulkanPvrBackend {
             &self.dirty,
             &mut render_extras,
         ) {
-            let is_rtt_64 = pending.fb_w_64bit;
             self.pending_writeback = Some(pending);
-            if is_rtt_64 {
-                // 64-bit VRAM targets (FB_W_SOF1 bit 24) are off-screen Render-To-Texture
-                // passes: flush into 64-bit texture VRAM immediately and do not present
-                // the off-screen RTT buffer directly to the display.
-                self.flush_vram_writeback(vram);
-                self.has_3d_frame = false;
-            } else {
-                self.has_3d_frame = true;
-            }
+            self.has_3d_frame = true;
             self.renders = self.renders.wrapping_add(1);
         }
     }
@@ -1639,6 +1657,23 @@ mod tests {
         assert!(
             px[0] < 16 && px[1] > 230 && px[2] < 16,
             "expected green 64-bit RTT texel, got {px:?}"
+        );
+
+        // 1b. A 64-bit RTT pass after a 3D display pass must keep `has_3d_frame` true
+        // and leave the 3D display targets and dimensions intact (no 640x480 <-> 640x478
+        // fallback or display target teardown).
+        let (disp_regs, disp_scene) = make_test_scene(&mut vram, 0x0010_0000);
+        backend.sync_regs(&disp_regs);
+        backend.render_scene(&disp_scene, &mut vram, &palette).expect("render display scene");
+        assert!(backend.has_3d_frame());
+        let disp_dims = backend.output_dimensions();
+        backend.sync_regs(&rtt_regs);
+        backend.render_scene(&rtt_scene, &mut vram, &palette).expect("render 64-bit RTT after 3D");
+        assert!(backend.has_3d_frame(), "64-bit RTT must not clear has_3d_frame");
+        assert_eq!(
+            backend.output_dimensions(),
+            disp_dims,
+            "64-bit RTT must not resize display render targets"
         );
 
         // 2. Verify exact screen-linear 1/W depth: a small green quad slightly in front

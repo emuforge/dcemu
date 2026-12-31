@@ -3,6 +3,7 @@
 //! `forge-app`'s `Screen::share` / `Screen::dmabuf` paths.
 
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use ash::vk;
 
@@ -59,8 +60,8 @@ pub struct SharedPresent {
 pub struct DmabufFrame {
     /// Ring slot id returned via release tracking.
     pub id: u32,
-    /// Linear DMA-BUF file descriptor (`VK_EXT_external_memory_dma_buf`).
-    pub fd: OwnedFd,
+    /// Shared handle keeping the linear DMA-BUF FD (`VK_EXT_external_memory_dma_buf`) open.
+    pub fd: Arc<OwnedFd>,
     /// Output width and height in pixels.
     pub size: (u32, u32),
     /// Byte offset of the first row inside the DMA-BUF.
@@ -203,7 +204,7 @@ impl SharedRing {
 struct DmabufSlot {
     id: u32,
     buffer: Buffer,
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     present_set: vk::DescriptorSet,
     state: SlotState,
 }
@@ -254,7 +255,7 @@ impl DmabufRing {
             self.slots.push(DmabufSlot {
                 id,
                 buffer,
-                fd,
+                fd: Arc::new(fd),
                 present_set,
                 state: SlotState::FreeFresh,
             });
@@ -285,7 +286,7 @@ impl DmabufRing {
     /// all slots are currently owned by the host.
     pub(crate) fn try_next_slot(
         &mut self,
-    ) -> Result<Option<(u32, OwnedFd, vk::DescriptorSet)>, String> {
+    ) -> Result<Option<(u32, Arc<OwnedFd>, vk::DescriptorSet)>, String> {
         let len = self.slots.len();
         if len == 0 {
             return Ok(None);
@@ -295,10 +296,8 @@ impl DmabufRing {
             if self.slots[idx].state != SlotState::InUseByHost {
                 self.cursor = (idx + 1) % len;
                 let slot = &mut self.slots[idx];
-                let dup =
-                    slot.fd.try_clone().map_err(|e| format!("failed to dup DMA-BUF fd: {e}"))?;
                 slot.state = SlotState::InUseByHost;
-                return Ok(Some((slot.id, dup, slot.present_set)));
+                return Ok(Some((slot.id, Arc::clone(&slot.fd), slot.present_set)));
             }
         }
         Ok(None)
